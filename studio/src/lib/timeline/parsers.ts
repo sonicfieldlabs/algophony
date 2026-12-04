@@ -330,22 +330,28 @@ export function parseScript(text: string): TimelineCue[] {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    // Scene heading
-    const sceneMatch = trimmed.match(/^(INT\.|EXT\.|INT\/EXT\.)\s*(.+?)(?:\s*-\s*(.+))?$/i);
-    if (sceneMatch) {
-      currentScene = `Scene ${++sceneIndex}: ${sceneMatch[2].trim()}`;
-      // Add room tone cue for each new scene
-      const location = sceneMatch[2].trim().toLowerCase();
-      cues.push({
-        id: createCueId(),
-        index: cues.length,
-        timecodeIn: "00:00:00:00",
-        sceneId: currentScene,
-        description: `Room tone / ambience for ${location}`,
-        category: "Ambience",
-        status: "parsed",
-      });
-      continue;
+    // Scene heading (linear-time parse to avoid polynomial regex backtracking)
+    const headingPrefix = /^(?:INT\.|EXT\.|INT\/EXT\.)\s*/i.exec(trimmed);
+    if (headingPrefix) {
+      const remainder = trimmed.slice(headingPrefix[0].length);
+      const dashIdx = remainder.indexOf("-");
+      const hasTrailingAfterDash = dashIdx >= 0 && remainder.slice(dashIdx + 1).trim().length > 0;
+      const locationRaw = (hasTrailingAfterDash ? remainder.slice(0, dashIdx) : remainder).trim();
+      if (locationRaw) {
+        currentScene = `Scene ${++sceneIndex}: ${locationRaw}`;
+        // Add room tone cue for each new scene
+        const location = locationRaw.toLowerCase();
+        cues.push({
+          id: createCueId(),
+          index: cues.length,
+          timecodeIn: "00:00:00:00",
+          sceneId: currentScene,
+          description: `Room tone / ambience for ${location}`,
+          category: "Ambience",
+          status: "parsed",
+        });
+        continue;
+      }
     }
 
     // Skip character names (ALL CAPS) and dialogue (parentheticals)
@@ -449,7 +455,7 @@ export function parseGameEvents(text: string): TimelineCue[] {
   const cues: TimelineCue[] = [];
 
   for (const line of lines) {
-    const parts = line.split(/\s*[|,\t]\s*/);
+    const parts = line.split(/[|,\t]/).map((part) => part.trim());
     if (parts.length < 2) continue;
 
     const eventName = parts[0].trim();
