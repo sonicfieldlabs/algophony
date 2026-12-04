@@ -59,7 +59,7 @@
     "brace-expansion@5": "5.0.12",
     "browserslist": "4.28.7",
     "js-yaml@4": "4.3.2",
-    "minimatch@10": "11.0.4"
+    "minimatch@10": "11.0.10"
   },
   "packageManager": "npm@11.19.1"
 }
