@@ -217,9 +217,65 @@ def _compact_earworm(earworm: dict[str, Any], *, remembered: bool, event: dict[s
     }
 
 
+def _compat_env(canonical: str, *legacy: str) -> str | None:
+    current = os.getenv(canonical)
+    source = canonical
+    for name in legacy:
+        former = os.getenv(name)
+        if former is None:
+            continue
+        if current is None:
+            current, source = former, name
+        elif current != former:
+            raise ValueError(f"{source} conflicts with legacy {name}")
+    return current
+
+
+class _NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _workspace_headers(base_url: str, *, timeout: int = 5) -> dict[str, str]:
+    ws_id = _compat_env("KHIPU_WORKSPACE_ID", "TELAR_WORKSPACE_ID", "LISTENINGSTACK_WORKSPACE_ID")
+    generation = _compat_env(
+        "KHIPU_WORKSPACE_GENERATION",
+        "TELAR_WORKSPACE_GENERATION",
+        "LISTENINGSTACK_WORKSPACE_GENERATION",
+    )
+    if not ws_id or not generation:
+        return {}
+    req = request.Request(f"{base_url.rstrip('/')}/owner/identity", method="GET")
+    opener = request.build_opener(request.ProxyHandler({}), _NoRedirect())
+    with opener.open(req, timeout=timeout) as response:
+        raw = response.read(16385)
+    if len(raw) > 16384:
+        raise RuntimeError("Oída owner identity response is too large")
+    identity = json.loads(raw.decode("utf-8"))
+    if (
+        not isinstance(identity, dict)
+        or identity.get("contract") != "centaur/owner-identity/v1"
+        or identity.get("owner") != "oida"
+        or identity.get("workspace_id") != ws_id
+        or identity.get("generation") != generation
+        or not isinstance(identity.get("binding"), str)
+    ):
+        raise RuntimeError("Oída workspace binding does not match environment")
+    binding = identity["binding"]
+    return {
+        "X-Khipu-Workspace": ws_id,
+        "X-Khipu-Generation": generation,
+        "X-Khipu-Binding": binding,
+        "X-Centaur-Workspace": ws_id,
+        "X-Centaur-Generation": generation,
+        "X-Centaur-Binding": binding,
+    }
+
+
 def _post(endpoint: str, payload: dict[str, Any], *, timeout: int = 600) -> dict[str, Any]:
-    url = f"{server_url()}/{endpoint.lstrip('/')}"
-    headers = {"Content-Type": "application/json"}
+    base = server_url()
+    url = f"{base}/{endpoint.lstrip('/')}"
+    headers = {"Content-Type": "application/json", **_workspace_headers(base)}
     token = os.getenv("OIDA_AUTH_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
