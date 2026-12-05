@@ -166,6 +166,64 @@ class OidaGatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "http"):
                 server_url()
 
+    def test_workspace_headers_passthrough_and_conflict(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        from workers.oida_gateway import _workspace_headers
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("KHIPU_WORKSPACE_", "TELAR_WORKSPACE_", "LISTENINGSTACK_WORKSPACE_"))
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(_workspace_headers("http://127.0.0.1:1"), {})
+
+        with patch.dict(
+            os.environ,
+            {**clean_env, "KHIPU_WORKSPACE_ID": "ws_a", "LISTENINGSTACK_WORKSPACE_ID": "ws_b"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "conflicts with legacy"):
+                _workspace_headers("http://127.0.0.1:1")
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(
+                    {
+                        "contract": "centaur/owner-identity/v1",
+                        "owner": "oida",
+                        "workspace_id": "ws_khipu_1",
+                        "generation": "gen_1",
+                        "binding": "b" * 64,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as srv:
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.dict(
+                    os.environ,
+                    {**clean_env, "KHIPU_WORKSPACE_ID": "ws_khipu_1", "KHIPU_WORKSPACE_GENERATION": "gen_1"},
+                    clear=True,
+                ):
+                    headers = _workspace_headers(f"http://127.0.0.1:{srv.server_port}")
+                    self.assertEqual(headers["X-Khipu-Workspace"], "ws_khipu_1")
+                    self.assertEqual(headers["X-Khipu-Generation"], "gen_1")
+                    self.assertEqual(headers["X-Khipu-Binding"], "b" * 64)
+                    self.assertEqual(headers["X-Centaur-Workspace"], "ws_khipu_1")
+            finally:
+                srv.shutdown()
+                thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
