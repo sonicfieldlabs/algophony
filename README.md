@@ -2,45 +2,76 @@
 
 Algophony is a local-first research system for generating, organizing,
 listening to, and evaluating algorithmic soundscapes. It combines public data
-contracts and workers with two working interfaces: a benchmark dashboard and a
-sound-production studio.
+contracts, DSP sanitization and curation workers, a standalone benchmark SDK,
+a blind human listening micro-app, a sealed Hugging Face Space grader, a
+benchmark observatory dashboard, and a local sound-production studio.
 
-Current release: `0.5.4`.
+Current release: `0.5.4` (integrating **The Algophony Test** dual-track benchmark protocol).
 
 ## What ships
 
 | Surface | Path | Purpose |
 | --- | --- | --- |
-| Framework | `schemas/`, `atlas/`, `benchmark/`, `workers/`, `scripts/` | Prompt, generation, listening-report, score, validation, provider, and export contracts. |
-| Bench Dashboard | `apps/web/` | Inspect Atlas coverage, providers, reports, scores, observatory views, playground runs, and export state. |
-| Algophony Studio | `studio/` | Organize local sound libraries, prompt cards, stacks, tags, variations, listening notes, provider-backed generations, and export sets. |
+| Core Framework & Workers | `schemas/`, `atlas/`, `benchmark/`, `workers/`, `scripts/` | Prompt, generation, AKOÚŌ listening-report, score, and Algophony Test contracts; provider adapters; DSP sanitization & Gate 0/1/2 shortcut auditing (`workers/analysis/`); Acoulogy Foundry curation, prompt compilation, and blind release packager (`workers/curation/`). |
+| Benchmark SDK & Notebooks | `packages/algophony-bench/`, `notebooks/` | Standalone pip-installable `algophony-bench` CLI & scoring engine (`ALI`, co-primary `EAI` & `LGI`, `ASI`, Hautus SDT, Coupled Gap) + 3 turnkey Google Colab notebooks (API models, open-weights HF Audio LLMs, embedding probes & shortcut audit). |
+| Blind Human Listening App | `apps/blind-listen/` | Standalone, deploy-ready Next.js 16 blind listening laboratory for Track 2 (`Algophony-Synth`) with opaque CSPRNG streaming, stereo headphone calibration, `[40%, 60%]` ratio jitter, matched-pair separation, `>= 80%` playback gating, and pluggable local/Supabase/D1 persistence. |
+| Sealed Submission Grader | `spaces/algophony-grader/` | Hugging Face Space (Gradio + FastAPI) grading `eval_public` `submission.jsonl` uploads against server-side sealed keys without leaking per-item labels. |
+| Bench Dashboard & Observatory | `apps/web/` | Inspect Atlas coverage, providers, reports, scores, observatory views, gated playground runs, exports, and **The Algophony Test** Dual-Benchmark Observatory (`/algophony-test`). |
+| Algophony Studio | `studio/` | Local-first sound-design workspace for libraries, prompt cards, stacks, tags, variations, listening notes, provider-backed generations, and DAW export sets. |
 
 The repository is a code release. Local corpus records, report corpora,
-generated audio, uploads, provider credentials, and private notes are mounted
-at runtime and are not part of Git history.
+generated audio, uploads, provider credentials, sealed benchmark keys, and
+private notes are mounted at runtime and are not part of Git history.
+
+## The Algophony Test (Dual-Track Acousmatic Benchmark)
+
+The Algophony Test evaluates both sides of Artificial Audio Intelligence over a
+standardized, shortcut-audited acoustic channel (`32 kHz` mono, `10.000 s` exact,
+`30 Hz–14 kHz` band-limited, `30 ms` Tukey fades, `-23.0 LUFS` pair-matched,
+44-byte metadata-stripped PCM WAV):
+
+- **Track 1 (`Algophony-Listen`)**: Two-phase anti-priming listening protocol
+  (unprimed Phase A ecological listening $\to$ Phase B origin audit) scoring
+  Audio LLMs and bioacoustic encoders on unified **ALI** alongside co-primary
+  **EAI** (Epistemic Authenticity) and **LGI** (Listening Grounding), Murphy-patched
+  calibration (`S_prob`, `S_rel`, `ECE_10`, `OCE`), chance-adjusted faithfulness
+  (`FA_bal`, `S_faith`), 6 mutually exclusive failure modes, and contamination
+  strata (`low_exposure_public`, `public_bioacoustic_archive`, `freesound_public`,
+  `unseen_private_owned`).
+- **Track 2 (`Algophony-Synth`)**: Blind human 1AFC (6-point authenticity +
+  blind spatial/ecological world-fidelity sliders) and optional matched-pair 2AFC
+  protocol grading generators on **ASI**, two-sided **IND**, blind **EWF**,
+  Hautus SDT $d'$ & $c$, `HYPER_REAL` paradox flags ($d' < -0.25$), crossed
+  cluster-bootstrap 95% CIs, and Krippendorff's $\alpha$.
+- **Coupled Human–Machine Gap**: Measures $\Delta d'_{\text{H-M}}$, item-difficulty
+  Spearman $\rho_{\text{H-M}}$ (*Perceptual Orthogonalization*), cue-attribution
+  divergence $\text{JSD}_{\text{cues}}$, expertise gap, and self-recognition asymmetry
+  over identical coupled clips.
+
+Read the full specification in [`docs/algophony-test-protocol.md`](docs/algophony-test-protocol.md)
+and the split-licensed Hugging Face dataset card in [`benchmark/DATASET_CARD.md`](benchmark/DATASET_CARD.md).
+The `/algophony-test` view in `apps/web/` ships with an explicitly labeled
+`ILLUSTRATIVE SCHEMA PREVIEW` (`benchmark/exports/algophony-test-leaderboard.preview.json`)
+until a live `algophony-test-leaderboard.json` export is mounted.
 
 ## Current capabilities
 
-- JSON Schema contracts for prompts, generation metadata, AKOÚŌ listening
-  reports, score records, benchmark suites/runs, Earworm traces, and provider
-  status.
-- Atlas and benchmark tooling for schema validation, batch generation,
-  technical analysis, report creation, scoring, summary exports, and sanitized
-  snapshots.
-- Deterministic listening-plan construction from available evidence. Claim
-  permissions are enforced before a report is accepted; blocked claims move to
-  `undetermined` instead of disappearing.
-- Provider adapters for procedural controls, ElevenLabs Sound Effects, Stable
-  Audio routes, AudioGen, MOSS SoundEffect, TangoFlux, Stable Audio Open, and
-  user-hosted Hugging Face endpoints.
-- An optional OÍDA gateway path for OÍDA-owned audio perception or declared
-  host perception. Both paths normalize into the same AKOÚŌ and Earworm fields.
-- A read-only benchmark interface plus a separate local production workspace.
-  Neither app is configured as a public multi-user service.
-
-The bundled code can work with the v0.1.1 procedural pilot corpus when that
-dataset is mounted. The public checkout deliberately makes no claim that a
-complete model benchmark or independently reviewed human panel is included.
+- Draft 2020-12 JSON Schema contracts for prompts, generation metadata, AKOÚŌ
+  listening reports, score records, benchmark suites/runs, Earworm traces,
+  provider status, and Algophony Test items, submissions, human responses, and
+  leaderboard exports.
+- DSP sanitization (`workers/analysis/sanitize.py`), automated Gate 0/1/2
+  shortcut auditing (`workers/analysis/shortcut_audit.py`), Acoulogy Foundry
+  curation (`workers/curation/foundry_curate.py`), leakage-scrubbed prompt
+  compilation, and blind release packaging (`workers/curation/blind_packager.py`).
+- Deterministic AKOÚŌ `v0.10` listening-plan construction (including
+  `blind_audio_only` routing) enforcing claim permissions before report acceptance.
+- Hardened generation adapters for ElevenLabs Sound Effects (`pcm_44100`),
+  Stable Audio 3.0 (async HTTP 202 API + local CUDA/MLX + SAME round-trip &
+  inpainting), Stable Audio 2.5 (Stability/fal/Replicate), Stable Audio Open,
+  TangoFlux, AudioGen, MOSS SoundEffect, Hugging Face endpoints, and procedural
+  controls.
+- Optional OÍDA gateway projection normalizing into AKOÚŌ and Earworm fields.
 
 ## Listening Stack compatibility
 
@@ -54,21 +85,19 @@ complete model benchmark or independently reviewed human panel is included.
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | Exported audio can enter datasets and listening workflows; there is no direct runtime dependency. |
 
 These are GitHub releases of 14 and 21 October 2026; none is on PyPI. Each project's
-current release is on [listening.md's Stack page](https://listening.md/stack). Naming
-them does not upgrade an active owner or qualify a model. Earlier reports and corpus releases retain their original
-bytes and producer contracts.
+current release is on [listening.md's Stack page](https://listening.md/stack).
 
 Every listening report separates `heard`, `measured`, `inferred`,
-`interpreted`, `speculative`, and `undetermined` claims. A report may
-also pin its listening apparatus, listener, evidence level, routing plan,
-reference map, memory links, and listening covenant.
-Automated reports leave `heard` empty: generated metadata and model output are
-inferred, signal analysis is measured, and a heard claim requires a separately
-attributable human listener.
+`interpreted`, `speculative`, and `undetermined` claims. Automated reports
+leave `heard` empty; a `heard` claim requires an attributable human listener
+(or Track 1 model output explicitly scoped to the `algophony-test-submission`
+contract).
 
 ## Quick start
 
-Requirements: Python 3.11+, Node.js 22.19+, and npm 11.19.1+.
+Requirements: Python 3.11+ (3.12 recommended), Node.js 22.19+, and npm 11.19.1+.
+
+### 1. Validate schemas & core framework
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -77,24 +106,41 @@ python3 scripts/validate_dataset.py
 python3 scripts/run_scenario_tests.py
 ```
 
-The dataset validator accepts an empty public checkout by default. Use strict
-mode only with the local corpus mounted:
+Use strict mode only with a local corpus mounted:
 
 ```bash
 python3 scripts/validate_dataset.py --strict --report
 ```
 
-Run the Bench Dashboard:
+### 2. Install & run `algophony-bench` (Track 1 / Track 2 SDK)
+
+```bash
+python3 -m pip install -e "packages/algophony-bench[dev]"
+pytest packages/algophony-bench
+algophony-bench --help
+```
+
+### 3. Run the Bench Dashboard & Algophony Test Observatory (`apps/web/`)
 
 ```bash
 cd apps/web
 npm ci
+npm test
 npm run dev:daemon
 ```
 
-Open `http://127.0.0.1:3010`; stop it with `npm run dev:stop`.
+Open `http://127.0.0.1:3010` (Observatory at `http://127.0.0.1:3010/algophony-test`); stop with `npm run dev:stop`.
 
-Run Algophony Studio:
+### 4. Run the Blind Human Listening App (`apps/blind-listen/`)
+
+```bash
+cd apps/blind-listen
+npm ci
+npm run seed:demo
+npm run dev
+```
+
+### 5. Run Algophony Studio (`studio/`)
 
 ```bash
 cd studio
@@ -102,7 +148,7 @@ npm ci
 npm run dev:daemon
 ```
 
-Open `http://127.0.0.1:3001`; stop it with `npm run dev:stop`.
+Open `http://127.0.0.1:3001`; stop with `npm run dev:stop`.
 
 ## Generation providers
 
@@ -140,22 +186,22 @@ local state. No shared application key is included.
 
 ## Data and publication boundaries
 
-- Generated audio remains under ignored data roots such as
-  `generations/audio/`; only `.gitkeep` placeholders are tracked.
-- Every generated output needs a generation metadata record.
-- Every score links to `prompt_id`, `audio_id`, and `report_id`.
+- Generated audio remains under ignored data roots such as `generations/audio/`;
+  only `.gitkeep` placeholders are tracked.
+- Sealed benchmark answer keys and private `test_hidden` audio (`eme_owned_archive`)
+  are never committed to Git or publicly redistributed.
 - Public metadata uses relative storage references, never machine-specific
   absolute paths.
-- Provenance, consent, voice-material, routing, and memory fields are populated
-  only by a real generation, listening, or review pass.
-- `scripts/prepare_public_export.py` remains available for a separate
-  code-only snapshot, but this GitHub repository is the source of truth.
+- `scripts/prepare_public_export.py` remains available for a separate code-only
+  snapshot, while this GitHub repository is the source of truth.
 
 ## Documentation
 
+- [The Algophony Test Protocol](docs/algophony-test-protocol.md)
+- [The Algophony Test Dataset Card](benchmark/DATASET_CARD.md)
 - [Architecture](docs/architecture.md)
 - [Benchmark methodology](docs/benchmark-methodology.md)
-- [Dataset card](docs/dataset-card-v0.1.md)
+- [Procedural pilot dataset card (v0.1.1)](docs/dataset-card-v0.1.md)
 - [Earworm and Akousmata integration](docs/earworm-akousmata-integration.md)
 - [Glossary](docs/glossary.md)
 - [Contributor guide](docs/contributor-guide.md)
@@ -163,4 +209,5 @@ local state. No shared application key is included.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Code, schemas, and documentation: MIT. See [LICENSE](LICENSE).  
+Blinded evaluation audio bundles: Split Licensed (gated research / evaluation-only non-training license). See [`benchmark/DATASET_CARD.md`](benchmark/DATASET_CARD.md).

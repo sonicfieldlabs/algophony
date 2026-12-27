@@ -8,7 +8,7 @@
     "dev:stop": "node scripts/dev-server.mjs stop",
     "build": "next build",
     "start": "ALGOPHONY_STUDIO_ACCESS_MODE=local next start --hostname 127.0.0.1",
-    "test": "node --experimental-strip-types --test app/lib/studio-auth.test.ts"
+    "test": "node --experimental-strip-types --test app/lib/studio-auth.test.ts app/lib/playground-security.test.ts app/lib/algophony-test.test.ts"
   },
   "dependencies": {
     "@next/env": "16.4.6",

@@ -70,6 +70,8 @@ private research use.
 ## Routes
 
 - `/` overview
+- `/algophony-test` The Algophony Test Dual-Benchmark Observatory (Track 1 `Algophony-Listen`, Track 2 `Algophony-Synth`, Coupled Gap Matrix, Shortcut Audit strip)
+- `/api/algophony-test` JSON endpoint returning the live leaderboard or preview schema export
 - `/atlas` Atlas category summary
 - `/prompts` prompt filters
 - `/prompts/[id]` prompt detail
@@ -105,5 +107,7 @@ must configure the access boundary explicitly; forwarding headers do not grant p
 
 Playground remains disabled unless `ALGOPHONY_ENABLE_PLAYGROUND=true`. Local launch mode accepts
 same-origin loopback requests. A configured `ALGOPHONY_PLAYGROUND_TOKEN` must be at least 32
-characters and supplied as `x-playground-token`, including from localhost. Remote service use
-requires that token and HTTPS at the operator's ingress. Bench fonts are bundled with licenses.
+characters and is NEVER serialized into SSR HTML or client React props; the operator enters it in
+browser session state so the client sends it as `x-playground-token` on `/api/generate` and
+`/api/upload`. Remote service use requires that token and HTTPS at the operator's ingress. Bench
+fonts are bundled with licenses.

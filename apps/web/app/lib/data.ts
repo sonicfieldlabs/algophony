@@ -21,18 +21,38 @@ export type {
   SourceType,
 };
 
-const REPO_ROOT = process.env.ALGOPHONY_DATA_ROOT
-  ? path.resolve(/* turbopackIgnore: true */ process.env.ALGOPHONY_DATA_ROOT)
-  : path.resolve(/* turbopackIgnore: true */ process.cwd(), "../..");
+export function getCodeRoot(): string {
+  return path.resolve(/* turbopackIgnore: true */ process.cwd(), "../..");
+}
 
-const DATA_PATHS = {
-  prompts: path.join(REPO_ROOT, "atlas", "prompts", "algophony-atlas-v0.1.jsonl"),
-  generations: path.join(REPO_ROOT, "generations", "metadata", "generations-v0.1.jsonl"),
-  reports: path.join(REPO_ROOT, "reports", "json"),
-  scores: path.join(REPO_ROOT, "benchmark", "scores", "scores-v0.1.jsonl"),
-  suite: path.join(REPO_ROOT, "benchmark", "suites", "algophony-benchmark-lite-v0.1.json"),
-  providerStatus: path.join(REPO_ROOT, "benchmark", "exports", "provider-status.json"),
-};
+export function getDataRoot(env: Record<string, string | undefined> = process.env): string {
+  const configured = env.ALGOPHONY_DATA_ROOT?.trim();
+  return configured
+    ? path.resolve(/* turbopackIgnore: true */ configured)
+    : getCodeRoot();
+}
+
+export function resolveDataPath(...segments: string[]): string {
+  return path.join(getDataRoot(), ...segments);
+}
+
+export function resolveScriptPath(scriptName: string): string {
+  const dataCandidate = path.join(getDataRoot(), "scripts", scriptName);
+  if (fs.existsSync(dataCandidate)) return dataCandidate;
+  return path.join(getCodeRoot(), "scripts", scriptName);
+}
+
+function getDataPaths() {
+  const root = getDataRoot();
+  return {
+    prompts: path.join(root, "atlas", "prompts", "algophony-atlas-v0.1.jsonl"),
+    generations: path.join(root, "generations", "metadata", "generations-v0.1.jsonl"),
+    reports: path.join(root, "reports", "json"),
+    scores: path.join(root, "benchmark", "scores", "scores-v0.1.jsonl"),
+    suite: path.join(root, "benchmark", "suites", "algophony-benchmark-lite-v0.1.json"),
+    providerStatus: path.join(root, "benchmark", "exports", "provider-status.json"),
+  };
+}
 
 function safeJsonParse<T>(line: string, context: string): T | null {
   try {
@@ -108,27 +128,32 @@ function memoize<T>(load: (key: string) => T): (key: string) => T {
   };
 }
 
-const promptsMemo = memoize<Prompt[]>(() => loadJsonlFile<Prompt>(DATA_PATHS.prompts));
-const generationsMemo = memoize<Generation[]>(() => loadJsonlFile<Generation>(DATA_PATHS.generations));
-const reportsMemo = memoize<Report[]>(() => loadJsonDir<Report>(DATA_PATHS.reports));
-const scoresMemo = memoize<ScoreRecord[]>(() => loadJsonlFile<ScoreRecord>(DATA_PATHS.scores));
-const suiteMemo = memoize<BenchmarkSuite | null>(() => loadJsonFile<BenchmarkSuite>(DATA_PATHS.suite));
+const promptsMemo = memoize<Prompt[]>((key) => loadJsonlFile<Prompt>(key.split("|")[0]));
+const generationsMemo = memoize<Generation[]>((key) => loadJsonlFile<Generation>(key.split("|")[0]));
+const reportsMemo = memoize<Report[]>((key) => loadJsonDir<Report>(key.split("|")[0]));
+const scoresMemo = memoize<ScoreRecord[]>((key) => loadJsonlFile<ScoreRecord>(key.split("|")[0]));
+const suiteMemo = memoize<BenchmarkSuite | null>((key) => loadJsonFile<BenchmarkSuite>(key.split("|")[0]));
 const providerStatusMemo = memoize<ProviderStatus[]>(
-  () => loadJsonFile<ProviderStatus[]>(DATA_PATHS.providerStatus) || [],
+  (key) => loadJsonFile<ProviderStatus[]>(key.split("|")[0]) || [],
 );
 
-export const getPrompts = cache((): Prompt[] => promptsMemo(mtimeKey(DATA_PATHS.prompts)));
-export const getGenerations = cache((): Generation[] => generationsMemo(mtimeKey(DATA_PATHS.generations)));
-export const getReports = cache((): Report[] => reportsMemo(dirMtimeKey(DATA_PATHS.reports)));
-export const getScores = cache((): ScoreRecord[] => scoresMemo(mtimeKey(DATA_PATHS.scores)));
-export const getSuite = cache((): BenchmarkSuite | null => suiteMemo(mtimeKey(DATA_PATHS.suite)));
+function cacheKey(target: string, isDir = false): string {
+  return `${target}|${isDir ? dirMtimeKey(target) : mtimeKey(target)}`;
+}
+
+export const getPrompts = cache((): Prompt[] => promptsMemo(cacheKey(getDataPaths().prompts)));
+export const getGenerations = cache((): Generation[] => generationsMemo(cacheKey(getDataPaths().generations)));
+export const getReports = cache((): Report[] => reportsMemo(cacheKey(getDataPaths().reports, true)));
+export const getScores = cache((): ScoreRecord[] => scoresMemo(cacheKey(getDataPaths().scores)));
+export const getSuite = cache((): BenchmarkSuite | null => suiteMemo(cacheKey(getDataPaths().suite)));
 export const getProviderStatuses = cache((): ProviderStatus[] =>
-  providerStatusMemo(mtimeKey(DATA_PATHS.providerStatus)),
+  providerStatusMemo(cacheKey(getDataPaths().providerStatus)),
 );
 
 export function fileExists(relPath: string): boolean {
-  const target = path.resolve(REPO_ROOT, relPath);
-  const relative = path.relative(REPO_ROOT, target);
+  const root = getDataRoot();
+  const target = path.resolve(root, relPath);
+  const relative = path.relative(root, target);
   return (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) && fs.existsSync(target);
 }
 
