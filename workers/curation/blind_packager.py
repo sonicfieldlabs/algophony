@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 from pathlib import Path
 import secrets
 import tarfile
@@ -183,6 +184,25 @@ def _export_hf_parquet(split_dir: Path, records: list[dict[str, Any]], parquet_p
     table = pa.Table.from_pylist(rows)
     pq.write_table(table, str(parquet_path))
     return hashlib.sha256(parquet_path.read_bytes()).hexdigest()
+
+
+def _binary_order_correlation(records: list[dict[str, Any]]) -> float:
+    """Compute point-biserial correlation between manifest index and binary class."""
+    labels = [
+        0.0 if rec.get("source_class") == "real" else 1.0
+        for rec in records
+        if rec.get("source_class") in ("real", "synthetic")
+    ]
+    n = len(labels)
+    if n < 10 or len(set(labels)) < 2:
+        return 0.0
+    mx = (n - 1) / 2.0
+    my = sum(labels) / n
+    sx = math.sqrt(sum((idx - mx) ** 2 for idx in range(n)))
+    sy = math.sqrt(sum((y - my) ** 2 for y in labels))
+    if sx < 1e-12 or sy < 1e-12:
+        return 0.0
+    return sum((idx - mx) * (y - my) for idx, y in enumerate(labels)) / (sx * sy)
 
 
 def _write_sha256sums(public_root: Path) -> Path:
@@ -416,10 +436,24 @@ def package_blind_release(
         }
         records_by_split["diagnostic"].append(diag_rec)
 
-    # Cryptographically shuffle EVERY split
+    # Cryptographically shuffle EVERY split, rejecting rare low-N tail permutations
+    # whose manifest-order correlation with binary class would exceed Gate 0 bounds.
     csprng = secrets.SystemRandom()
-    for split_recs in records_by_split.values():
-        csprng.shuffle(split_recs)
+    csprng.shuffle(records_by_split["diagnostic"])
+    for _ in range(32):
+        for split_name in ("eval_public", "dev", "test_hidden"):
+            csprng.shuffle(records_by_split[split_name])
+        per_split_ok = all(
+            abs(_binary_order_correlation(records_by_split[s])) <= 0.20
+            for s in ("eval_public", "dev", "test_hidden")
+        )
+        combined_primary = (
+            records_by_split["eval_public"]
+            + records_by_split["dev"]
+            + records_by_split["test_hidden"]
+        )
+        if per_split_ok and abs(_binary_order_correlation(combined_primary)) <= 0.20:
+            break
 
     # Validate every emitted record against algophony-test-item.schema.json
     validator = _load_item_validator()
