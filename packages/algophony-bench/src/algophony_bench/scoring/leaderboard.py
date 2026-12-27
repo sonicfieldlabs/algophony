@@ -1,0 +1,171 @@
+"""Canonical Leaderboard JSON Exporter aligned with algophony-test-leaderboard.schema.json."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Mapping, Sequence
+
+from algophony_bench.contracts import (
+    BENCHMARK_SCHEMA_VERSION,
+    CONTAMINATION_STRATA,
+    LeaderboardExport,
+    validate_leaderboard_export,
+)
+
+DEFAULT_SIGNAL_CHANNEL: dict[str, Any] = {
+    "sample_rate_hz": 32000,
+    "channels": 1,
+    "duration_s": 10.0,
+    "hpf_hz": 30,
+    "lpf_hz": 14000,
+    "fade_ms": 30,
+    "target_lufs": -23.0,
+    "lufs_tolerance_lu": 1.0,
+    "pair_match_tolerance_lu": 0.25,
+    "true_peak_max_dbtp": -1.5,
+    "bit_depth": 16,
+}
+
+
+def _project_track1_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Project a Track 1 score report onto the locked leaderboard row keys."""
+    return {
+        "model_id": row["model_id"],
+        "model_name": row.get("model_name", row["model_id"]),
+        "provider_openness": row.get("provider_openness", "unknown"),
+        "akouo_apparatus": row.get("akouo_apparatus", {}),
+        "ALI": row["ALI"],
+        "EAI": row["EAI"],
+        "LGI": row["LGI"],
+        "ba": row["ba"],
+        "auroc": row["auroc"],
+        "s_disc": row["s_disc"],
+        "bs": row["bs"],
+        "s_prob": row["s_prob"],
+        "ece_10": row["ece_10"],
+        "s_rel": row["s_rel"],
+        "s_cal": row["s_cal"],
+        "oce": row["oce"],
+        "fa_bal": row["fa_bal"],
+        "s_faith": row["s_faith"],
+        "s_listen": row["s_listen"],
+        "coverage": row["coverage"],
+        "refusal_rate": row["refusal_rate"],
+        "order_flip_rate": row.get("order_flip_rate"),
+        "failure_modes": row["failure_modes"],
+        "strata_auroc": row.get("strata_auroc", {s: None for s in CONTAMINATION_STRATA}),
+    }
+
+
+def _project_track2_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "generator_id": row["generator_id"],
+        "generator_name": row.get("generator_name", row["generator_id"]),
+        "provider_openness": row.get("provider_openness", "unknown"),
+        "cohort": row["cohort"],
+        "n_clips": row["n_clips"],
+        "n_ratings": row["n_ratings"],
+        "ASI": row["ASI"],
+        "IND": row["IND"],
+        "EWF": row["EWF"],
+        "fool_rate": row["fool_rate"],
+        "auroc_human": row["auroc_human"],
+        "d_prime": row["d_prime"],
+        "criterion_c": row["criterion_c"],
+        "hyper_real_flag": row["hyper_real_flag"],
+        "ci95_asi": row["ci95_asi"],
+        "spatial_coherence_norm": row["spatial_coherence_norm"],
+        "ecological_plausibility_norm": row["ecological_plausibility_norm"],
+        "krippendorff_alpha": row.get("krippendorff_alpha"),
+        "elo_rating": row.get("elo_rating"),
+        "delta_elo": row.get("delta_elo"),
+    }
+
+
+def _project_gap_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "model_id": row["model_id"],
+        "model_name": row.get("model_name", row["model_id"]),
+        "generator_id": row["generator_id"],
+        "generator_name": row.get("generator_name", row["generator_id"]),
+        "human_cohort": row["human_cohort"],
+        "delta_d_prime_hm": row["delta_d_prime_hm"],
+        "delta_auroc_hm": row["delta_auroc_hm"],
+        "item_spearman_rho": row.get("item_spearman_rho"),
+        "cue_jsd": row.get("cue_jsd"),
+        "expertise_gap_d_prime": row.get("expertise_gap_d_prime"),
+        "self_recognition_delta": row.get("self_recognition_delta"),
+    }
+
+
+def build_leaderboard_export(
+    *,
+    track1_reports: Sequence[Mapping[str, Any]] = (),
+    track2_reports: Sequence[Mapping[str, Any]] = (),
+    gap_reports: Sequence[Mapping[str, Any]] = (),
+    benchmark_version: str = "0.1.0",
+    split: str = "eval_public",
+    is_illustrative_preview: bool = False,
+    dataset_summary: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble and schema-validate a canonical dual-track leaderboard export JSON."""
+    t1_rows = sorted(
+        [_project_track1_row(r) for r in track1_reports],
+        key=lambda x: (-float(x["ALI"]), -float(x["EAI"])),
+    )
+
+    t2_raw: list[Mapping[str, Any]] = []
+    for rep in track2_reports:
+        if "track2_generators" in rep and isinstance(rep["track2_generators"], list):
+            t2_raw.extend(rep["track2_generators"])
+        else:
+            t2_raw.append(rep)
+    t2_rows = sorted(
+        [_project_track2_row(r) for r in t2_raw],
+        key=lambda x: (x["cohort"] != "all", -float(x["ASI"])),
+    )
+
+    gap_raw: list[Mapping[str, Any]] = []
+    for rep in gap_reports:
+        if "coupled_gaps" in rep and isinstance(rep["coupled_gaps"], list):
+            gap_raw.extend(rep["coupled_gaps"])
+        else:
+            gap_raw.append(rep)
+    gap_rows = [_project_gap_row(r) for r in gap_raw]
+
+    # Build dataset summary from explicit metadata or infer counts from first Track 1 report
+    summary: dict[str, Any] = dict(dataset_summary or {})
+    if "split" not in summary:
+        summary["split"] = split
+    if "signal_channel" not in summary:
+        summary["signal_channel"] = dict(DEFAULT_SIGNAL_CHANNEL)
+    if "total_clips" not in summary and track1_reports:
+        c = track1_reports[0].get("counts", {})
+        summary["total_clips"] = int(c.get("n_primary", 0))
+        summary["real_clips"] = int(c.get("n_real", 0))
+        summary["synthetic_clips"] = int(c.get("n_synthetic", 0))
+        summary["diagnostic_controls"] = int(c.get("n_diagnostic", 0))
+    if "contamination_strata" not in summary:
+        strata_counts = {s: 0 for s in CONTAMINATION_STRATA}
+        if track1_reports:
+            pcs = track1_reports[0].get("per_contamination_stratum", {})
+            for s in CONTAMINATION_STRATA:
+                if s in pcs:
+                    strata_counts[s] = int(pcs[s].get("n_items", 0))
+        summary["contamination_strata"] = strata_counts
+
+    export = LeaderboardExport(
+        schema_version=BENCHMARK_SCHEMA_VERSION,
+        benchmark_version=benchmark_version,
+        is_illustrative_preview=bool(is_illustrative_preview),
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        dataset_summary=summary,
+        track1_models=t1_rows,
+        track2_generators=t2_rows,
+        coupled_gaps=gap_rows,
+    )
+    payload = export.to_dict()
+    errors = validate_leaderboard_export(payload)
+    if errors:
+        raise ValueError(f"Generated leaderboard failed schema validation: {errors}")
+    return payload
