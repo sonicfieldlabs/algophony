@@ -74,8 +74,10 @@ For a complete stack pass, workers/oida_gateway.py calls the local Oída
 gateway. listen_audio() lets Oída own perception; harness_host() accepts an
 audio-capable host report. algophony_patch() translates the result into the
 existing AKOÚŌ fields, a schema-valid compact Earworm trace, and an
-oida_gateway reference. Session tracing is always present; Akousmata
-persistence is still explicit.
+oida_gateway reference. A summary may omit the route, policy, AKOÚŌ version,
+or Earworm session. Missing fields stay null. A trace or save receipt is
+required to report durable memory. `apply_to_report()` requires an explicit
+`retention_allowed: true` from Oída. Older projections remain readable.
 
 ## Metadata Safety
 

@@ -256,8 +256,8 @@
           "type": "string",
           "enum": ["owned", "licensed", "public_domain", "unknown", "restricted", "not_applicable"]
         },
-        "local_only": { "type": "boolean" },
-        "deletion_supported": { "type": "boolean" },
+        "local_only": { "type": ["boolean", "null"] },
+        "deletion_supported": { "type": ["boolean", "null"] },
         "expires_at": {
           "oneOf": [
             { "type": "string" },

@@ -79,6 +79,71 @@ def fixture() -> dict:
 
 
 class OidaGatewayTests(unittest.TestCase):
+    def test_summary_omissions_remain_unknown_and_retained_ids_are_preserved(self):
+        import jsonschema
+
+        schema = json.loads((REPO_ROOT / "schemas/oida-gateway.schema.json").read_text())
+        result = {
+            "contract": "oida/gateway/v0.6", "outcome": "listened", "response_mode": "summary",
+            "listening_event": {"id": "evt1", "aggregate": {"title": "Pulse"},
+                                "routes": [{"route_id": "signal-health"}]},
+        }
+        projected = algophony_patch(result)
+        gateway = projected["oida_gateway"]
+        jsonschema.validate(gateway, schema)
+        for field in ("route_preset", "raw_audio_policy", "memory_persistence", "perception_path"):
+            self.assertIsNone(gateway[field])
+        self.assertIsNone(projected["earworm_trace"])
+        self.assertIsNone(projected["akouo_contract_version"])
+        result.update(trace_id="trace-1", memory_status="saved")
+        result["listening_event"].update(route_preset="deep", segment={"metadata": {"raw_audio_policy": "temp"}})
+        gateway = algophony_patch(result)["oida_gateway"]
+        jsonschema.validate(gateway, schema)
+        self.assertEqual(gateway["route_preset"], "deep")
+        self.assertEqual(gateway["raw_audio_policy"], "temp")
+        self.assertEqual(gateway["memory_persistence"], "remembered")
+        self.assertEqual(gateway["akousmata_trace_id"], "trace-1")
+        result.update(trace_id=None, memory_status="withheld", trace={})
+        gateway = algophony_patch(result)["oida_gateway"]
+        self.assertIsNone(gateway["memory_persistence"])
+        self.assertEqual(gateway["memory_status"], "withheld")
+
+    def test_references_and_unrecognized_results_are_not_listenings(self):
+        for change in (
+            {"contract": None}, {"contract": []}, {"contract": "oida/gateway/v0.99"},
+            {"outcome": "withheld"}, {"outcome": "unknown"},
+            {"listening_event": {"id": "evt1", "representation": "retained_reference"}},
+            {"listening_event": {"id": "evt1"}}, {"trace": {"id": "t", "listeningEventId": "other"}},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                algophony_patch({**fixture(), **change})
+
+    def test_inline_readings_show_actual_route_and_need_owner_permission_for_reports(self):
+        from workers.oida_gateway import apply_to_report
+
+        for representation in ("summary", "bounded_excerpt"):
+            result = fixture()
+            result["listening_event"].update(
+                representation=representation, routes=[],
+                listening_plan={"requested_preset": "auto", "resolved_preset": "music"},
+            )
+            gateway = algophony_patch(result)["oida_gateway"]
+            self.assertEqual((gateway["requested_preset"], gateway["route_preset"]), ("auto", "music"))
+            for change in ({}, {"retention_allowed": False}, {"retention_allowed": 1}):
+                with self.assertRaises(ValueError):
+                    apply_to_report({}, {**result, **change})
+            result["retention_allowed"] = True
+            self.assertTrue(apply_to_report({}, result)["oida_gateway"]["retention_allowed"])
+
+    def test_full_gateway_request_never_asks_to_save_incognito(self):
+        from workers.oida_gateway import listen_audio
+        with patch("workers.oida_gateway._post") as post:
+            listen_audio("synthetic.wav", privacy_mode="incognito", remember=True)
+        request = post.call_args.args[1]
+        self.assertEqual(request["route_preset"], "deep")
+        self.assertEqual(request["response_mode"], "full")
+        self.assertFalse(request["remember"])
+
     def test_patch_is_schema_valid_and_omits_private_paths(self):
         try:
             import jsonschema
@@ -106,10 +171,16 @@ class OidaGatewayTests(unittest.TestCase):
     def test_remembered_result_carries_trace_id(self):
         result = fixture()
         result["trace"] = {"id": "trace_algophony"}
+        result["earworm"]["session"]["policy"]["mode"] = "project_lifetime"
         patch = algophony_patch(result)
         self.assertEqual(patch["oida_gateway"]["akousmata_trace_id"], "trace_algophony")
         self.assertEqual(patch["oida_gateway"]["memory_persistence"], "remembered")
         self.assertEqual(patch["earworm_trace"]["retention_policy"]["retention_class"], "project")
+        result["earworm"]["session"].pop("policy")
+        policy = algophony_patch(result)["earworm_trace"]["retention_policy"]
+        self.assertEqual(policy["retention_class"], "unknown")
+        self.assertIsNone(policy["local_only"])
+        self.assertIsNone(policy["deletion_supported"])
 
     def test_wrong_contract_is_rejected(self):
         result = fixture()
