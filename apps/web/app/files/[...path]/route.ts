@@ -3,16 +3,18 @@ import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import path from "node:path";
 import { notFound } from "next/navigation";
+import { getDataRoot } from "../../lib/data";
 
-const REPO_ROOT = path.resolve(/* turbopackIgnore: true */ process.cwd(), "../..");
-
-const ALLOWED_ROOTS = [
-  { prefix: "atlas/prompts/", root: path.join(REPO_ROOT, "atlas", "prompts") },
-  { prefix: "generations/metadata/", root: path.join(REPO_ROOT, "generations", "metadata") },
-  { prefix: "benchmark/scores/", root: path.join(REPO_ROOT, "benchmark", "scores") },
-  { prefix: "benchmark/exports/", root: path.join(REPO_ROOT, "benchmark", "exports") },
-  { prefix: "docs/", root: path.join(REPO_ROOT, "docs") },
-];
+function getAllowedRoots() {
+  const dataRoot = getDataRoot();
+  return [
+    { prefix: "atlas/prompts/", root: path.join(dataRoot, "atlas", "prompts") },
+    { prefix: "generations/metadata/", root: path.join(dataRoot, "generations", "metadata") },
+    { prefix: "benchmark/scores/", root: path.join(dataRoot, "benchmark", "scores") },
+    { prefix: "benchmark/exports/", root: path.join(dataRoot, "benchmark", "exports") },
+    { prefix: "docs/", root: path.join(dataRoot, "docs") },
+  ];
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
@@ -27,7 +29,7 @@ export const dynamic = "force-dynamic";
 export async function GET(_: Request, { params }: { params: Promise<{ path: string[] }> }) {
   const { path: parts } = await params;
   const relPath = parts.join("/");
-  const allowed = ALLOWED_ROOTS.find((entry) => relPath.startsWith(entry.prefix));
+  const allowed = getAllowedRoots().find((entry) => relPath.startsWith(entry.prefix));
   if (!allowed) notFound();
 
   const suffix = relPath.slice(allowed.prefix.length);

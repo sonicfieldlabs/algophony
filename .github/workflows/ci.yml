@@ -39,7 +39,7 @@ jobs:
       - run: python3 scripts/run_scenario_tests.py
 
   worker-unit-tests:
-    name: Worker unit tests (contracts + drift guards)
+    name: Worker unit tests (contracts + adapters + sanitizer + curation)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -48,21 +48,37 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache: pip
       - run: python3 -m pip install -r requirements.txt
+      - run: python3 -m pip install pytest scipy soundfile pyloudnorm scikit-learn httpx
       # Cross-repo drift tests self-skip when the sibling akouo/py-akousma
       # checkouts are absent (as here); the contract and schema assertions
       # still run. Locally, run these with the siblings present.
       - run: python3 scripts/test_provider_contracts.py
       - run: python3 scripts/test_oida_gateway.py
       - run: python3 scripts/test_listening_plan.py
-      - run: python3 -m pip install pytest
-      - run: python3 -m pytest scripts/test_generate_reports.py
+      - run: python3 -m pytest scripts/test_generate_reports.py scripts/test_adapter_hardening.py scripts/test_sanitize_and_shortcuts.py scripts/test_foundry_and_packager.py
       - run: python3 scripts/test_akousmata_source.py
 
+  algophony-bench-test:
+    name: Algophony Bench SDK + HF Space grader tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python3 -m pip install -e "packages/algophony-bench[dev]"
+      - run: python3 -m pytest packages/algophony-bench
+      - run: python3 -m pytest spaces/algophony-grader/test_grader.py
+
   web-build:
-    name: Web app type-check + build
+    name: Web app type-check + tests + build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -77,6 +93,28 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
+      - run: npm install --global npm@11.19.1
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
+      - run: npm run build
+
+  blind-listen-verify:
+    name: Blind listening app type-check + tests + build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/blind-listen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/blind-listen/package-lock.json
       - run: npm install --global npm@11.19.1
       - run: npm ci
       - run: npx tsc --noEmit

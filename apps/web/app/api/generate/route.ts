@@ -6,17 +6,16 @@ import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 import { authorizeStudio } from "../../lib/studio-auth";
 import { tryAcquireStudioSlot, releaseStudioSlot } from "../../lib/concurrency";
-import { CATEGORIES } from "../../lib/data";
+import { CATEGORIES, getDataRoot, resolveScriptPath } from "../../lib/data";
 
 const execFileAsync = promisify(execFile);
-
-const REPO_ROOT = join(process.cwd(), "../..");
 
 const PROVIDER_LIMITS: Record<string, number> = {
   synth_baseline: 120,
   spectral_fm: 120,
   el_sfx: 30,
   stable_audio_3_stability_api: 360,
+  stable_audio_3_local: 47,
   stable_audio_25_stability_api: 190,
   stable_audio_25_fal: 190,
   stable_audio_25_replicate: 190,
@@ -102,15 +101,16 @@ export async function POST(request: Request) {
 
     await writeFile(tmpFile, input, "utf-8");
 
+    const dataRoot = getDataRoot();
     const { stdout } = await execFileAsync(
       "python3",
-      ["scripts/studio_generate.py", "--stdin-from", tmpFile],
+      [resolveScriptPath("studio_generate.py"), "--stdin-from", tmpFile],
       {
-        cwd: REPO_ROOT,
+        cwd: dataRoot,
         encoding: "utf-8",
         timeout: Math.max(PROVIDER_BASE_TIMEOUT_MS[providerId] ?? 120_000, duration * 4_000 + 60_000),
         maxBuffer: 10 * 1024 * 1024,
-        env: { ...process.env, PYTHONUNBUFFERED: "1" },
+        env: { ...process.env, ALGOPHONY_DATA_ROOT: dataRoot, PYTHONUNBUFFERED: "1" },
       },
     );
 

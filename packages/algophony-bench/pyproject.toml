@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "algophony-bench"
+version = "0.1.0"
+description = "Standalone evaluation SDK, runners, and dual-track scoring engine for The Algophony Test (Acousmatic Turing Test & Epistemic Listening Benchmark)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "Sonic Field Labs" }
+]
+keywords = [
+  "audio-benchmark",
+  "audio-llm",
+  "bioacoustics",
+  "field-recording",
+  "synthetic-audio",
+  "soundscape",
+  "evaluation",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Multimedia :: Sound/Audio :: Analysis",
+]
+dependencies = [
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "jsonschema>=4.20",
+]
+
+[project.optional-dependencies]
+hf = [
+  "datasets>=2.19",
+  "transformers>=4.51",
+  "torch>=2.3",
+  "accelerate>=0.30",
+  "soundfile>=0.12",
+  "librosa>=0.10",
+]
+api = [
+  "google-genai>=1.0",
+  "openai>=1.50",
+  "httpx>=0.27",
+]
+probes = [
+  "scikit-learn>=1.4",
+  "onnxruntime>=1.18",
+  "laion-clap>=1.1.4",
+  "soundfile>=0.12",
+]
+judge = [
+  "openai>=1.50",
+  "httpx>=0.27",
+]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+algophony-bench = "algophony_bench.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

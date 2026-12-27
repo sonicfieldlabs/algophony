@@ -17,6 +17,7 @@ export default function Sidebar({ playgroundEnabled }: { playgroundEnabled: bool
 
   const items: Item[] = [
     { href: "/", icon: "◈", label: "Overview" },
+    { href: "/algophony-test", icon: "⟁", label: "Algophony Test" },
     { href: "/atlas", icon: "◎", label: "Atlas" },
     { href: "/prompts", icon: "✎", label: "Prompts" },
     { href: "/generations", icon: "⟳", label: "Generations" },

@@ -1,0 +1,23 @@
+# Dependencies & build output
+node_modules/
+.next/
+out/
+coverage/
+next-env.d.ts
+*.tsbuildinfo
+
+# Environment
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Generated local data & demo audio fixtures
+.demo-bundle/
+.data/
+*.wav
+*.flac
+*.mp3
+
+# OS
+.DS_Store

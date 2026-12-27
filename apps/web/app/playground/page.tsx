@@ -1,14 +1,16 @@
 import { notFound } from "next/navigation";
+import { getPlaygroundPageConfig } from "../lib/playground-config";
 import PlaygroundClient from "./PlaygroundClient";
 
-const PLAYGROUND_ENABLED = process.env.ALGOPHONY_ENABLE_PLAYGROUND === "true";
+export const dynamic = "force-dynamic";
 
 export default function PlaygroundPage() {
-  if (!PLAYGROUND_ENABLED) {
+  const { enabled, tokenRequired } = getPlaygroundPageConfig();
+  if (!enabled) {
     notFound();
   }
-  // If a token is configured server-side, surface it to the client so it can
-  // attach `x-playground-token` on /api/generate and /api/upload requests.
-  const playgroundToken = process.env.ALGOPHONY_PLAYGROUND_TOKEN || "";
-  return <PlaygroundClient playgroundToken={playgroundToken} />;
+  // Security boundary: NEVER serialize ALGOPHONY_PLAYGROUND_TOKEN into client
+  // React props or SSR HTML. Pass only a boolean indicating whether the client
+  // must prompt the operator for their session token.
+  return <PlaygroundClient tokenRequired={tokenRequired} />;
 }

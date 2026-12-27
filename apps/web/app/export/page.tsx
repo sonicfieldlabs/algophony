@@ -8,6 +8,9 @@ export default function ExportPage() {
     ["Generations JSONL", "generations/metadata/generations-v0.1.jsonl"],
     ["Scores JSONL", "benchmark/scores/scores-v0.1.jsonl"],
     ["Provider Status JSON", "benchmark/exports/provider-status.json"],
+    ["Algophony Test Leaderboard JSON", "benchmark/exports/algophony-test-leaderboard.json"],
+    ["Algophony Test Preview Schema JSON", "benchmark/exports/algophony-test-leaderboard.preview.json"],
+    ["Algophony Test Protocol Spec", "docs/algophony-test-protocol.md"],
   ].filter(([, relPath]) => fileExists(relPath));
   return (
     <>
