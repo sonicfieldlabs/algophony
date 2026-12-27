@@ -9,8 +9,10 @@ from algophony_bench.contracts import (
     BENCHMARK_SCHEMA_VERSION,
     CONTAMINATION_STRATA,
     LeaderboardExport,
+    normalize_provider_openness,
     validate_leaderboard_export,
 )
+from algophony_bench.registry import MODEL_REGISTRY
 
 DEFAULT_SIGNAL_CHANNEL: dict[str, Any] = {
     "sample_rate_hz": 32000,
@@ -26,13 +28,63 @@ DEFAULT_SIGNAL_CHANNEL: dict[str, Any] = {
     "bit_depth": 16,
 }
 
+DEFAULT_UNEVALUATED_SHORTCUT_AUDIT: dict[str, Any] = {
+    "gate0_passed": None,
+    "gate1_passed": None,
+    "gate1_pooled_auroc": None,
+    "gate1_worst_generator_auroc": None,
+    "gate1_worst_generator": None,
+    "gate1_pooled_ba": None,
+    "gate2_passed": None,
+    "gate2_max_cross_sim": None,
+}
+
+
+def _resolve_openness(raw: Any, entity_id: str) -> str:
+    if isinstance(raw, str) and raw.strip():
+        norm = normalize_provider_openness(raw, entity_id=entity_id)
+        if raw.strip().lower() not in {"unknown", ""}:
+            return norm
+    spec = MODEL_REGISTRY.get(entity_id)
+    if spec is not None:
+        return normalize_provider_openness(spec.provider_openness, entity_id=entity_id)
+    return normalize_provider_openness(None, entity_id=entity_id)
+
+
+def _normalize_shortcut_audit(summary: Mapping[str, Any]) -> dict[str, Any]:
+    raw = summary.get("shortcut_audit")
+    if not isinstance(raw, Mapping):
+        raw = summary.get("shortcut_audit_summary")
+    if not isinstance(raw, Mapping):
+        return dict(DEFAULT_UNEVALUATED_SHORTCUT_AUDIT)
+
+    gate1_passed = raw.get("gate1_passed")
+    if gate1_passed is None and raw.get("gate1_status") is not None:
+        gate1_passed = str(raw["gate1_status"]).strip().upper() == "PASS"
+
+    gate2_sim = raw.get("gate2_max_cross_sim")
+    if gate2_sim is None:
+        gate2_sim = raw.get("gate2_max_cross_class_similarity")
+
+    out = dict(raw)
+    out.setdefault("gate0_passed", raw.get("gate0_passed"))
+    out["gate1_passed"] = gate1_passed
+    out.setdefault("gate1_pooled_auroc", raw.get("gate1_pooled_auroc"))
+    out.setdefault("gate1_worst_generator_auroc", raw.get("gate1_worst_generator_auroc"))
+    out.setdefault("gate1_worst_generator", raw.get("gate1_worst_generator"))
+    out.setdefault("gate1_pooled_ba", raw.get("gate1_pooled_ba"))
+    out.setdefault("gate2_passed", raw.get("gate2_passed"))
+    out["gate2_max_cross_sim"] = gate2_sim
+    return out
+
 
 def _project_track1_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """Project a Track 1 score report onto the locked leaderboard row keys."""
+    model_id = str(row["model_id"])
     return {
-        "model_id": row["model_id"],
-        "model_name": row.get("model_name", row["model_id"]),
-        "provider_openness": row.get("provider_openness", "unknown"),
+        "model_id": model_id,
+        "model_name": row.get("model_name", model_id),
+        "provider_openness": _resolve_openness(row.get("provider_openness"), model_id),
         "akouo_apparatus": row.get("akouo_apparatus", {}),
         "ALI": row["ALI"],
         "EAI": row["EAI"],
@@ -58,10 +110,11 @@ def _project_track1_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _project_track2_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    gen_id = str(row["generator_id"])
     return {
-        "generator_id": row["generator_id"],
-        "generator_name": row.get("generator_name", row["generator_id"]),
-        "provider_openness": row.get("provider_openness", "unknown"),
+        "generator_id": gen_id,
+        "generator_name": row.get("generator_name", gen_id),
+        "provider_openness": _resolve_openness(row.get("provider_openness"), gen_id),
         "cohort": row["cohort"],
         "n_clips": row["n_clips"],
         "n_ratings": row["n_ratings"],
@@ -137,15 +190,33 @@ def build_leaderboard_export(
     summary: dict[str, Any] = dict(dataset_summary or {})
     if "split" not in summary:
         summary["split"] = split
-    if "signal_channel" not in summary:
+    if "signal_channel" not in summary or not isinstance(summary["signal_channel"], Mapping):
         summary["signal_channel"] = dict(DEFAULT_SIGNAL_CHANNEL)
-    if "total_clips" not in summary and track1_reports:
-        c = track1_reports[0].get("counts", {})
-        summary["total_clips"] = int(c.get("n_primary", 0))
-        summary["real_clips"] = int(c.get("n_real", 0))
-        summary["synthetic_clips"] = int(c.get("n_synthetic", 0))
-        summary["diagnostic_controls"] = int(c.get("n_diagnostic", 0))
-    if "contamination_strata" not in summary:
+    else:
+        merged_sc = dict(DEFAULT_SIGNAL_CHANNEL)
+        merged_sc.update(summary["signal_channel"])
+        summary["signal_channel"] = merged_sc
+
+    summary["shortcut_audit"] = _normalize_shortcut_audit(summary)
+
+    if "total_clips" not in summary:
+        if track1_reports:
+            c = track1_reports[0].get("counts", {})
+            summary["total_clips"] = int(c.get("n_primary", 0))
+            summary["real_clips"] = int(c.get("n_real", 0))
+            summary["synthetic_clips"] = int(c.get("n_synthetic", 0))
+            summary["diagnostic_controls"] = int(c.get("n_diagnostic", 0))
+        else:
+            summary["total_clips"] = 0
+            summary.setdefault("real_clips", 0)
+            summary.setdefault("synthetic_clips", 0)
+            summary.setdefault("diagnostic_controls", 0)
+    else:
+        summary.setdefault("real_clips", 0)
+        summary.setdefault("synthetic_clips", 0)
+        summary.setdefault("diagnostic_controls", 0)
+
+    if "contamination_strata" not in summary or not isinstance(summary["contamination_strata"], Mapping):
         strata_counts = {s: 0 for s in CONTAMINATION_STRATA}
         if track1_reports:
             pcs = track1_reports[0].get("per_contamination_stratum", {})
@@ -153,6 +224,10 @@ def build_leaderboard_export(
                 if s in pcs:
                     strata_counts[s] = int(pcs[s].get("n_items", 0))
         summary["contamination_strata"] = strata_counts
+    else:
+        merged_strata = {s: 0 for s in CONTAMINATION_STRATA}
+        merged_strata.update(summary["contamination_strata"])
+        summary["contamination_strata"] = merged_strata
 
     export = LeaderboardExport(
         schema_version=BENCHMARK_SCHEMA_VERSION,

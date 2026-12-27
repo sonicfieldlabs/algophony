@@ -67,6 +67,11 @@
       "enum": ["real", "synthetic", "hybrid", "diagnostic_control", null],
       "description": "Sealed ground-truth class. MUST be omitted from public eval_public manifests."
     },
+    "auxiliary_origin": {
+      "type": ["string", "null"],
+      "enum": ["pure_real", "hybrid_composite", "fully_synthetic", null],
+      "description": "Fine-grained origin metadata keeping Tier 3 hybrid clips inside the 50/50 primary binary pool."
+    },
     "diagnostic_stratum": {
       "type": ["string", "null"],
       "enum": [

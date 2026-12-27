@@ -199,7 +199,7 @@ class AudioProbeRunner(BaseAudioRunner):
         phase_a = {
             "scene_summary": f"Embedding probe ({self.model_name}) acoustic profile with top inferred layers: {', '.join(s['label'] for s in sources)}.",
             "source_inventory": sources,
-            "acoustic_observations": f"Contrastive embedding score p_synthetic={p_syn:.4f}.",
+            "acoustic_observations": [f"Contrastive embedding score p_synthetic={p_syn:.4f}."],
         }
         if phase == "phase_a":
             return json.dumps(phase_a)

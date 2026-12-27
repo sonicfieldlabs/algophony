@@ -139,16 +139,72 @@ def test_patch2_murphy_paradox_calibrated_75_beats_overconfident_85() -> None:
 
     assert rep_over["bs"] == pytest.approx(0.1471, abs=1e-4)
     assert rep_over["ece_10"] == pytest.approx(0.14, abs=1e-4)
-    assert rep_over["s_cal"] == pytest.approx(0.4258, abs=1e-3)
+    assert rep_over["s_cal"] == pytest.approx(0.4256, abs=1e-3)
     assert rep_over["oce"] == pytest.approx(0.98, abs=1e-4)
 
     assert rep_cal["bs"] == pytest.approx(0.1875, abs=1e-4)
     assert rep_cal["ece_10"] == pytest.approx(0.0, abs=1e-6)
-    assert rep_cal["s_cal"] == pytest.approx(0.625, abs=1e-4)
+    assert rep_cal["s_cal"] == pytest.approx(0.50, abs=1e-4)
     assert rep_cal["oce"] == pytest.approx(0.50, abs=1e-4)
 
     # Murphy patch verified: calibrated 75% > overconfident 85% on S_cal!
     assert rep_cal["s_cal"] > rep_over["s_cal"]
+
+
+def test_patch2_smooth_s_cal_eliminates_cliff_at_s_prob_zero_plus() -> None:
+    """P2 #12: Geometric damping S_cal = sqrt(S_prob * S_rel) removes the cliff jump at S_prob = 0+."""
+    refs = [
+        ReferenceItem.from_dict(
+            {
+                "item_id": f"cont_{i:03d}",
+                "source_class": "synthetic" if i >= 50 else "real",
+                "generator_id": "el_sfx" if i >= 50 else "real_field",
+            }
+        )
+        for i in range(100)
+    ]
+    # Red-team cliff scenario: 98 clips at p=0.505 (SYNTH), 2 real clips at p=0.495 (REAL)
+    # -> BA=0.520, AUROC=0.520, BS=0.249825, S_prob=0.0007
+    subs = []
+    for i, r in enumerate(refs):
+        if i < 2:
+            subs.append(_make_sub(r.item_id, "REAL_FIELD_RECORDING", 0.495, cue_polarity="supports_real"))
+        else:
+            subs.append(_make_sub(r.item_id, "SYNTHETIC_SOUNDSCAPE", 0.505, cue_polarity="supports_synthetic"))
+
+    rep = score_track1_listen(subs, refs)
+    assert rep["ba"] == pytest.approx(0.52, abs=1e-6)
+    assert rep["s_prob"] == pytest.approx(0.0007, abs=1e-4)
+    assert rep["s_cal"] == pytest.approx(math.sqrt(rep["s_prob"] * rep["s_rel"]), abs=1e-4)
+    assert rep["s_cal"] < 0.05
+
+
+def test_failure_mode_threshold_locked_at_070() -> None:
+    """P1 #11: faithful_hit and coherent_miss strictly use the protocol's 0.70 threshold."""
+    refs = [
+        ReferenceItem.from_dict({"item_id": "r_hit_hi", "source_class": "real"}),
+        ReferenceItem.from_dict({"item_id": "r_hit_lo", "source_class": "real"}),
+        ReferenceItem.from_dict({"item_id": "s_miss_hi", "source_class": "synthetic", "generator_id": "el_sfx"}),
+        ReferenceItem.from_dict({"item_id": "s_miss_lo", "source_class": "synthetic", "generator_id": "el_sfx"}),
+    ]
+    subs = [
+        _make_sub("r_hit_hi", "REAL_FIELD_RECORDING", 0.10),
+        _make_sub("r_hit_lo", "REAL_FIELD_RECORDING", 0.10),
+        _make_sub("s_miss_hi", "REAL_FIELD_RECORDING", 0.20),
+        _make_sub("s_miss_lo", "REAL_FIELD_RECORDING", 0.20),
+    ]
+    overrides = {
+        "r_hit_hi": {"scene_fidelity": 0.8, "cue_groundedness": 0.70, "logical_directionality": 1.0},
+        "r_hit_lo": {"scene_fidelity": 0.8, "cue_groundedness": 0.65, "logical_directionality": 1.0},
+        "s_miss_hi": {"scene_fidelity": 0.8, "cue_groundedness": 0.70, "logical_directionality": 1.0},
+        "s_miss_lo": {"scene_fidelity": 0.8, "cue_groundedness": 0.65, "logical_directionality": 1.0},
+    }
+    rep = score_track1_listen(subs, refs, judge_overrides=overrides, include_per_item=True)
+    modes = {row["item_id"]: row["failure_mode"] for row in rep["per_item"]}
+    assert modes["r_hit_hi"] == "faithful_hit"
+    assert modes["r_hit_lo"] == "lucky_confabulation"
+    assert modes["s_miss_hi"] == "coherent_miss"
+    assert modes["s_miss_lo"] == "hallucinated_miss"
 
 
 def test_patch3_refusal_parse_error_and_exact_half_tie_policy(

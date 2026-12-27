@@ -32,6 +32,10 @@
       "type": "string",
       "format": "date-time"
     },
+    "preview_notice": {
+      "type": ["string", "null"],
+      "description": "Optional explanatory banner notice when is_illustrative_preview is true."
+    },
     "dataset_summary": {
       "type": "object",
       "additionalProperties": true,
@@ -94,13 +98,14 @@
             "gate2_max_cross_sim"
           ],
           "properties": {
-            "gate0_passed": { "type": "boolean" },
-            "gate1_passed": { "type": "boolean" },
-            "gate1_pooled_auroc": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-            "gate1_worst_generator_auroc": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "gate0_passed": { "type": ["boolean", "null"] },
+            "gate1_passed": { "type": ["boolean", "null"] },
+            "gate1_pooled_auroc": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+            "gate1_worst_generator_auroc": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
             "gate1_worst_generator": { "type": ["string", "null"] },
-            "gate1_pooled_ba": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-            "gate2_max_cross_sim": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+            "gate1_pooled_ba": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+            "gate2_passed": { "type": ["boolean", "null"] },
+            "gate2_max_cross_sim": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 }
           }
         },
         "contamination_strata": {

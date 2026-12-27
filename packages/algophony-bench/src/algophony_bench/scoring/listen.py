@@ -13,6 +13,7 @@ from algophony_bench.contracts import (
     CONTAMINATION_STRATA,
     ReferenceItem,
     SubmissionRecord,
+    normalize_provider_openness,
 )
 from algophony_bench.scoring.judge import OfflineDeterministicJudge
 from algophony_bench.scoring.stats import compute_auroc
@@ -26,6 +27,8 @@ FAILURE_MODE_KEYS: tuple[str, ...] = (
     "hallucinated_miss",
     "refusal_or_parse_fail",
 )
+
+FAITHFUL_ALIGNMENT_THRESHOLD: float = 0.70
 
 
 def _is_valid_submission(sub: SubmissionRecord | None) -> bool:
@@ -52,16 +55,14 @@ def _classify_failure_mode(
     """Mutually exclusive, collectively exhaustive (MECE) 6-way failure-mode partition."""
     if not is_valid:
         return "refusal_or_parse_fail"
+    if logical_directionality == 0.0:
+        return "self_contradiction"
     if is_correct:
-        if logical_directionality == 0.0:
-            return "self_contradiction"
-        if cue_groundedness < 0.5 or alignment < 0.5:
+        if alignment < FAITHFUL_ALIGNMENT_THRESHOLD:
             return "lucky_confabulation"
         return "faithful_hit"
     # Miss (or exact p=0.50 tie broken against model)
-    if logical_directionality == 0.0:
-        return "self_contradiction"
-    if cue_groundedness < 0.5:
+    if cue_groundedness < FAITHFUL_ALIGNMENT_THRESHOLD:
         return "hallucinated_miss"
     return "coherent_miss"
 
@@ -359,10 +360,10 @@ def score_track1_listen(
     ece_10 = _compute_ece_10(valid_y, valid_p, n_total=n_total, n_invalid=n_invalid)
     s_prob = max(0.0, 1.0 - (bs / bs_ref)) if bs_ref > 0.0 else 0.0
     s_rel = max(0.0, 1.0 - 4.0 * ece_10)
-    # Zero-probabilistic-skill guard: prevents constant base-rate predictors (BS >= bs_ref, S_prob == 0)
-    # from claiming free reliability points on EAI. For all models with BS < bs_ref (S_prob > 0),
-    # S_cal is identically 0.5 * (S_prob + S_rel).
-    s_cal = 0.5 * (s_prob + s_rel) if s_prob > 0.0 else 0.0
+    # Smooth geometric damping eliminates the step discontinuity at S_prob = 0+ while
+    # guaranteeing S_cal == 0 whenever S_prob == 0 (constant base-rate predictors) and
+    # preserving Murphy-patch dominance of calibrated 75% over overconfident 85%.
+    s_cal = math.sqrt(s_prob * s_rel)
     oce = float(np.mean(oce_terms)) if oce_terms else 0.0
 
     # ------------------------------------------------------------------
@@ -485,11 +486,15 @@ def score_track1_listen(
         }
 
     meta_in = dict(model_metadata or {})
+    resolved_model_id = str(meta_in.get("model_id", "unknown_model"))
     result: dict[str, Any] = {
-        "model_id": meta_in.get("model_id", "unknown_model"),
-        "model_name": meta_in.get("model_name", meta_in.get("display_name", meta_in.get("model_id", "unknown_model"))),
+        "model_id": resolved_model_id,
+        "model_name": meta_in.get("model_name", meta_in.get("display_name", resolved_model_id)),
         "model_family": meta_in.get("model_family", "unknown"),
-        "provider_openness": meta_in.get("provider_openness", "unknown"),
+        "provider_openness": normalize_provider_openness(
+            meta_in.get("provider_openness"),
+            entity_id=resolved_model_id,
+        ),
         "akouo_apparatus": meta_in.get("akouo_apparatus", {}),
         # Co-primary & composite scores (exact #20 synced keys)
         "ALI": round(ali, 4),

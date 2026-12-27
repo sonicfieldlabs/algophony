@@ -126,3 +126,39 @@ test("parseAlgophonyTestLeaderboard rejects malformed payloads and invalid failu
   delete missingFlag.is_illustrative_preview;
   assert.equal(parseAlgophonyTestLeaderboard(missingFlag), null);
 });
+
+test("parseAlgophonyTestLeaderboard accepts nullable live export fields and string akouo_apparatus", () => {
+  const valid = JSON.parse(
+    fs.readFileSync(
+      path.join(REPO_ROOT, "benchmark", "exports", "algophony-test-leaderboard.preview.json"),
+      "utf-8",
+    ),
+  );
+  const liveLike = structuredClone(valid);
+  liveLike.is_illustrative_preview = false;
+  delete liveLike.preview_notice;
+  liveLike.dataset_summary.shortcut_audit = {
+    gate0_passed: null,
+    gate1_passed: null,
+    gate1_pooled_auroc: null,
+    gate1_worst_generator_auroc: null,
+    gate1_worst_generator: null,
+    gate1_pooled_ba: null,
+    gate2_passed: null,
+    gate2_max_cross_sim: null,
+  };
+  liveLike.track1_models[0].order_flip_rate = null;
+  liveLike.track1_models[0].akouo_apparatus = "audio_token_model (native WAV)";
+  liveLike.track2_generators[0].krippendorff_alpha = null;
+  liveLike.coupled_gaps[0].item_spearman_rho = null;
+  liveLike.coupled_gaps[0].cue_jsd = null;
+  liveLike.coupled_gaps[0].expertise_gap_d_prime = null;
+
+  const parsed = parseAlgophonyTestLeaderboard(liveLike, { forcePreview: false });
+  assert.ok(parsed, "expected live export with nullable metrics and string apparatus to parse");
+  assert.equal(parsed.is_illustrative_preview, false);
+  assert.equal(parsed.track1_models[0].order_flip_rate, null);
+  assert.equal(parsed.track1_models[0].akouo_apparatus, "audio_token_model (native WAV)");
+  assert.equal(parsed.track2_generators[0].krippendorff_alpha, null);
+  assert.equal(parsed.coupled_gaps[0].item_spearman_rho, null);
+});

@@ -30,7 +30,10 @@ export interface SealedCorpus {
   readonly byId: ReadonlyMap<string, SealedCorpusItem>;
 }
 
-function normalizeSourceClass(raw: unknown): CanonicalSourceClass | null {
+function normalizeSourceClass(
+  raw: unknown,
+  rec?: Record<string, unknown>,
+): CanonicalSourceClass | "skip_diagnostic" | null {
   if (typeof raw !== "string") return null;
   const s = raw.trim().toLowerCase();
   if (
@@ -50,6 +53,20 @@ function normalizeSourceClass(raw: unknown): CanonicalSourceClass | null {
     s === "hybrid"
   ) {
     return "synthetic";
+  }
+  if (s === "diagnostic_control" || s === "diagnostic") {
+    const stratum =
+      typeof rec?.diagnostic_stratum === "string"
+        ? rec.diagnostic_stratum.trim().toLowerCase()
+        : "";
+    if (
+      rec?.is_attention_check === true ||
+      stratum === "procedural_anchor" ||
+      stratum === "procedural"
+    ) {
+      return "synthetic";
+    }
+    return "skip_diagnostic";
   }
   return null;
 }
@@ -118,7 +135,13 @@ export function parseSealedKeyContent(content: string): SealedCorpus {
 
     const sourceClass = normalizeSourceClass(
       rec.source_class ?? rec.ground_truth ?? rec.label ?? rec.class,
+      rec,
     );
+    if (sourceClass === "skip_diagnostic") {
+      // Non-anchor diagnostic strata (e.g. sa3_same_roundtrip, impossible_ecology)
+      // stay quarantined outside the Track 2 binary pool.
+      continue;
+    }
     if (!sourceClass) {
       throw new Error(
         `Sealed key item "${rawId}" has missing or invalid source_class.`,
@@ -145,8 +168,14 @@ export function parseSealedKeyContent(content: string): SealedCorpus {
 
     const rawAttnRole =
       typeof rec.attention_role === "string" ? rec.attention_role.trim() : null;
+    const diagStratum =
+      typeof rec.diagnostic_stratum === "string"
+        ? rec.diagnostic_stratum.trim().toLowerCase()
+        : "";
     const isAttentionCheck =
       rec.is_attention_check === true ||
+      diagStratum === "procedural_anchor" ||
+      diagStratum === "procedural" ||
       rawAttnRole === "high_consensus_real" ||
       rawAttnRole === "procedural_control";
 
@@ -159,7 +188,9 @@ export function parseSealedKeyContent(content: string): SealedCorpus {
           : "procedural_control"
       : null;
 
-    const rawDur = Number(rec.duration_sec ?? rec.duration ?? DEFAULT_CLIP_DURATION_SEC);
+    const rawDur = Number(
+      rec.duration_s ?? rec.duration_sec ?? rec.duration ?? DEFAULT_CLIP_DURATION_SEC,
+    );
     const durationSec =
       Number.isFinite(rawDur) && rawDur > 0 ? rawDur : DEFAULT_CLIP_DURATION_SEC;
 

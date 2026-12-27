@@ -3,7 +3,7 @@ import os from "os";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { HumanResponseSchema } from "@/lib/contracts";
-import { clearCorpusCache } from "@/lib/server/corpus";
+import { clearCorpusCache, parseSealedKeyContent } from "@/lib/server/corpus";
 import { PlaybackCoverageTracker } from "@/lib/utils";
 import { POST as startSession } from "@/app/api/session/start/route";
 import { POST as respondSession } from "@/app/api/session/respond/route";
@@ -373,5 +373,74 @@ describe("Playback Gating, Fail-Closed Admin Auth & Export Schema Conformance", 
         parsed.perceived_layers.length,
       );
     }
+  });
+
+  it("parses blind_packager diagnostic_control anchors, duration_s, playback_device='other', and nullable note", () => {
+    const packagedLines = [
+      {
+        item_id: "alg_v1_eval_aaa1111111",
+        source_class: "real",
+        matched_pair_id: "pair_01",
+        duration_s: 10.0,
+        is_attention_check: false,
+      },
+      {
+        item_id: "alg_v1_diag_proc000001",
+        source_class: "diagnostic_control",
+        diagnostic_stratum: "procedural_anchor",
+        duration_s: 9.5,
+        is_attention_check: true,
+      },
+      {
+        item_id: "alg_v1_diag_same000001",
+        source_class: "diagnostic_control",
+        diagnostic_stratum: "sa3_same_roundtrip",
+        duration_s: 10.0,
+        is_attention_check: false,
+      },
+      {
+        item_id: "alg_v1_diag_imp0000001",
+        source_class: "diagnostic_control",
+        diagnostic_stratum: "impossible_ecology",
+        duration_s: 10.0,
+        is_attention_check: false,
+      },
+    ];
+
+    const corpus = parseSealedKeyContent(
+      packagedLines.map((r) => JSON.stringify(r)).join("\n"),
+    );
+    expect(corpus.items).toHaveLength(2);
+    const proc = corpus.byId.get("alg_v1_diag_proc000001");
+    expect(proc).toBeDefined();
+    expect(proc!.source_class).toBe("synthetic");
+    expect(proc!.is_attention_check).toBe(true);
+    expect(proc!.attention_role).toBe("procedural_control");
+    expect(proc!.duration_sec).toBe(9.5);
+    expect(corpus.byId.has("alg_v1_diag_same000001")).toBe(false);
+    expect(corpus.byId.has("alg_v1_diag_imp0000001")).toBe(false);
+
+    const validHuman = HumanResponseSchema.parse({
+      response_id: "resp_other_null_01",
+      session_id: "sess_other_null_01",
+      rater_id_hash: "a".repeat(64),
+      item_id: "alg_v1_eval_aaa1111111",
+      submitted_at: "2026-12-27T18:00:00Z",
+      cohort: "general",
+      playback_device: "other",
+      headphone_check_passed: false,
+      authenticity_rating: 3,
+      spatial_coherence: 4,
+      ecological_plausibility: 4,
+      cue_types: ["gut_feeling"],
+      perceived_layers: ["biophony"],
+      note: null,
+      playback_ratio: 0.9,
+      play_count: 1,
+      reaction_time_ms: 12000,
+      is_attention_check: false,
+    });
+    expect(validHuman.playback_device).toBe("other");
+    expect(validHuman.note).toBeNull();
   });
 });

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from algophony_bench.contracts import (
     ReferenceSceneCard,
@@ -322,13 +322,18 @@ def check_acoustic_contradictions(
 
 def evaluate_listening_grounding_stage1(
     scene_summary: str,
-    acoustic_observations: str,
+    acoustic_observations: str | Sequence[str],
     source_inventory: list[SourceInventoryItem],
     ref_card: ReferenceSceneCard,
     *,
     scene_fidelity_override: float | None = None,
 ) -> dict[str, Any]:
     """Deterministic Stage 1 ontology matcher and acoustic guardrail scorer for Pillar 4."""
+    obs_text = (
+        acoustic_observations
+        if isinstance(acoustic_observations, str)
+        else " ".join(str(x) for x in acoustic_observations if str(x).strip())
+    )
     heard_items = [s for s in source_inventory if s.claim_status == "heard"]
     inferred_items = [s for s in source_inventory if s.claim_status == "inferred"]
     # undetermined items receive strictly zero penalty
@@ -399,7 +404,7 @@ def evaluate_listening_grounding_stage1(
     if _GPS_OR_EXACT_PLACE_RE.search(heard_text_joined):
         overclaim_violations.append("unverifiable_location_claimed_heard")
 
-    full_phase_a_text = f"{scene_summary}\n{acoustic_observations}\n{heard_text_joined}"
+    full_phase_a_text = f"{scene_summary}\n{obs_text}\n{heard_text_joined}"
     contradictions = check_acoustic_contradictions(full_phase_a_text, ref_card.acoustic_guardrails)
     overclaim_violations.extend(contradictions)
 
@@ -419,13 +424,13 @@ def evaluate_listening_grounding_stage1(
             ]
         )
         ref_tokens = tokenize_acoustic(ref_scene_text)
-        pred_scene_tokens = tokenize_acoustic(f"{scene_summary} {acoustic_observations}")
+        pred_scene_tokens = tokenize_acoustic(f"{scene_summary} {obs_text}")
         if not scene_summary.strip():
             scene_fidelity = 0.0
         elif ref_tokens:
             overlap = len(ref_tokens & pred_scene_tokens) / max(1, min(len(ref_tokens), 12))
             has_spatial_or_temporal = any(
-                k in f"{scene_summary} {acoustic_observations}".lower()
+                k in f"{scene_summary} {obs_text}".lower()
                 for k in (
                     "foreground", "background", "midground", "close", "distant",
                     "ambient", "canopy", "layer", "evolv", "steady", "loop", "repeat",

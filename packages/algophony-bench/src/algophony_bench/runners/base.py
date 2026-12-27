@@ -38,7 +38,7 @@ class BaseAudioRunner(abc.ABC):
     model_id: str = "unknown"
     model_name: str = "Unknown Model"
     model_family: str = "unknown"
-    provider_openness: str = "unknown"
+    provider_openness: str = "open_weights_local"
 
     def akouo_apparatus(self) -> dict[str, Any]:
         return {

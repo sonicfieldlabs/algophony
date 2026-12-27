@@ -96,16 +96,29 @@ function fmtSigned(v: number, digits = 2): string {
 }
 
 function apparatusSummary(m: Track1ModelEntry): string {
-  const sr = m.akouo_apparatus.input_sample_rate_hz
-    ? `${(m.akouo_apparatus.input_sample_rate_hz / 1000).toFixed(0)}kHz`
+  const app = m.akouo_apparatus;
+  if (typeof app === "string") {
+    return app.trim() || "apparatus n/a";
+  }
+  const substrate =
+    (typeof app.substrate === "string" && app.substrate) ||
+    (typeof app.backend === "string" && app.backend) ||
+    (typeof app.hf_or_api_id === "string" && app.hf_or_api_id) ||
+    "audio-model";
+  const sr = app.input_sample_rate_hz
+    ? `${(app.input_sample_rate_hz / 1000).toFixed(0)}kHz`
     : "sr n/a";
-  const ch =
-    m.akouo_apparatus.input_channels === 1
-      ? "mono"
-      : m.akouo_apparatus.input_channels === 2
-        ? "stereo"
-        : "";
-  return [m.akouo_apparatus.substrate, sr, ch].filter(Boolean).join(" · ");
+  const chCount = app.input_channels ?? app.channels;
+  const ch = chCount === 1 ? "mono" : chCount === 2 ? "stereo" : "";
+  return [substrate, sr, ch].filter(Boolean).join(" · ");
+}
+
+function apparatusBlindSpots(m: Track1ModelEntry): string[] {
+  const app = m.akouo_apparatus;
+  if (typeof app === "string" || !Array.isArray(app.known_blind_spots)) {
+    return [];
+  }
+  return app.known_blind_spots;
 }
 
 export default function AlgophonyTestClient({
@@ -247,8 +260,16 @@ export default function AlgophonyTestClient({
           <div className="at-audit-item">
             <div className="at-audit-label">Gate 0 · Container</div>
             <div className="at-audit-val">
-              <span className={`badge ${audit.gate0_passed ? "badge-keep" : "badge-reject"}`}>
-                {audit.gate0_passed ? "PASS" : "FAIL"}
+              <span
+                className={`badge ${
+                  audit.gate0_passed === true
+                    ? "badge-keep"
+                    : audit.gate0_passed === false
+                      ? "badge-reject"
+                      : "badge-revise"
+                }`}
+              >
+                {audit.gate0_passed === true ? "PASS" : audit.gate0_passed === false ? "FAIL" : "—"}
               </span>
               <span className="at-audit-sub">
                 {audit.gate0_header_bytes ?? 44}B RIFF · {audit.gate0_metadata_chunks_found ?? 0} extra chunks
@@ -258,11 +279,20 @@ export default function AlgophonyTestClient({
           <div className="at-audit-item">
             <div className="at-audit-label">Gate 1 · Pooled Probe</div>
             <div className="at-audit-val">
-              <span className={`badge ${audit.gate1_passed ? "badge-keep" : "badge-reject"}`}>
-                AUROC {fmtNum(audit.gate1_pooled_auroc)}
+              <span
+                className={`badge ${
+                  audit.gate1_passed === true
+                    ? "badge-keep"
+                    : audit.gate1_passed === false
+                      ? "badge-reject"
+                      : "badge-revise"
+                }`}
+              >
+                AUROC {audit.gate1_pooled_auroc != null ? fmtNum(audit.gate1_pooled_auroc) : "—"}
               </span>
               <span className="at-audit-sub">
-                BA {fmtPct(audit.gate1_pooled_ba)} (cap ≤ {fmtNum(audit.gate1_auroc_threshold ?? 0.58, 2)} / ≤ 55%)
+                BA {audit.gate1_pooled_ba != null ? fmtPct(audit.gate1_pooled_ba) : "—"} (cap ≤{" "}
+                {fmtNum(audit.gate1_auroc_threshold ?? 0.58, 2)} / ≤ 55%)
               </span>
             </div>
           </div>
@@ -271,20 +301,30 @@ export default function AlgophonyTestClient({
             <div className="at-audit-val">
               <span
                 className={`badge ${
-                  audit.gate1_worst_generator_auroc <= (audit.gate1_auroc_threshold ?? 0.58)
-                    ? "badge-keep"
-                    : "badge-reject"
+                  audit.gate1_worst_generator_auroc == null
+                    ? "badge-revise"
+                    : audit.gate1_worst_generator_auroc <= (audit.gate1_auroc_threshold ?? 0.58)
+                      ? "badge-keep"
+                      : "badge-reject"
                 }`}
               >
-                AUROC {fmtNum(audit.gate1_worst_generator_auroc)}
+                AUROC {audit.gate1_worst_generator_auroc != null ? fmtNum(audit.gate1_worst_generator_auroc) : "—"}
               </span>
-              <span className="at-audit-sub">{audit.gate1_worst_generator}</span>
+              <span className="at-audit-sub">{audit.gate1_worst_generator ?? "—"}</span>
             </div>
           </div>
           <div className="at-audit-item">
             <div className="at-audit-label">Gate 2 · Cross-Split Sim</div>
             <div className="at-audit-val">
-              <span className={`badge ${audit.gate2_passed !== false ? "badge-keep" : "badge-revise"}`}>
+              <span
+                className={`badge ${
+                  audit.gate2_passed === false
+                    ? "badge-revise"
+                    : audit.gate2_max_cross_sim != null
+                      ? "badge-keep"
+                      : "badge-revise"
+                }`}
+              >
                 max cos {audit.gate2_max_cross_sim != null ? fmtNum(audit.gate2_max_cross_sim, 2) : "—"}
               </span>
               <span className="at-audit-sub">threshold &lt; 0.92 · whole-session family holdout</span>
@@ -538,7 +578,11 @@ export default function AlgophonyTestClient({
                                   <span>S_cal: <strong>{fmtNum(m.s_cal)}</strong> · OCE: <strong>{fmtNum(m.oce)}</strong></span>
                                   <span>S_faith: <strong>{fmtNum(m.s_faith)}</strong> (FA_bal {fmtPct(m.fa_bal)})</span>
                                   <span>S_listen: <strong>{fmtNum(m.s_listen)}</strong></span>
-                                  <span>Coverage: <strong>{fmtPct(m.coverage)}</strong> · Refusal: <strong>{fmtPct(m.refusal_rate)}</strong> · Order Flip: <strong>{fmtPct(m.order_flip_rate)}</strong></span>
+                                  <span>
+                                    Coverage: <strong>{fmtPct(m.coverage)}</strong> · Refusal:{" "}
+                                    <strong>{fmtPct(m.refusal_rate)}</strong> · Order Flip:{" "}
+                                    <strong>{m.order_flip_rate !== null ? fmtPct(m.order_flip_rate) : "—"}</strong>
+                                  </span>
                                 </div>
                               </div>
                               <div>
@@ -553,7 +597,7 @@ export default function AlgophonyTestClient({
                                     ] as ContaminationStratum[]
                                   ).map((k) => (
                                     <span key={k}>
-                                      {k}: <strong>{m.strata_auroc[k] !== null ? fmtNum(m.strata_auroc[k]!) : "n/a"}</strong>
+                                      {k}: <strong>{m.strata_auroc[k] !== null ? fmtNum(m.strata_auroc[k]!) : "—"}</strong>
                                     </span>
                                   ))}
                                 </div>
@@ -561,8 +605,8 @@ export default function AlgophonyTestClient({
                               <div>
                                 <div className="at-expanded-title">AKOÚŌ Apparatus Blind Spots</div>
                                 <div className="at-kv-list">
-                                  {(m.akouo_apparatus.known_blind_spots || []).length > 0 ? (
-                                    m.akouo_apparatus.known_blind_spots!.map((spot) => (
+                                  {apparatusBlindSpots(m).length > 0 ? (
+                                    apparatusBlindSpots(m).map((spot) => (
                                       <span key={spot}>• {spot}</span>
                                     ))
                                   ) : (
@@ -632,7 +676,7 @@ export default function AlgophonyTestClient({
               </thead>
               <tbody>
                 {sortedTrack2.map((g, idx) => (
-                  <tr key={g.generator_id} className={g.hyper_real_flag ? "at-row-hyperreal" : undefined}>
+                  <tr key={`${g.generator_id}-${g.cohort}`} className={g.hyper_real_flag ? "at-row-hyperreal" : undefined}>
                     <td className="mono-cell">{idx + 1}</td>
                     <td>
                       <div className="at-model-name">
@@ -698,7 +742,9 @@ export default function AlgophonyTestClient({
                       </span>
                       <div className="table-note">c {fmtSigned(g.criterion_c, 3)}</div>
                     </td>
-                    <td className="mono-cell">{fmtNum(g.krippendorff_alpha, 2)}</td>
+                    <td className="mono-cell">
+                      {g.krippendorff_alpha !== null ? fmtNum(g.krippendorff_alpha, 2) : "—"}
+                    </td>
                     <td className="mono-cell">
                       {g.delta_elo !== null ? (
                         <>
@@ -706,7 +752,7 @@ export default function AlgophonyTestClient({
                           <div className="table-note">Elo {g.elo_rating}</div>
                         </>
                       ) : (
-                        <span className="table-note">n/a</span>
+                        <span className="table-note">—</span>
                       )}
                     </td>
                   </tr>
@@ -745,7 +791,7 @@ export default function AlgophonyTestClient({
               </thead>
               <tbody>
                 {leaderboard.coupled_gaps.map((gap) => {
-                  const orthogonal = gap.item_spearman_rho < 0.3;
+                  const orthogonal = gap.item_spearman_rho !== null && gap.item_spearman_rho < 0.3;
                   const barWidth = Math.min(50, Math.abs(gap.delta_d_prime_hm) * 32);
                   const humanAdv = gap.delta_d_prime_hm >= 0;
                   return (
@@ -778,7 +824,7 @@ export default function AlgophonyTestClient({
                       </td>
                       <td className="mono-cell">{fmtSigned(gap.delta_auroc_hm, 2)}</td>
                       <td className="mono-cell">
-                        <strong>{fmtNum(gap.item_spearman_rho, 2)}</strong>
+                        <strong>{gap.item_spearman_rho !== null ? fmtNum(gap.item_spearman_rho, 2) : "—"}</strong>
                         {orthogonal && (
                           <div>
                             <span className="at-badge-ortho">Perceptual Orthogonalization</span>
@@ -786,20 +832,28 @@ export default function AlgophonyTestClient({
                         )}
                       </td>
                       <td className="mono-cell" style={{ minWidth: 130 }}>
-                        {fmtNum(gap.cue_jsd, 2)}
-                        <div className="at-mini-track" style={{ marginTop: 4 }}>
-                          <div
-                            className="at-mini-fill at-fill-jsd"
-                            style={{ width: `${Math.min(100, gap.cue_jsd * 100)}%` }}
-                          />
-                        </div>
+                        {gap.cue_jsd !== null ? (
+                          <>
+                            {fmtNum(gap.cue_jsd, 2)}
+                            <div className="at-mini-track" style={{ marginTop: 4 }}>
+                              <div
+                                className="at-mini-fill at-fill-jsd"
+                                style={{ width: `${Math.min(100, gap.cue_jsd * 100)}%` }}
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          "—"
+                        )}
                       </td>
-                      <td className="mono-cell">{fmtSigned(gap.expertise_gap_d_prime, 2)}</td>
+                      <td className="mono-cell">
+                        {gap.expertise_gap_d_prime !== null ? fmtSigned(gap.expertise_gap_d_prime, 2) : "—"}
+                      </td>
                       <td className="mono-cell">
                         {gap.self_recognition_delta !== null ? (
                           fmtSigned(gap.self_recognition_delta, 2)
                         ) : (
-                          <span className="table-note">cross-family</span>
+                          <span className="table-note">—</span>
                         )}
                       </td>
                     </tr>

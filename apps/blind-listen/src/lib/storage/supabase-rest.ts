@@ -32,7 +32,7 @@ interface SupabaseRowResponse {
   ecological_plausibility: number;
   cue_types_json: string;
   perceived_layers_json: string;
-  note: string;
+  note: string | null;
   playback_ratio: number;
   play_count: number;
   reaction_time_ms: number;
@@ -93,7 +93,7 @@ function mapRowToResponse(row: SupabaseRowResponse): HumanResponseRecord {
     perceived_layers: JSON.parse(
       row.perceived_layers_json,
     ) as HumanResponseRecord["perceived_layers"],
-    note: row.note ?? "",
+    note: row.note ?? null,
     playback_ratio: row.playback_ratio,
     play_count: row.play_count,
     reaction_time_ms: row.reaction_time_ms,

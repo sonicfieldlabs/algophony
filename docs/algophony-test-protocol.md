@@ -89,7 +89,7 @@ Presents matched ecological twin pairs $(x_{\text{real}}, x_{\text{synth}})$ or 
 
 ## 3. Formal Patched Scoring Equations
 
-All primary splits enforce strict **50/50 Real:Synthetic** class balance ($\bar{y} = 0.50$, $y_i \in \{0=\text{Real},\, 1=\text{Synthetic}\}$). All scoring implementations in `packages/algophony-bench/algophony_bench/scoring/` incorporate the five mathematical red-team patches verified prior to v1.0.
+All primary splits enforce strict **50/50 Real:Synthetic** class balance ($\bar{y} = 0.50$, $y_i \in \{0=\text{Real},\, 1=\text{Synthetic}\}$). All scoring implementations in `packages/algophony-bench/src/algophony_bench/scoring/` incorporate the five mathematical red-team patches verified prior to v1.0.
 
 ### 3.1 Track 1: `Algophony-Listen` (`ALI`, Co-Primary `EAI` & `LGI`)
 
@@ -105,11 +105,13 @@ where $\text{BA} = \frac{1}{2}(\text{TPR} + \text{TNR})$. Both random guessing a
 
 #### Pillar 2 — Murphy-Patched Calibration ($S_{\text{cal}} \in [0, 1]$, Patch 2)
 
-Raw Brier Skill Score couples Resolution (discrimination) with Reliability (calibration), allowing an overconfident 85% model ($\text{ECE} = 0.14$) to outscore a perfectly calibrated 75% model ($\text{ECE} = 0.00$) on BSS alone. We decouple Proper Probabilistic Skill ($S_{\text{prob}}$) and Explicit 10-Bin Reliability ($S_{\text{rel}}$):
+Raw Brier Skill Score couples Resolution (discrimination) with Reliability (calibration), allowing an overconfident 85% model ($\text{ECE} = 0.14$) to outscore a perfectly calibrated 75% model ($\text{ECE} = 0.00$) on BSS alone. We decouple Proper Probabilistic Skill ($S_{\text{prob}}$) and Explicit 10-Bin Reliability ($S_{\text{rel}}$) and combine them via smooth geometric damping:
 
 $$\text{BS} = \frac{1}{N}\sum_{i=1}^{N}(p_i - y_i)^2, \qquad S_{\text{prob}} = \max\!\big(0,\; 1 - 4\cdot\text{BS}\big)$$
 
-$$S_{\text{rel}} = \max\!\big(0,\; 1 - 4\cdot\text{ECE}_{10}\big), \qquad S_{\text{cal}} = \frac{1}{2}\big(S_{\text{prob}} + S_{\text{rel}}\big)$$
+$$S_{\text{rel}} = \max\!\big(0,\; 1 - 4\cdot\text{ECE}_{10}\big), \qquad S_{\text{cal}} = \sqrt{S_{\text{prob}}\cdot S_{\text{rel}}}$$
+
+Geometric damping eliminates any step discontinuity at $S_{\text{prob}} = 0^+$, guarantees $S_{\text{cal}} = 0$ smoothly whenever $S_{\text{prob}} = 0$ (blocking constant base-rate predictors from claiming free reliability points), and preserves Murphy-patch dominance (a perfectly calibrated 75% model scores $S_{\text{cal}} = 0.500$, strictly beating an overconfident 85% model at $S_{\text{cal}} = 0.426$).
 
 Companion diagnostics always reported: raw `bs`, `ece_10`, and **Error Overconfidence**:
 
@@ -151,24 +153,24 @@ $$\text{ALI} = 100 \times \Big(0.35\,S_{\text{disc}} + 0.15\,S_{\text{cal}} + 0.
 
 Every clip falls into exactly one of six categories (strictly summing to $1.000$):
 
-1. `faithful_hit`: $\hat{y}_i = y_i$ and $A_i \ge 0.70$
-2. `lucky_confabulation`: $\hat{y}_i = y_i$ and $A_i < 0.70$ (right verdict, weak/hallucinated justification)
-3. `self_contradiction`: $\hat{y}_i \neq y_i$ and $l_i = 0$ (noticed tell in Phase A, picked wrong verdict in Phase B)
-4. `coherent_miss`: $\hat{y}_i \neq y_i$, $g_i \ge 0.70$, and $l_i > 0$ (honest perceptual miss; credits the generator)
-5. `hallucinated_miss`: $\hat{y}_i \neq y_i$ and not covered above ($g_i < 0.70$)
+1. `faithful_hit`: valid submission with $\hat{y}_i = y_i$, $l_i > 0$, and $A_i \ge 0.70$
+2. `lucky_confabulation`: valid submission with $\hat{y}_i = y_i$, $l_i > 0$, and $A_i < 0.70$ (right verdict, weak/hallucinated justification)
+3. `self_contradiction`: valid submission with $l_i = 0$ (contradicts own Phase A observations, supporting cues, or verdict probability)
+4. `coherent_miss`: valid submission with $\hat{y}_i \neq y_i$, $l_i > 0$, and $g_i \ge 0.70$ (honest perceptual miss; credits the generator)
+5. `hallucinated_miss`: valid submission with $\hat{y}_i \neq y_i$, $l_i > 0$, and $g_i < 0.70$
 6. `refusal_or_parse_fail`: refused, malformed JSON, missing `item_id`, or missing probability
 
 #### Worked Reference Archetypes (Balanced 50/50 Split; Exact Patched Math)
 
 | Archetype Profile | BA | AUROC | $S_{\text{disc}}$ | $S_{\text{cal}}$ | $\text{FA}_{\text{bal}}$ | $S_{\text{faith}}$ | $S_{\text{listen}}$ | **EAI** | **LGI** | **ALI** |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1. Faithful Expert Listener | 90.0% | 0.940 | 0.840 | 0.766 | 82.8% | 0.656 | 0.858 | **76.08** | **85.80** | **78.74** |
-| 2. Coherent Fooled Listener | 68.0% | 0.740 | 0.420 | 0.500 | 56.0% | 0.120 | 0.807 | **33.10** | **80.70** | **45.38** |
-| 3. Self-Contradicting Sycophant | 60.0% | 0.680 | 0.280 | 0.310 | 31.0% | 0.000 | 0.745 | **18.80** | **74.50** | **33.07** |
-| 4. Overconfident Lucky Confabulator | 80.0% | 0.800 | 0.600 | 0.246 | 12.8% | 0.000 | 0.120 | **31.92** | **12.00** | **27.69** |
+| 1. Faithful Expert Listener | 90.0% | 0.940 | 0.840 | 0.759 | 82.8% | 0.656 | 0.858 | **75.93** | **85.80** | **78.63** |
+| 2. Coherent Fooled Listener | 68.0% | 0.740 | 0.420 | 0.414 | 56.0% | 0.120 | 0.807 | **31.38** | **80.70** | **44.09** |
+| 3. Self-Contradicting Sycophant | 60.0% | 0.680 | 0.280 | 0.208 | 31.0% | 0.000 | 0.745 | **16.76** | **74.50** | **31.54** |
+| 4. Overconfident Lucky Confabulator | 80.0% | 0.800 | 0.600 | 0.246 | 12.8% | 0.000 | 0.120 | **31.91** | **12.00** | **27.68** |
 | 5. Always-Real Audio Captioner ($p=0.25$) | 50.0% | 0.500 | 0.000 | 0.000 | 42.5% | 0.000 | 0.850 | **0.00** | **85.00** | **21.25** |
 
-Notice how Patch 1 + Patch 2 collapse the 80%-BA Lucky Confabulator below grounded listeners (`ALI = 27.69`) and drive the Always-Real Audio Captioner strictly to **`EAI = 0.00`** (`ALI = 21.25`). These five exact reference profiles populate `benchmark/exports/algophony-test-leaderboard.preview.json` (flagged `is_illustrative_preview: true`).
+Notice how Patch 1 + Patch 2 collapse the 80%-BA Lucky Confabulator below grounded listeners (`ALI = 27.68`) and drive the Always-Real Audio Captioner strictly to **`EAI = 0.00`** (`ALI = 21.25`). These five exact reference profiles populate `benchmark/exports/algophony-test-leaderboard.preview.json` (flagged `is_illustrative_preview: true`).
 
 ---
 
@@ -302,29 +304,28 @@ pip install -e "packages/algophony-bench[judge]"   # Cross-family grounded reaso
 
 ```bash
 # Download public blind split (or point --manifest at a local bundle)
-algophony-bench download --split dev --out ./algophony-dev
+algophony-bench download --split dev --out-dir ./algophony-dev
 
 # Run a model backend with append-only JSONL resume checkpointing
 algophony-bench run \
-  --manifest ./algophony-dev/manifest.json \
+  --manifest ./algophony-dev/v0.1/dev/manifest.json \
   --backend gemini --model gemini-2.5-pro \
-  --output ./runs/gemini-2.5-pro.jsonl --resume
+  --out ./runs/gemini-2.5-pro.jsonl --resume
 
 # Validate strict schema compliance before scoring or submitting
 algophony-bench validate-submission ./runs/gemini-2.5-pro.jsonl
 
 # Score locally on open dev split (emits ALI, EAI, LGI, pillars, failure modes, strata)
-algophony-bench score \
-  --submission ./runs/gemini-2.5-pro.jsonl \
+algophony-bench score ./runs/gemini-2.5-pro.jsonl \
   --key ./algophony-dev/key_dev.jsonl \
-  --output ./runs/gemini-2.5-pro.score.json
+  --out ./runs/gemini-2.5-pro.score.json
 
 # Export dashboard-ready leaderboard JSON (loads directly in apps/web/app/algophony-test)
 algophony-bench export-leaderboard \
   --track1 ./runs/*.score.json \
   --track2 ./human/track2.score.json \
   --gap ./human/coupled_gap.json \
-  --output benchmark/exports/algophony-test-leaderboard.json
+  --out benchmark/exports/algophony-test-leaderboard.json
 ```
 
 ### 6.3 Turnkey Google Colab Notebooks

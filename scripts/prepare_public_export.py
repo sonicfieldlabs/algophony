@@ -23,8 +23,11 @@ INCLUDE_ROOTS = [
     "apps",
     "atlas/taxonomies",
     "docs",
+    "notebooks",
+    "packages",
     "schemas",
     "scripts",
+    "spaces",
     "studio",
     "workers",
 ]
@@ -39,6 +42,8 @@ INCLUDE_FILES = [
     "requirements-cloud.txt",
     "requirements-local-audio.txt",
     "requirements-local-macos-mlx.txt",
+    "benchmark/DATASET_CARD.md",
+    "benchmark/exports/algophony-test-leaderboard.preview.json",
     "benchmark/exports/provider-status.json",
 ]
 
@@ -56,7 +61,11 @@ EXCLUDE_PATTERNS = [
     "**/node_modules/**",
     "**/dist/**",
     "**/build/**",
+    "**/*.egg-info/**",
     "**/*.log",
+    ".algophony/**",
+    "apps/blind-listen/.blind-listen-data/**",
+    "apps/blind-listen/.demo-bundle/**",
     "apps/web/.algophony-bench/**",
     "studio/.algophony-studio/**",
     "studio/ref/**",
@@ -103,9 +112,9 @@ README_TEXT = {
 }
 
 PRIVATE_PATH_PATTERNS = [
-    "/" + "Users" + "/",
-    "/" + "home" + "/",
-    "C:" + "\\Users\\",
+    re.compile(re.escape("/" + "Users" + "/") + r"\w+/"),
+    re.compile(re.escape("/" + "home" + "/") + r"\w+/"),
+    re.compile(re.escape("C:" + "\\Users\\") + r"\w+\\"),
 ]
 
 
@@ -165,7 +174,7 @@ def validate_no_private_paths(out_dir: Path) -> list[str]:
             continue
         text = path.read_text(errors="ignore")
         for pattern in PRIVATE_PATH_PATTERNS:
-            if pattern in text:
+            if pattern.search(text):
                 errors.append(path.relative_to(out_dir).as_posix())
                 break
     return errors

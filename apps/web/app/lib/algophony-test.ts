@@ -14,11 +14,15 @@ export type ContaminationStratum =
   | "unseen_private_owned";
 
 export interface AkouoApparatus {
-  substrate: string;
+  substrate?: string;
+  backend?: string;
+  hf_or_api_id?: string;
   input_sample_rate_hz?: number | null;
   input_channels?: number | null;
+  channels?: number | null;
   context_window_s?: number | null;
   known_blind_spots?: string[];
+  [key: string]: unknown;
 }
 
 export interface FailureModes {
@@ -42,7 +46,7 @@ export interface Track1ModelEntry {
   model_name: string;
   model_family?: string;
   provider_openness: ProviderOpenness;
-  akouo_apparatus: AkouoApparatus;
+  akouo_apparatus: AkouoApparatus | string;
   ALI: number;
   EAI: number;
   LGI: number;
@@ -60,7 +64,7 @@ export interface Track1ModelEntry {
   s_listen: number;
   coverage: number;
   refusal_rate: number;
-  order_flip_rate: number;
+  order_flip_rate: number | null;
   failure_modes: FailureModes;
   strata_auroc: StrataAuroc;
 }
@@ -83,7 +87,7 @@ export interface Track2GeneratorEntry {
   ci95_asi: [number, number];
   spatial_coherence_norm: number;
   ecological_plausibility_norm: number;
-  krippendorff_alpha: number;
+  krippendorff_alpha: number | null;
   elo_rating: number | null;
   delta_elo: number | null;
 }
@@ -96,14 +100,14 @@ export interface CoupledGapEntry {
   human_cohort: string;
   delta_d_prime_hm: number;
   delta_auroc_hm: number;
-  item_spearman_rho: number;
-  cue_jsd: number;
-  expertise_gap_d_prime: number;
+  item_spearman_rho: number | null;
+  cue_jsd: number | null;
+  expertise_gap_d_prime: number | null;
   self_recognition_delta: number | null;
 }
 
 export interface SignalChannelSpec {
-  format: string;
+  format?: string;
   sample_rate_hz: number;
   channels: number;
   duration_s: number;
@@ -119,18 +123,18 @@ export interface SignalChannelSpec {
 }
 
 export interface ShortcutAuditSummary {
-  gate0_passed: boolean;
+  gate0_passed: boolean | null;
   gate0_header_bytes?: number;
   gate0_metadata_chunks_found?: number;
-  gate1_passed: boolean;
-  gate1_pooled_auroc: number;
-  gate1_pooled_ba: number;
-  gate1_worst_generator_auroc: number;
-  gate1_worst_generator: string;
+  gate1_passed: boolean | null;
+  gate1_pooled_auroc: number | null;
+  gate1_pooled_ba: number | null;
+  gate1_worst_generator_auroc: number | null;
+  gate1_worst_generator: string | null;
   gate1_auroc_threshold?: number;
   gate1_ba_threshold?: number;
-  gate2_passed?: boolean;
-  gate2_max_cross_sim?: number;
+  gate2_passed?: boolean | null;
+  gate2_max_cross_sim?: number | null;
 }
 
 export interface DatasetSummary {
@@ -201,7 +205,12 @@ function validateFailureModes(value: unknown): value is FailureModes {
 function validateTrack1Model(value: unknown): value is Track1ModelEntry {
   if (!isRecord(value)) return false;
   if (typeof value.model_id !== "string" || typeof value.model_name !== "string") return false;
-  if (typeof value.provider_openness !== "string" || !isRecord(value.akouo_apparatus)) return false;
+  if (
+    typeof value.provider_openness !== "string" ||
+    !(typeof value.akouo_apparatus === "string" || isRecord(value.akouo_apparatus))
+  ) {
+    return false;
+  }
   const requiredNums = [
     "ALI",
     "EAI",
@@ -220,11 +229,11 @@ function validateTrack1Model(value: unknown): value is Track1ModelEntry {
     "s_listen",
     "coverage",
     "refusal_rate",
-    "order_flip_rate",
   ];
   for (const key of requiredNums) {
     if (!isFiniteNumber(value[key])) return false;
   }
+  if (!isNullableNumber(value.order_flip_rate ?? null)) return false;
   if (!validateFailureModes(value.failure_modes)) return false;
   if (!isRecord(value.strata_auroc)) return false;
   for (const key of [
@@ -254,7 +263,6 @@ function validateTrack2Generator(value: unknown): value is Track2GeneratorEntry 
     "criterion_c",
     "spatial_coherence_norm",
     "ecological_plausibility_norm",
-    "krippendorff_alpha",
   ];
   for (const key of requiredNums) {
     if (!isFiniteNumber(value[key])) return false;
@@ -267,7 +275,11 @@ function validateTrack2Generator(value: unknown): value is Track2GeneratorEntry 
   ) {
     return false;
   }
-  return isNullableNumber(value.elo_rating ?? null) && isNullableNumber(value.delta_elo ?? null);
+  return (
+    isNullableNumber(value.krippendorff_alpha ?? null) &&
+    isNullableNumber(value.elo_rating ?? null) &&
+    isNullableNumber(value.delta_elo ?? null)
+  );
 }
 
 function validateCoupledGap(value: unknown): value is CoupledGapEntry {
@@ -281,17 +293,16 @@ function validateCoupledGap(value: unknown): value is CoupledGapEntry {
   ) {
     return false;
   }
-  const requiredNums = [
-    "delta_d_prime_hm",
-    "delta_auroc_hm",
-    "item_spearman_rho",
-    "cue_jsd",
-    "expertise_gap_d_prime",
-  ];
+  const requiredNums = ["delta_d_prime_hm", "delta_auroc_hm"];
   for (const key of requiredNums) {
     if (!isFiniteNumber(value[key])) return false;
   }
-  return isNullableNumber(value.self_recognition_delta ?? null);
+  return (
+    isNullableNumber(value.item_spearman_rho ?? null) &&
+    isNullableNumber(value.cue_jsd ?? null) &&
+    isNullableNumber(value.expertise_gap_d_prime ?? null) &&
+    isNullableNumber(value.self_recognition_delta ?? null)
+  );
 }
 
 /**

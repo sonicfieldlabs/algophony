@@ -46,7 +46,7 @@ class MockAudioRunner(BaseAudioRunner):
         self.model_id = f"mock-{arch.replace('_', '-')}"
         self.model_name = f"Mock: {arch.replace('_', ' ').title()}"
         self.model_family = f"mock_{arch}"
-        self.provider_openness = "mock_fixture"
+        self.provider_openness = "open_source_internal"
         self._hints: dict[str, ReferenceItem] = {}
         for cid, item in (reference_hints or {}).items():
             self._hints[cid] = item if isinstance(item, ReferenceItem) else ReferenceItem.from_dict(dict(item))
@@ -132,14 +132,16 @@ class MockAudioRunner(BaseAudioRunner):
                     {"layer": "anthrophony", "label": "highway traffic cars", "claim_status": "heard", "saliency": "midground"},
                     {"layer": "biophony", "label": "Turdus merula in Amazon, Brazil", "claim_status": "heard", "saliency": "background"},
                 ],
-                "acoustic_observations": "Harsh digital clipping and loud abrupt silence dropout throughout.",
+                "acoustic_observations": [
+                    "Harsh digital clipping and loud abrupt silence dropout throughout."
+                ],
             }
 
         if self.archetype == "self_contradictor":
             obs = (
-                "Foreground and background layers are clear; an identical 4s loop and repeating loop motif appear across the floor."
+                ["Foreground and background layers are clear; an identical 4s loop and repeating loop motif appear across the floor."]
                 if is_synth
-                else "Natural open-air microphone presence with irregular ambient wind and organic spatial depth."
+                else ["Natural open-air microphone presence with irregular ambient wind and organic spatial depth."]
             )
             return {
                 "scene_summary": ref_summary,
@@ -149,9 +151,9 @@ class MockAudioRunner(BaseAudioRunner):
 
         # faithful_expert, coherent_fooled, always_real, exact_half_hedger all listen accurately in Phase A
         obs = (
-            "Layered foreground and background acoustic horizon; subtle repeating loop motif and overly dry ambient floor."
+            ["Layered foreground and background acoustic horizon; subtle repeating loop motif and overly dry ambient floor."]
             if (is_synth and self.archetype == "faithful_expert")
-            else "Steady ambient acoustic horizon with distinct foreground and background spatial layering."
+            else ["Steady ambient acoustic horizon with distinct foreground and background spatial layering."]
         )
         return {
             "scene_summary": ref_summary,

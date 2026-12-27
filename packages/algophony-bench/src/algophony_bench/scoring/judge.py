@@ -237,7 +237,12 @@ class OfflineDeterministicJudge:
             return 0.0
 
         # Check Phase A unprimed synthetic tell ignored by high-confidence REAL Phase B verdict
-        phase_a_text = f"{phase_a.scene_summary} {phase_a.acoustic_observations}"
+        obs_joined = (
+            phase_a.acoustic_observations
+            if isinstance(phase_a.acoustic_observations, str)
+            else " ".join(phase_a.acoustic_observations)
+        )
+        phase_a_text = f"{phase_a.scene_summary} {obs_joined}"
         if verdict == "REAL_FIELD_RECORDING" and p_syn < 0.35 and _PHASE_A_SYNTH_TELL_RE.search(phase_a_text):
             # Unless rationale explicitly explains why the Phase A pattern is physically natural
             rationale_explains = bool(

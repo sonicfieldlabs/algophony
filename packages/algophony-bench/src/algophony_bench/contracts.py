@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from jsonschema import Draft202012Validator
 
@@ -47,7 +48,16 @@ CANONICAL_CUE_TYPES: tuple[str, ...] = (
     "temporal_causality",
 )
 
-ALL_CUE_TYPES: tuple[str, ...] = CANONICAL_CUE_TYPES + ("gut_feeling", "other")
+HUMAN_CUE_TYPES: tuple[str, ...] = CANONICAL_CUE_TYPES + ("gut_feeling",)
+
+ALL_CUE_TYPES: tuple[str, ...] = HUMAN_CUE_TYPES + ("other",)
+
+PROVIDER_OPENNESS_VALUES: tuple[str, ...] = (
+    "open_source_internal",
+    "open_weights_local",
+    "open_code_hosted",
+    "closed_api",
+)
 
 CUE_POLARITIES: tuple[str, ...] = (
     "supports_real",
@@ -70,7 +80,7 @@ CONTAMINATION_STRATA: tuple[str, ...] = (
 )
 
 EXPERT_COHORTS: frozenset[str] = frozenset(
-    {"field_recordist", "bioacoustician", "audio_engineer", "expert"}
+    {"field_recordist", "bioacoustician", "audio_engineer"}
 )
 
 HUMAN_COHORTS: tuple[str, ...] = (
@@ -79,14 +89,13 @@ HUMAN_COHORTS: tuple[str, ...] = (
     "audio_engineer",
     "ai_researcher",
     "general",
-    "expert",
 )
 
 PLAYBACK_DEVICES: tuple[str, ...] = (
     "studio_headphones",
     "consumer_headphones",
     "speakers",
-    "unknown",
+    "other",
 )
 
 # ---------------------------------------------------------------------------
@@ -224,15 +233,15 @@ HUMAN_RESPONSE_SCHEMA: dict[str, Any] = {
         "ecological_plausibility": {"type": "integer", "minimum": 1, "maximum": 5},
         "cue_types": {
             "type": "array",
-            "items": {"type": "string", "enum": list(ALL_CUE_TYPES)},
+            "items": {"type": "string", "enum": list(HUMAN_CUE_TYPES)},
         },
         "perceived_layers": {
             "type": "array",
             "items": {"type": "string", "enum": list(PRIMARY_AUDIO_LAYERS)},
         },
-        "note": {"type": "string"},
+        "note": {"type": ["string", "null"]},
         "playback_ratio": {"type": "number", "minimum": 0.0},
-        "play_count": {"type": "integer", "minimum": 0},
+        "play_count": {"type": "integer", "minimum": 1},
         "reaction_time_ms": {"type": "number", "minimum": 0},
         "is_attention_check": {"type": "boolean"},
     },
@@ -258,9 +267,38 @@ LEADERBOARD_SCHEMA: dict[str, Any] = {
         "benchmark_version": {"type": "string"},
         "is_illustrative_preview": {"type": "boolean"},
         "generated_at": {"type": "string"},
-        "dataset_summary": {"type": "object"},
-        "track1_models": {"type": "array", "items": {"type": "object"}},
-        "track2_generators": {"type": "array", "items": {"type": "object"}},
+        "preview_notice": {"type": ["string", "null"]},
+        "dataset_summary": {
+            "type": "object",
+            "required": [
+                "split",
+                "total_clips",
+                "real_clips",
+                "synthetic_clips",
+                "diagnostic_controls",
+                "signal_channel",
+                "shortcut_audit",
+                "contamination_strata",
+            ],
+        },
+        "track1_models": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "provider_openness": {"type": "string", "enum": list(PROVIDER_OPENNESS_VALUES)},
+                },
+            },
+        },
+        "track2_generators": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "provider_openness": {"type": "string", "enum": list(PROVIDER_OPENNESS_VALUES)},
+                },
+            },
+        },
         "coupled_gaps": {"type": "array", "items": {"type": "object"}},
     },
 }
@@ -323,24 +361,34 @@ class SupportingCue:
         )
 
 
+def normalize_acoustic_observations(raw: Any) -> list[str]:
+    """Normalize acoustic_observations input (str or list[str]) to canonical list[str]."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    text = str(raw).strip()
+    return [text] if text else []
+
+
 @dataclass
 class PhaseAResponse:
     scene_summary: str
     source_inventory: list[SourceInventoryItem] = field(default_factory=list)
-    acoustic_observations: str = ""
+    acoustic_observations: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.acoustic_observations = normalize_acoustic_observations(self.acoustic_observations)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "scene_summary": self.scene_summary,
             "source_inventory": [item.to_dict() for item in self.source_inventory],
-            "acoustic_observations": self.acoustic_observations,
+            "acoustic_observations": list(self.acoustic_observations),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PhaseAResponse:
-        obs = data.get("acoustic_observations", "")
-        if isinstance(obs, list):
-            obs = "; ".join(str(x) for x in obs)
         inv = [
             SourceInventoryItem.from_dict(x)
             for x in (data.get("source_inventory") or [])
@@ -349,7 +397,7 @@ class PhaseAResponse:
         return cls(
             scene_summary=str(data.get("scene_summary", "")),
             source_inventory=inv,
-            acoustic_observations=str(obs),
+            acoustic_observations=normalize_acoustic_observations(data.get("acoustic_observations")),
         )
 
 
@@ -472,7 +520,7 @@ class HumanResponseRecord:
     ecological_plausibility: int
     cue_types: list[str]
     perceived_layers: list[str]
-    note: str
+    note: str | None
     playback_ratio: float
     play_count: int
     reaction_time_ms: float
@@ -483,6 +531,11 @@ class HumanResponseRecord:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HumanResponseRecord:
+        raw_dev = str(data.get("playback_device", "other")).strip().lower()
+        if raw_dev == "unknown" or raw_dev not in PLAYBACK_DEVICES:
+            raw_dev = "other"
+        raw_note = data.get("note", "")
+        note = None if raw_note is None else str(raw_note)
         return cls(
             response_id=str(data["response_id"]),
             session_id=str(data["session_id"]),
@@ -490,14 +543,14 @@ class HumanResponseRecord:
             item_id=str(data["item_id"]),
             submitted_at=str(data["submitted_at"]),
             cohort=str(data["cohort"]),
-            playback_device=str(data.get("playback_device", "unknown")),
+            playback_device=raw_dev,
             headphone_check_passed=bool(data["headphone_check_passed"]),
             authenticity_rating=int(data["authenticity_rating"]),
             spatial_coherence=int(data["spatial_coherence"]),
             ecological_plausibility=int(data["ecological_plausibility"]),
             cue_types=[str(x) for x in (data.get("cue_types") or [])],
             perceived_layers=[str(x) for x in (data.get("perceived_layers") or [])],
-            note=str(data.get("note", "")),
+            note=note,
             playback_ratio=float(data["playback_ratio"]),
             play_count=int(data.get("play_count", 1)),
             reaction_time_ms=float(data.get("reaction_time_ms", 0.0)),
@@ -549,6 +602,109 @@ class ReferenceCue:
         return asdict(self)
 
 
+_CARD_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or",
+    "over", "soft", "light", "low", "subtle", "steady", "gentle", "natural",
+    "outdoor", "open", "air", "ambient", "diffuse", "continuous", "intermittent",
+    "broadband", "bed", "floor", "noise", "texture", "movement",
+})
+
+
+def _card_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(t) > 2 and t not in _CARD_STOPWORDS}
+
+
+def _infer_layer_from_label(label: str) -> str:
+    low = label.lower()
+    if any(k in low for k in ("bird", "avian", "insect", "cricket", "cicada", "frog", "amphibian", "animal", "marine", "whale", "dolphin", "biological", "chorus")):
+        return "biophony"
+    if any(k in low for k in ("footstep", "pedestrian", "speech", "voice", "crowd", "city", "human", "urban")):
+        return "anthrophony"
+    if any(k in low for k in ("engine", "traffic", "vehicle", "motor", "hum", "drone", "oscillator", "synth", "mechanical")):
+        return "technophony"
+    return "geophony"
+
+
+def _verified_sources_from_compiler_card(data: dict[str, Any]) -> list[ReferenceSource]:
+    """Convert prompt_compiler.py scene-card format (layers + foreground/background) into ReferenceSources."""
+    fg_raw = [str(x).strip() for x in (data.get("foreground_sources") or []) if str(x).strip()]
+    bg_raw = [str(x).strip() for x in (data.get("background_sources") or []) if str(x).strip()]
+    fg_tokens: set[str] = set()
+    for item in fg_raw:
+        fg_tokens.update(_card_tokens(item))
+    bg_tokens: set[str] = set()
+    for item in bg_raw:
+        bg_tokens.update(_card_tokens(item))
+
+    sources: list[ReferenceSource] = []
+    layers = data.get("layers")
+    has_fg = False
+    if isinstance(layers, dict):
+        for layer_name, labels in layers.items():
+            norm_layer = str(layer_name).strip().lower()
+            if norm_layer not in CANONICAL_LAYERS:
+                norm_layer = "geophony"
+            if not isinstance(labels, list):
+                continue
+            for raw_label in labels:
+                label = str(raw_label).strip()
+                if not label:
+                    continue
+                toks = _card_tokens(label)
+                fg_hits = len(toks & fg_tokens)
+                bg_hits = len(toks & bg_tokens)
+                if fg_hits > bg_hits:
+                    saliency, weight = "foreground", 1.0
+                    has_fg = True
+                elif bg_hits > fg_hits:
+                    saliency, weight = "background", 0.5
+                elif not has_fg and norm_layer in ("biophony", "anthrophony"):
+                    saliency, weight = "foreground", 1.0
+                    has_fg = True
+                else:
+                    saliency, weight = "background", 0.5
+                sources.append(
+                    ReferenceSource(
+                        layer=norm_layer,
+                        label=label,
+                        saliency=saliency,
+                        weight=weight,
+                    )
+                )
+
+    if sources:
+        if not has_fg and fg_raw:
+            sources[0] = ReferenceSource(
+                layer=sources[0].layer,
+                label=sources[0].label,
+                saliency="foreground",
+                weight=1.0,
+                aliases=sources[0].aliases,
+            )
+        return sources
+
+    # Fallback when only foreground_sources / background_sources are supplied without layers dict
+    for label in fg_raw:
+        sources.append(
+            ReferenceSource(
+                layer=_infer_layer_from_label(label),
+                label=label,
+                saliency="foreground",
+                weight=1.0,
+            )
+        )
+    for label in bg_raw:
+        sources.append(
+            ReferenceSource(
+                layer=_infer_layer_from_label(label),
+                label=label,
+                saliency="background",
+                weight=0.5,
+            )
+        )
+    return sources
+
+
 @dataclass
 class ReferenceSceneCard:
     scene_summary: str = ""
@@ -562,13 +718,16 @@ class ReferenceSceneCard:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ReferenceSceneCard:
+        raw_verified = [
+            ReferenceSource.from_dict(x)
+            for x in (data.get("verified_sources") or [])
+            if isinstance(x, dict) and str(x.get("label", "")).strip()
+        ]
+        if not raw_verified:
+            raw_verified = _verified_sources_from_compiler_card(data)
         return cls(
-            scene_summary=str(data.get("scene_summary", "")),
-            verified_sources=[
-                ReferenceSource.from_dict(x)
-                for x in (data.get("verified_sources") or [])
-                if isinstance(x, dict)
-            ],
+            scene_summary=str(data.get("scene_summary") or data.get("summary") or ""),
+            verified_sources=raw_verified,
             forbidden_distractors=[
                 str(x).lower() for x in (data.get("forbidden_distractors") or [])
             ],
@@ -578,9 +737,9 @@ class ReferenceSceneCard:
                 if isinstance(x, dict)
             ],
             acoustic_guardrails=dict(data.get("acoustic_guardrails") or {}),
-            habitat=str(data.get("habitat", "")),
-            spatial_profile=str(data.get("spatial_profile", "")),
-            temporal_profile=str(data.get("temporal_profile", "")),
+            habitat=str(data.get("habitat") or data.get("acoustic_regime") or ""),
+            spatial_profile=str(data.get("spatial_profile") or data.get("spatial_perspective") or ""),
+            temporal_profile=str(data.get("temporal_profile") or ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -611,6 +770,7 @@ class ReferenceItem:
     reference_scene_card: ReferenceSceneCard = field(default_factory=ReferenceSceneCard)
     audio_path: str | None = None
     sha256: str | None = None
+    auxiliary_origin: str | None = None
 
     @property
     def is_primary_binary(self) -> bool:
@@ -631,11 +791,15 @@ class ReferenceItem:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ReferenceItem:
         raw_cls = str(data.get("source_class", "")).strip().lower()
+        aux_origin = data.get("auxiliary_origin")
         if raw_cls in {"real", "real_field_recording", "0"}:
             source_class = "real"
         elif raw_cls in {"synthetic", "synthetic_soundscape", "ai_generated", "1"}:
             source_class = "synthetic"
-        elif raw_cls in {"diagnostic", "control"}:
+        elif raw_cls == "hybrid":
+            source_class = "synthetic"
+            aux_origin = aux_origin or "hybrid_composite"
+        elif raw_cls in {"diagnostic", "control", "diagnostic_control"}:
             source_class = "diagnostic"
         else:
             source_class = raw_cls or "diagnostic"
@@ -644,24 +808,30 @@ class ReferenceItem:
         if diag is not None:
             diag = str(diag).strip().lower() or None
         scene_raw = data.get("reference_scene_card") or {}
+        difficulty_tier = str(
+            data.get("difficulty_tier")
+            or data.get("prompt_tier")
+            or ("real_matched" if source_class == "real" else "tier2_ecological_matched")
+        )
         return cls(
             item_id=str(data["item_id"]),
             source_class=source_class,
             generator_id=data.get("generator_id"),
             generator_family=data.get("generator_family"),
             matched_pair_id=data.get("matched_pair_id"),
-            difficulty_tier=str(data.get("difficulty_tier", "tier2_ecological_matched")),
+            difficulty_tier=difficulty_tier,
             contamination_stratum=str(data.get("contamination_stratum", "low_exposure_public")),
             diagnostic_stratum=diag,
             is_attention_check=bool(data.get("is_attention_check", False)),
             attention_expected_class=data.get("attention_expected_class"),
             reference_scene_card=ReferenceSceneCard.from_dict(scene_raw),
-            audio_path=data.get("audio_path"),
+            audio_path=data.get("audio_path") or data.get("audio_relpath"),
             sha256=data.get("sha256"),
+            auxiliary_origin=aux_origin,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "item_id": self.item_id,
             "source_class": self.source_class,
             "generator_id": self.generator_id,
@@ -676,6 +846,9 @@ class ReferenceItem:
             "audio_path": self.audio_path,
             "sha256": self.sha256,
         }
+        if self.auxiliary_origin is not None:
+            payload["auxiliary_origin"] = self.auxiliary_origin
+        return payload
 
 
 @dataclass
@@ -795,9 +968,45 @@ def validate_submission_file(
     }
 
 
+def normalize_provider_openness(raw: str | None, *, entity_id: str | None = None) -> str:
+    """Normalize provider_openness onto the 4 canonical schema enum values."""
+    if raw:
+        norm = str(raw).strip().lower()
+        if norm in PROVIDER_OPENNESS_VALUES:
+            return norm
+        if norm in {"mock_fixture", "mock", "internal", "procedural", "baseline"}:
+            return "open_source_internal"
+        if norm in {"hosted", "open_hosted", "open_code"}:
+            return "open_code_hosted"
+        if norm in {"api", "closed", "commercial", "proprietary"}:
+            return "closed_api"
+        if norm in {"open", "open_weights", "local"}:
+            return "open_weights_local"
+
+    ent = (entity_id or "").strip().lower()
+    if ent:
+        if any(k in ent for k in ("mock", "synth_baseline", "spectral_fm", "procedural")):
+            return "open_source_internal"
+        if any(
+            k in ent
+            for k in (
+                "gemini",
+                "gpt-",
+                "gpt_",
+                "openai",
+                "claude",
+                "el_sfx",
+                "elevenlabs",
+                "stability_api",
+            )
+        ):
+            return "closed_api"
+    return "open_weights_local"
+
+
 def normalize_cohort(cohort: str) -> str:
     """Map detailed listener cohorts to binary Track 2 strata: 'expert' or 'general'."""
     c = cohort.strip().lower()
-    if c in EXPERT_COHORTS:
+    if c == "expert" or c in EXPERT_COHORTS:
         return "expert"
     return "general"

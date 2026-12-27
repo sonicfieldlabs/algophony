@@ -87,7 +87,7 @@ export class CloudflareD1Store implements BlindListenStore {
       perceived_layers: JSON.parse(
         String(row.perceived_layers_json),
       ) as HumanResponseRecord["perceived_layers"],
-      note: String(row.note ?? ""),
+      note: row.note === null || row.note === undefined ? null : String(row.note),
       playback_ratio: Number(row.playback_ratio),
       play_count: Number(row.play_count),
       reaction_time_ms: Number(row.reaction_time_ms),

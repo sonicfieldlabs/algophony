@@ -47,13 +47,22 @@ def load_evaluation_split(
     if source.is_dir():
         candidates = []
         if split:
+            candidates.append(source / split / "manifest.jsonl")
             candidates.append(source / split / "manifest.json")
             candidates.append(source / f"{split}.jsonl")
+            candidates.append(source / f"{split}.json")
+        candidates.append(source / "manifest.jsonl")
         candidates.append(source / "manifest.json")
         manifest_file = next((c for c in candidates if c.exists()), None)
         if manifest_file is None:
-            # Fall back to scanning WAV files inside the directory
-            wav_dir = source / split if (split and (source / split).is_dir()) else source
+            # Fall back to scanning WAV files inside the split/audio directory
+            wav_candidates = []
+            if split:
+                wav_candidates.append(source / split / "audio")
+                wav_candidates.append(source / split)
+            wav_candidates.append(source / "audio")
+            wav_candidates.append(source)
+            wav_dir = next((d for d in wav_candidates if d.is_dir() and any(d.glob("*.wav"))), wav_candidates[-1])
             wavs = sorted(wav_dir.glob("*.wav"))
             clips = [
                 EvaluationClip(
@@ -72,7 +81,8 @@ def load_evaluation_split(
 
     if source.suffix == ".jsonl":
         rows = read_jsonl(source)
-        manifest_meta["split"] = split or source.stem
+        inferred_split = source.parent.name if source.stem == "manifest" else source.stem
+        manifest_meta["split"] = split or inferred_split
     else:
         raw = json.loads(source.read_text(encoding="utf-8"))
         manifest_meta.update({k: v for k, v in raw.items() if k != "items"})
@@ -90,11 +100,27 @@ def load_evaluation_split(
         if split and row.get("split") and row.get("split") != split:
             continue
         item_id = str(row["item_id"])
-        audio_rel = row.get("audio_path") or row.get("audio") or row.get("file")
+        audio_rel = (
+            row.get("audio_relpath")
+            or row.get("audio_path")
+            or row.get("audio")
+            or row.get("file")
+        )
         audio_path: Path | None = None
         if audio_rel:
             p = Path(str(audio_rel))
-            audio_path = p if p.is_absolute() else (base_dir / p)
+            if p.is_absolute():
+                audio_path = p
+            else:
+                direct = base_dir / p
+                if direct.exists():
+                    audio_path = direct
+                elif (base_dir.parent / p).exists():
+                    audio_path = base_dir.parent / p
+                elif split and (base_dir / split / p).exists():
+                    audio_path = base_dir / split / p
+                else:
+                    audio_path = direct
         expected_sha = row.get("sha256")
         if verify_checksums and expected_sha and audio_path is not None and audio_path.exists():
             actual = sha256_file(audio_path)
@@ -110,7 +136,11 @@ def load_evaluation_split(
                 duration_s=float(row.get("duration_s", 10.0)),
                 sample_rate_hz=int(row.get("sample_rate_hz", 32000)),
                 channels=int(row.get("channels", 1)),
-                metadata={k: v for k, v in row.items() if k not in {"audio_path", "audio", "file"}},
+                metadata={
+                    k: v
+                    for k, v in row.items()
+                    if k not in {"audio_relpath", "audio_path", "audio", "file"}
+                },
             )
         )
 

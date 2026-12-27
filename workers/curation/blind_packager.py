@@ -62,7 +62,7 @@ PUBLIC_BLIND_KEYS = (
     "audio_relpath",
 )
 
-BENCHMARK_CANARY = "ALGOPHONY-TEST-BENCHMARK-CANARY-DO-NOT-TRAIN-7f9e2b4a"
+BENCHMARK_CANARY = "ALGOPHONY_TEST_CANARY_V1_DO_NOT_TRAIN_7f4c9a2e-3b18-4d91-a6e0-9c25b841f013"
 
 
 class ShortcutAuditBlockerError(RuntimeError):
@@ -291,6 +291,7 @@ def package_blind_release(
             "sha256": real_rep.sha256,
             "audio_relpath": f"audio/{real_id}.wav",
             "source_class": "real",
+            "auxiliary_origin": "pure_real",
             "diagnostic_stratum": None,
             "matched_pair_id": str(pair["matched_pair_id"]),
             "family_id": str(pair.get("family_id") or pair["matched_pair_id"]),
@@ -315,7 +316,15 @@ def package_blind_release(
             },
         }
 
-        synth_class = str(pair.get("source_class_synth") or "synthetic")
+        synth_class_raw = str(pair.get("source_class_synth") or "synthetic").strip().lower()
+        prompt_tier_val = pair.get("prompt_tier")
+        is_hybrid = (
+            synth_class_raw == "hybrid"
+            or str(prompt_tier_val or "").strip().lower() == "tier3_hybrid"
+            or str(pair.get("generation_mode") or "").strip().lower() == "inpaint_hybrid"
+        )
+        # Keep Tier 3 hybrid matched-pair synthetic halves strictly inside the 50/50 primary binary pool;
+        # reserve diagnostic_stratum strictly for the quarantined diagnostic split.
         synth_rec: dict[str, Any] = {
             "item_id": synth_id,
             "split": split_name,
@@ -327,8 +336,9 @@ def package_blind_release(
             "n_samples": int(synth_rep.output_samples),
             "sha256": synth_rep.sha256,
             "audio_relpath": f"audio/{synth_id}.wav",
-            "source_class": synth_class if synth_class in ("synthetic", "hybrid") else "synthetic",
-            "diagnostic_stratum": "inpaint_hybrid" if synth_class == "hybrid" else None,
+            "source_class": "synthetic",
+            "auxiliary_origin": "hybrid_composite" if is_hybrid else "fully_synthetic",
+            "diagnostic_stratum": None,
             "matched_pair_id": str(pair["matched_pair_id"]),
             "family_id": str(pair.get("family_id") or pair["matched_pair_id"]),
             "source_dataset": str(pair.get("source_dataset") or "unknown"),
@@ -336,7 +346,7 @@ def package_blind_release(
             "contamination_stratum": "synthetic_generated",
             "generator_id": str(pair.get("generator_id") or "unknown_generator"),
             "provider_openness": pair.get("provider_openness"),
-            "prompt_tier": pair.get("prompt_tier"),
+            "prompt_tier": prompt_tier_val or ("tier3_hybrid" if is_hybrid else None),
             "compiled_prompt": pair.get("compiled_prompt"),
             "license_spdx": "ALGOPHONY-EVAL-ONLY-NON-TRAINING",
             "attribution": None,
@@ -380,6 +390,7 @@ def package_blind_release(
             "sha256": rep.sha256,
             "audio_relpath": f"audio/{diag_id}.wav",
             "source_class": "diagnostic_control",
+            "auxiliary_origin": None,
             "diagnostic_stratum": str(diag.get("diagnostic_stratum") or "procedural_anchor"),
             "matched_pair_id": None,
             "family_id": str(diag.get("family_id") or diag_id),
@@ -505,6 +516,10 @@ def package_blind_release(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in records_by_split["diagnostic"]) + "\n",
             encoding="utf-8",
         )
+        if export_parquet:
+            exports_meta["diagnostic_parquet_sha256"] = _export_hf_parquet(
+                diag_dir, records_by_split["diagnostic"], public_dir / "parquet" / "diagnostic-00000-of-00001.parquet"
+            )
 
     # 4. test_hidden (STRICTLY sealed, NEVER written into public/)
     if records_by_split["test_hidden"]:

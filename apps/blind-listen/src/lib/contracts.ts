@@ -19,6 +19,7 @@ export const PLAYBACK_DEVICES = [
   "studio_headphones",
   "consumer_headphones",
   "speakers",
+  "other",
 ] as const;
 export type PlaybackDevice = (typeof PLAYBACK_DEVICES)[number];
 
@@ -108,6 +109,11 @@ export const DEVICE_OPTIONS: ReadonlyArray<{
     value: "speakers",
     label: "External / Laptop Speakers",
     description: "Nearfield monitors, desktop speakers, or built-in speakers",
+  },
+  {
+    value: "other",
+    label: "Other Playback Chain",
+    description: "Audio interface monitor path, assistive device, or other setup",
   },
 ];
 
@@ -236,7 +242,7 @@ export const HumanResponseSchema = z.object({
   ecological_plausibility: z.number().int().min(1).max(5),
   cue_types: z.array(z.enum(CUE_TYPES)),
   perceived_layers: z.array(z.enum(PERCEIVED_LAYERS)),
-  note: z.string().max(500),
+  note: z.string().max(500).nullable(),
   playback_ratio: z.number().min(MIN_PLAYBACK_RATIO).max(1),
   play_count: z.number().int().min(1),
   reaction_time_ms: z.number().int().min(0),
@@ -268,9 +274,10 @@ export const SubmitResponseRequestSchema = z.object({
   note: z
     .string()
     .max(500)
+    .nullable()
     .optional()
     .default("")
-    .transform((v) => v.trim()),
+    .transform((v) => (v === null ? null : v.trim())),
   playback_ratio: z.number().min(0).max(1),
   play_count: z.number().int().min(0).max(50),
   reaction_time_ms: z.number().int().min(0).max(3_600_000),
@@ -291,9 +298,10 @@ export const SubmitPairwiseVoteRequestSchema = z.object({
   note: z
     .string()
     .max(500)
+    .nullable()
     .optional()
     .default("")
-    .transform((v) => v.trim()),
+    .transform((v) => (v ?? "").trim()),
   playback_ratio_a: z.number().min(0).max(1),
   playback_ratio_b: z.number().min(0).max(1),
   play_count_a: z.number().int().min(0).max(50),

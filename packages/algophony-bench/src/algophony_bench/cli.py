@@ -13,6 +13,7 @@ from algophony_bench.contracts import (
     load_human_responses,
     load_reference_key,
     load_submissions,
+    read_jsonl,
     validate_submission_file,
 )
 from algophony_bench.dataset import download_hf_dataset, load_evaluation_split
@@ -119,12 +120,29 @@ def _cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_pairwise_votes(path: str | Path) -> list[dict[str, Any]]:
+    """Load pairwise votes from JSONL/NDJSON, flat JSON array, or {'records': [...]} envelope."""
+    p = Path(path)
+    text = p.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return read_jsonl(p)
+    if isinstance(parsed, list):
+        return [dict(row) for row in parsed if isinstance(row, dict)]
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("records"), list):
+            return [dict(row) for row in parsed["records"] if isinstance(row, dict)]
+        return [parsed]
+    raise ValueError(f"Unsupported pairwise votes payload in {p}")
+
+
 def _cmd_score_human(args: argparse.Namespace) -> int:
     responses = load_human_responses(args.responses)
     refs = load_reference_key(args.key)
-    pairwise = None
-    if args.pairwise_votes:
-        pairwise = json.loads(Path(args.pairwise_votes).read_text(encoding="utf-8"))
+    pairwise = _load_pairwise_votes(args.pairwise_votes) if args.pairwise_votes else None
     report = score_track2_synth(
         responses,
         refs,

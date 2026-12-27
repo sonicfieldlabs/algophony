@@ -128,6 +128,10 @@
         },
         "rationale": {
           "type": "string"
+        },
+        "auxiliary_origin": {
+          "type": ["string", "null"],
+          "enum": ["pure_real", "hybrid_composite", "fully_synthetic", null]
         }
       }
     },

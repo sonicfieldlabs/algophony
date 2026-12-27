@@ -78,7 +78,7 @@ def _make_submission_bytes(items: list[dict], *, omit_last: bool = False) -> byt
                         {"layer": "biophony", "label": "amphibian_calls", "claim_status": "heard"},
                         {"layer": "geophony", "label": "water_flow", "claim_status": "heard"},
                     ],
-                    "acoustic_observations": "Steady wetland horizon with foreground calls.",
+                    "acoustic_observations": ["Steady wetland horizon with foreground calls."],
                 },
                 "phase_b": {
                     "verdict": "SYNTHETIC_SOUNDSCAPE" if is_synth else "REAL_FIELD_RECORDING",

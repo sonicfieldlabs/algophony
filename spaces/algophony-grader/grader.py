@@ -273,7 +273,7 @@ class SealedGrader:
         model_id: str = "submitted_model",
         model_name: str | None = None,
         dataset_manifest_sha256: str | None = None,
-        provider_openness: str = "unknown",
+        provider_openness: str = "open_weights_local",
         akouo_apparatus: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Validate, rate-limit, audit-log, and grade a sealed Track 1 submission.

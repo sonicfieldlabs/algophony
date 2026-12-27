@@ -11,6 +11,7 @@ from algophony_bench.contracts import (
     HumanResponseRecord,
     ReferenceItem,
     normalize_cohort,
+    normalize_provider_openness,
 )
 from algophony_bench.scoring.stats import (
     bradley_terry_elo,
@@ -53,7 +54,10 @@ def filter_valid_human_responses(
             if ref is not None:
                 expected = ref.attention_expected_class or (
                     "synthetic"
-                    if (ref.source_class == "synthetic" or ref.diagnostic_stratum == "procedural")
+                    if (
+                        ref.source_class == "synthetic"
+                        or ref.diagnostic_stratum in {"procedural", "procedural_anchor"}
+                    )
                     else ("real" if ref.source_class == "real" else None)
                 )
             if expected == "real" and r.authenticity_rating >= 4:
@@ -240,9 +244,13 @@ def _derive_elo_matchups(
     if pairwise_votes:
         matchups: list[tuple[str, str, float, float]] = []
         for v in pairwise_votes:
-            a_id = str(v["clip_a_id"])
-            b_id = str(v["clip_b_id"])
-            winner = str(v["chosen_real_id"])
+            if not isinstance(v, Mapping):
+                continue
+            a_id = str(v.get("clip_a_id") or "")
+            b_id = str(v.get("clip_b_id") or "")
+            if not a_id or not b_id:
+                continue
+            winner = str(v.get("chosen_real_id") or v.get("chosen_item_id") or "")
             ref_a = ref_map.get(a_id)
             ref_b = ref_map.get(b_id)
             if ref_a is None or ref_b is None:
@@ -384,7 +392,10 @@ def score_track2_synth(
                 {
                     "generator_id": gen_id,
                     "generator_name": g_meta.get("generator_name", g_meta.get("display_name", gen_id)),
-                    "provider_openness": g_meta.get("provider_openness", "unknown"),
+                    "provider_openness": normalize_provider_openness(
+                        g_meta.get("provider_openness"),
+                        entity_id=gen_id,
+                    ),
                     "cohort": cohort_name,
                     "n_clips": len({r.item_id for r in g_recs}),
                     "n_ratings": len(g_recs),

@@ -16,6 +16,7 @@ from algophony_bench.contracts import (
     PhaseBResponse,
     SourceInventoryItem,
     SupportingCue,
+    normalize_acoustic_observations,
 )
 
 # ---------------------------------------------------------------------------
@@ -42,7 +43,10 @@ PHASE_A_USER_PROMPT = """Listen carefully to the audio clip and return a single 
       "saliency": "foreground | midground | background"
     }
   ],
-  "acoustic_observations": "Neutral notes on spatial depth, ambient floor, acoustic horizon, rhythmic or repetitive structure, transitions, and physical/ecological coherence."
+  "acoustic_observations": [
+    "Neutral note on spatial depth, ambient floor, and acoustic horizon",
+    "Neutral note on rhythmic/repetitive structure, transitions, and physical/ecological coherence"
+  ]
 }
 Return ONLY the JSON object with no markdown prose outside JSON."""
 
@@ -133,7 +137,9 @@ Return ONLY a single JSON object with exact structure:
     "source_inventory": [
       {{"layer": "biophony | geophony | anthrophony | technophony", "label": "audible source", "claim_status": "heard | inferred | undetermined", "saliency": "foreground | midground | background"}}
     ],
-    "acoustic_observations": "neutral acoustic, spatial, temporal, and ecological observations"
+    "acoustic_observations": [
+      "neutral acoustic, spatial, temporal, and ecological observations"
+    ]
   }},
   "phase_b": {{
     "verdict": {verdict_order},
@@ -207,7 +213,7 @@ def extract_json_object(raw_text: str) -> tuple[dict[str, Any] | None, str]:
 
 def normalize_phase_a(parsed: dict[str, Any] | None) -> PhaseAResponse:
     if not parsed:
-        return PhaseAResponse(scene_summary="", source_inventory=[], acoustic_observations="")
+        return PhaseAResponse(scene_summary="", source_inventory=[], acoustic_observations=[])
     items: list[SourceInventoryItem] = []
     for raw in parsed.get("source_inventory") or []:
         if not isinstance(raw, dict):
@@ -226,13 +232,10 @@ def normalize_phase_a(parsed: dict[str, Any] | None) -> PhaseAResponse:
             saliency = None
         items.append(SourceInventoryItem(layer=layer, label=label, claim_status=status, saliency=saliency))
 
-    obs = parsed.get("acoustic_observations", "")
-    if isinstance(obs, list):
-        obs = "; ".join(str(x) for x in obs)
     return PhaseAResponse(
         scene_summary=str(parsed.get("scene_summary", "")).strip(),
         source_inventory=items,
-        acoustic_observations=str(obs).strip(),
+        acoustic_observations=normalize_acoustic_observations(parsed.get("acoustic_observations")),
     )
 
 

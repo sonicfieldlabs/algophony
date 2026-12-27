@@ -6,4 +6,7 @@ numpy>=1.26.0
 scipy>=1.11.0
 jsonschema>=4.20.0
 pandas>=2.2.0
+# Until algophony-bench is published to PyPI, install directly from git or local monorepo:
+# git+https://github.com/sonicfieldlabs/algophony.git#subdirectory=packages/algophony-bench
+# -e ../../packages/algophony-bench
 algophony-bench>=0.1.0

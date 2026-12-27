@@ -51,14 +51,15 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python3 -m pip install -r requirements.txt
-      - run: python3 -m pip install pytest scipy soundfile pyloudnorm scikit-learn httpx
+      - run: python3 -m pip install pytest scipy soundfile pyloudnorm scikit-learn httpx pyarrow
+      - run: python3 -m pip install -e "packages/algophony-bench"
       # Cross-repo drift tests self-skip when the sibling akouo/py-akousma
       # checkouts are absent (as here); the contract and schema assertions
       # still run. Locally, run these with the siblings present.
       - run: python3 scripts/test_provider_contracts.py
       - run: python3 scripts/test_oida_gateway.py
       - run: python3 scripts/test_listening_plan.py
-      - run: python3 -m pytest scripts/test_generate_reports.py scripts/test_adapter_hardening.py scripts/test_sanitize_and_shortcuts.py scripts/test_foundry_and_packager.py
+      - run: python3 -m pytest scripts/test_generate_reports.py scripts/test_adapter_hardening.py scripts/test_sanitize_and_shortcuts.py scripts/test_foundry_and_packager.py scripts/test_e2e_algophony_test.py
       - run: python3 scripts/test_akousmata_source.py
 
   algophony-bench-test:
@@ -100,7 +101,7 @@ jobs:
       - run: npm run build
 
   blind-listen-verify:
-    name: Blind listening app type-check + tests + build
+    name: Blind listening app lint + typecheck + tests + build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -117,9 +118,7 @@ jobs:
           cache-dependency-path: apps/blind-listen/package-lock.json
       - run: npm install --global npm@11.19.1
       - run: npm ci
-      - run: npx tsc --noEmit
-      - run: npm test
-      - run: npm run build
+      - run: npm run verify
 
   studio-verify:
     name: Studio lint + typecheck + tests + build

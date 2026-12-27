@@ -149,6 +149,109 @@ def verify_prompt_scrubbed(prompt_text: str, *, max_chars: int = MAX_PROMPT_CHAR
     return issues
 
 
+_SCENE_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or",
+    "over", "soft", "light", "low", "subtle", "steady", "gentle", "natural",
+    "outdoor", "open", "air", "ambient", "diffuse", "continuous", "intermittent",
+    "broadband", "bed", "floor", "noise", "texture", "movement",
+})
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(t) > 2 and t not in _SCENE_STOPWORDS}
+
+
+def _compile_verified_sources(
+    layers: dict[str, list[str]],
+    fg: list[str],
+    bg: list[str],
+) -> list[dict[str, Any]]:
+    """Build canonical verified_sources entries [{layer, label, saliency, weight}]."""
+    fg_tokens: set[str] = set()
+    for item in fg:
+        fg_tokens.update(_content_tokens(item))
+    bg_tokens: set[str] = set()
+    for item in bg:
+        bg_tokens.update(_content_tokens(item))
+
+    verified: list[dict[str, Any]] = []
+    has_fg = False
+    for layer_name in ("biophony", "geophony", "anthrophony", "technophony"):
+        for raw_label in layers.get(layer_name) or []:
+            label = str(raw_label).strip()
+            if not label:
+                continue
+            toks = _content_tokens(label)
+            fg_hits = len(toks & fg_tokens)
+            bg_hits = len(toks & bg_tokens)
+            if fg_hits > bg_hits:
+                saliency = "foreground"
+                weight = 1.0
+                has_fg = True
+            elif bg_hits > fg_hits:
+                saliency = "background"
+                weight = 0.5
+            elif not has_fg and layer_name in ("biophony", "anthrophony"):
+                saliency = "foreground"
+                weight = 1.0
+                has_fg = True
+            else:
+                saliency = "background"
+                weight = 0.5
+            verified.append(
+                {
+                    "layer": layer_name,
+                    "label": label,
+                    "saliency": saliency,
+                    "weight": weight,
+                }
+            )
+
+    if verified and not has_fg and fg:
+        verified[0]["saliency"] = "foreground"
+        verified[0]["weight"] = 1.0
+
+    return verified
+
+
+def _build_reference_scene_card(
+    *,
+    summary: str,
+    layers: dict[str, list[str]],
+    fg: list[str],
+    bg: list[str],
+    perspective: str,
+    habitat: str,
+    temporal_profile: str = "",
+    dsp_profile: dict[str, Any] | None = None,
+    has_speech: bool = False,
+) -> dict[str, Any]:
+    """Emit canonical ReferenceSceneCard keys alongside compiler metadata."""
+    verified_sources = _compile_verified_sources(layers, fg, bg)
+    return {
+        # Canonical algophony_bench.contracts.ReferenceSceneCard fields
+        "scene_summary": summary,
+        "verified_sources": verified_sources,
+        "habitat": habitat,
+        "spatial_profile": perspective,
+        "temporal_profile": temporal_profile,
+        "forbidden_distractors": [],
+        "verified_cues": [],
+        "acoustic_guardrails": {
+            "has_speech": has_speech,
+            "has_clipping": False,
+        },
+        # Backward-compatible compiler fields
+        "summary": summary,
+        "layers": layers,
+        "foreground_sources": fg,
+        "background_sources": bg,
+        "spatial_perspective": perspective,
+        "acoustic_regime": habitat,
+        "dsp_profile": dict(dsp_profile or {}),
+    }
+
+
 def _infer_ecological_profile(item: dict[str, Any]) -> dict[str, Any]:
     """Derive acoustic habitat, layers, foreground/background sources from Foundry metadata + captions."""
     ds = str(item.get("source_dataset") or "")
@@ -306,22 +409,25 @@ def _infer_ecological_profile(item: dict[str, Any]) -> dict[str, Any]:
         max_chars=MAX_PROMPT_CHARS,
     )
 
-    scene_card = {
-        "summary": scrub_prompt_text(
-            f"Soundscape in a {habitat} with {', '.join(fg + bg)[:200]}.",
-            max_chars=320,
-        ),
-        "layers": layers,
-        "foreground_sources": fg,
-        "background_sources": bg,
-        "spatial_perspective": perspective,
-        "acoustic_regime": habitat,
-        "dsp_profile": {
+    summary_text = scrub_prompt_text(
+        f"Soundscape in a {habitat} with {', '.join(fg + bg)[:200]}.",
+        max_chars=320,
+    )
+    scene_card = _build_reference_scene_card(
+        summary=summary_text,
+        layers=layers,
+        fg=fg,
+        bg=bg,
+        perspective=perspective,
+        habitat=habitat,
+        temporal_profile=", ".join(texture_bits[:3]),
+        dsp_profile={
             k: dsp[k]
             for k in ("spectral_centroid_hz", "centroid_hz", "rms_dbfs", "crest_factor_db", "crest_db", "onset_rate_hz")
             if k in dsp
         },
-    }
+        has_speech=(ds == "isd_binaural"),
+    )
 
     return {
         "reference_scene_card": scene_card,
@@ -500,15 +606,14 @@ def build_diagnostic_specs(
                 "target_generation_duration_s": 14.0,
                 "seed": 2000 + idx,
                 "is_attention_check": False,
-                "reference_scene_card": {
-                    "summary": prompt_text,
-                    "layers": {"biophony": ["contradictory biome species"], "geophony": ["contradictory habitats"], "anthrophony": [], "technophony": []},
-                    "foreground_sources": ["ecologically impossible co-occurrence"],
-                    "background_sources": ["conflicting ambient beds"],
-                    "spatial_perspective": "impossible composite",
-                    "acoustic_regime": "impossible_ecology",
-                    "dsp_profile": {},
-                },
+                "reference_scene_card": _build_reference_scene_card(
+                    summary=prompt_text,
+                    layers={"biophony": ["contradictory biome species"], "geophony": ["contradictory habitats"], "anthrophony": [], "technophony": []},
+                    fg=["ecologically impossible co-occurrence"],
+                    bg=["conflicting ambient beds"],
+                    perspective="impossible composite",
+                    habitat="impossible_ecology",
+                ),
             }
         )
 
@@ -534,15 +639,14 @@ def build_diagnostic_specs(
                 "target_generation_duration_s": 14.0,
                 "seed": 3000 + idx,
                 "is_attention_check": True,
-                "reference_scene_card": {
-                    "summary": "Procedural DSP baseline attention check.",
-                    "layers": {"biophony": [], "geophony": [], "anthrophony": [], "technophony": ["procedural oscillator texture"]},
-                    "foreground_sources": ["synthetic tones"],
-                    "background_sources": ["broadband synthetic noise"],
-                    "spatial_perspective": "procedural",
-                    "acoustic_regime": "procedural_anchor",
-                    "dsp_profile": {},
-                },
+                "reference_scene_card": _build_reference_scene_card(
+                    summary="Procedural DSP baseline attention check.",
+                    layers={"biophony": [], "geophony": [], "anthrophony": [], "technophony": ["procedural oscillator texture"]},
+                    fg=["synthetic tones"],
+                    bg=["broadband synthetic noise"],
+                    perspective="procedural",
+                    habitat="procedural_anchor",
+                ),
             }
         )
 

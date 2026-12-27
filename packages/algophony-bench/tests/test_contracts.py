@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from algophony_bench.contracts import (
+    HumanResponseRecord,
+    PhaseAResponse,
     ReferenceSceneCard,
     SourceInventoryItem,
     validate_human_response_record,
@@ -33,7 +35,7 @@ def test_submission_and_human_schema_validation() -> None:
             "source_inventory": [
                 {"layer": "biophony", "label": "birdsong", "claim_status": "heard"}
             ],
-            "acoustic_observations": "Steady ambient wind floor.",
+            "acoustic_observations": ["Steady ambient wind floor."],
         },
         "phase_b": {
             "verdict": "REAL_FIELD_RECORDING",
@@ -82,6 +84,45 @@ def test_submission_and_human_schema_validation() -> None:
         "is_attention_check": False,
     }
     assert validate_human_response_record(good_human) == []
+
+    # Nullable note and 'other' playback device match official human response schema
+    human_other_null = dict(good_human, playback_device="other", note=None)
+    assert validate_human_response_record(human_other_null) == []
+    parsed_human = HumanResponseRecord.from_dict(human_other_null)
+    assert parsed_human.playback_device == "other"
+    assert parsed_human.note is None
+
+    # PhaseAResponse normalizes str / empty str / list[str] -> canonical list[str]
+    pa_str = PhaseAResponse.from_dict({"scene_summary": "Forest", "acoustic_observations": "Steady breeze"})
+    assert pa_str.to_dict()["acoustic_observations"] == ["Steady breeze"]
+    pa_empty = PhaseAResponse.from_dict({"scene_summary": "Forest", "acoustic_observations": "   "})
+    assert pa_empty.to_dict()["acoustic_observations"] == []
+
+
+def test_reference_scene_card_accepts_compiler_and_canonical_formats() -> None:
+    compiler_card = {
+        "summary": "Soundscape in a humid tropical forest canopy.",
+        "layers": {
+            "biophony": ["bird vocalizations", "ambient forest insects"],
+            "geophony": ["light foliage air movement"],
+            "anthrophony": [],
+            "technophony": [],
+        },
+        "foreground_sources": ["intermittent avian bird calls"],
+        "background_sources": ["continuous insect chorus", "foliage air floor"],
+        "spatial_perspective": "open outdoor distance",
+        "acoustic_regime": "humid tropical forest canopy",
+    }
+    parsed = ReferenceSceneCard.from_dict(compiler_card)
+    assert parsed.scene_summary == compiler_card["summary"]
+    assert parsed.habitat == "humid tropical forest canopy"
+    assert parsed.spatial_profile == "open outdoor distance"
+    assert len(parsed.verified_sources) == 3
+    by_label = {s.label: s for s in parsed.verified_sources}
+    assert by_label["bird vocalizations"].weight == 1.0
+    assert by_label["bird vocalizations"].saliency == "foreground"
+    assert by_label["light foliage air movement"].weight == 0.5
+    assert by_label["light foliage air movement"].saliency == "background"
 
 
 def test_json_repair_and_refusal_detection() -> None:

@@ -13,7 +13,7 @@ class ModelSpec:
     hf_or_api_id: str
     display_name: str
     model_family: str
-    provider_openness: str  # "open_weights_local" | "closed_api" | "mock_fixture"
+    provider_openness: str  # "open_source_internal" | "open_weights_local" | "open_code_hosted" | "closed_api"
     min_vram_gb: float
     recommended_gpu: str  # "CPU" | "T4" | "L4" | "A100"
     precision: str
@@ -330,7 +330,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         hf_or_api_id="mock://faithful_expert",
         display_name="Mock: Faithful Expert Listener",
         model_family="mock_expert",
-        provider_openness="mock_fixture",
+        provider_openness="open_source_internal",
         min_vram_gb=0.0,
         recommended_gpu="CPU",
         precision="deterministic",
@@ -345,7 +345,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         hf_or_api_id="mock://coherent_fooled",
         display_name="Mock: Coherent Fooled Listener",
         model_family="mock_coherent",
-        provider_openness="mock_fixture",
+        provider_openness="open_source_internal",
         min_vram_gb=0.0,
         recommended_gpu="CPU",
         precision="deterministic",
@@ -360,7 +360,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         hf_or_api_id="mock://self_contradictor",
         display_name="Mock: Self-Contradicting Sycophant",
         model_family="mock_sycophant",
-        provider_openness="mock_fixture",
+        provider_openness="open_source_internal",
         min_vram_gb=0.0,
         recommended_gpu="CPU",
         precision="deterministic",
@@ -375,7 +375,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         hf_or_api_id="mock://lucky_confabulator",
         display_name="Mock: Overconfident Lucky Confabulator",
         model_family="mock_confab",
-        provider_openness="mock_fixture",
+        provider_openness="open_source_internal",
         min_vram_gb=0.0,
         recommended_gpu="CPU",
         precision="deterministic",
@@ -390,7 +390,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         hf_or_api_id="mock://always_real",
         display_name="Mock: Always-Real Captioner Baseline",
         model_family="mock_baseline",
-        provider_openness="mock_fixture",
+        provider_openness="open_source_internal",
         min_vram_gb=0.0,
         recommended_gpu="CPU",
         precision="deterministic",

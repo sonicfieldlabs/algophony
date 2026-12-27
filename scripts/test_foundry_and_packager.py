@@ -13,8 +13,12 @@ import unittest
 
 from jsonschema import Draft202012Validator
 import numpy as np
-import pyarrow.parquet as pq
 import soundfile as sf
+
+try:
+    import pyarrow.parquet as pq
+except ImportError:  # pragma: no cover - optional when pyarrow is not installed
+    pq = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -413,7 +417,8 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                         "license_spdx": "US-GOV-PUBLIC-DOMAIN",
                         "generator_id": "el_sfx" if idx % 2 == 0 else "stable_audio_3_local",
                         "provider_openness": "closed_api" if idx % 2 == 0 else "open_weights_local",
-                        "prompt_tier": "tier2_ecological_matched",
+                        "prompt_tier": "tier3_hybrid" if idx == 4 else "tier2_ecological_matched",
+                        "source_class_synth": "hybrid" if idx == 4 else "synthetic",
                         "compiled_prompt": "Submerged ocean ambience with gentle current rumble.",
                     }
                 )
@@ -425,7 +430,7 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                 benchmark_version="0.1.0-test",
                 allow_audit_fail=True,
                 export_webdataset=True,
-                export_parquet=True,
+                export_parquet=(pq is not None),
                 seal_passphrase="correct-horse-battery",
                 audit_permutations=10,
                 run_16k_ablation=False,
@@ -441,8 +446,23 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                 rec = json.loads(line)
                 self.assertEqual(set(rec.keys()), set(PUBLIC_BLIND_KEYS))
                 self.assertNotIn("source_class", rec)
+                self.assertNotIn("auxiliary_origin", rec)
                 self.assertNotIn("generator_id", rec)
                 self.assertNotIn("matched_pair_id", rec)
+
+            # Sealed eval_public key MUST keep Tier 3 hybrid inside 50/50 primary binary pool!
+            key_recs = [
+                json.loads(line)
+                for line in (sealed_dir / "key_eval_public.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(sum(1 for r in key_recs if r["source_class"] == "real"), 8)
+            self.assertEqual(sum(1 for r in key_recs if r["source_class"] == "synthetic"), 8)
+            self.assertTrue(all(r["diagnostic_stratum"] is None for r in key_recs))
+            tier3_recs = [r for r in key_recs if r.get("prompt_tier") == "tier3_hybrid"]
+            self.assertEqual(len(tier3_recs), 1)
+            self.assertEqual(tier3_recs[0]["source_class"], "synthetic")
+            self.assertEqual(tier3_recs[0]["auxiliary_origin"], "hybrid_composite")
 
             # test_hidden MUST NOT exist anywhere in public/
             self.assertFalse((pub_dir / "test_hidden").exists())
@@ -460,9 +480,10 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             with tarfile.open(pub_dir / "webdataset" / "eval_public-000000.tar", "r") as tf:
                 names = tf.getnames()
                 self.assertEqual(len(names), 32)  # 16 wav + 16 json
-            table = pq.read_table(pub_dir / "parquet" / "eval_public-00000-of-00001.parquet")
-            self.assertEqual(table.num_rows, 16)
-            self.assertNotIn("source_class", table.column_names)
+            if pq is not None:
+                table = pq.read_table(pub_dir / "parquet" / "eval_public-00000-of-00001.parquet")
+                self.assertEqual(table.num_rows, 16)
+                self.assertNotIn("source_class", table.column_names)
 
             # SHA256SUMS matches every public file
             sums = (pub_dir / "SHA256SUMS").read_text().splitlines()
