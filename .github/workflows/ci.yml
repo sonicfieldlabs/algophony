@@ -50,6 +50,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Install ffmpeg for symmetric codec-match DSP tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: python3 -m pip install -r requirements.txt
       - run: python3 -m pip install pytest scipy soundfile pyloudnorm scikit-learn httpx pyarrow
       - run: python3 -m pip install -e "packages/algophony-bench"
