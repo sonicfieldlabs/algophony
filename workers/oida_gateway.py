@@ -35,9 +35,11 @@ def listen_audio(
         {
             "path": str(Path(path).expanduser().resolve()),
             "route_preset": route_preset,
-            "remember": remember,
+            "response_mode": "full",
+            "remember": remember and privacy_mode != "incognito",
             "privacy_mode": privacy_mode,
-            "raw_audio_policy": "external_ref",
+            "raw_audio_policy": "not_stored" if privacy_mode == "incognito" else "external_ref",
+            "ephemeral_delivery": privacy_mode == "incognito",
             "tags": tags or ["algophony"],
         },
     )
@@ -62,59 +64,105 @@ def harness_host(
     )
 
 
+def _label(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def algophony_patch(result: dict[str, Any]) -> dict[str, Any]:
     """Translate one gateway result into optional Algophony report fields."""
-    if result.get("contract") not in SUPPORTED_GATEWAY_CONTRACTS:
+    if not isinstance(result.get("contract"), str) or result["contract"] not in SUPPORTED_GATEWAY_CONTRACTS:
         raise ValueError(f"unsupported Oída gateway contract: {result.get('contract')!r}")
     event = result.get("listening_event") if isinstance(result.get("listening_event"), dict) else {}
-    if result.get("outcome") == "refused" or not isinstance(event.get("id"), str) or not event["id"]:
+    if (
+        result.get("outcome", "listened") != "listened"
+        or result.get("status", "complete") not in ("complete", "partial")
+        or not _label(event.get("id"))
+        or event.get("representation") not in (None, "summary", "bounded_excerpt")
+        or not isinstance(event.get("aggregate"), dict)
+        or not event["aggregate"]
+    ):
         raise ValueError("Oída returned no admitted listening event; retain the refusal separately")
     command = result.get("command_output") if isinstance(result.get("command_output"), dict) else {}
     perception = result.get("perception_report") if isinstance(result.get("perception_report"), dict) else {}
     earworm = result.get("earworm") if isinstance(result.get("earworm"), dict) else {}
-    trace = result.get("trace") if isinstance(result.get("trace"), dict) else None
+    trace = result.get("trace") if isinstance(result.get("trace"), dict) else {}
     outputs = command.get("outputs") if isinstance(command.get("outputs"), list) else []
     first_output = outputs[0] if outputs and isinstance(outputs[0], dict) else {}
     routes = event.get("routes") if isinstance(event.get("routes"), list) else []
-    first_route = routes[0] if routes and isinstance(routes[0], dict) else {}
-    structured = first_route.get("structured") if isinstance(first_route.get("structured"), dict) else {}
-    route_preset = str(structured.get("route_preset") or "basic")
+    plan = event.get("listening_plan") if isinstance(event.get("listening_plan"), dict) else {}
+    route_preset = _label(plan.get("resolved_preset")) or _label(event.get("route_preset")) or _label(result.get("route_preset"))
+    for route in routes:
+        if isinstance(route, dict) and isinstance(route.get("structured"), dict):
+            route_preset = route_preset or _label(route["structured"].get("route_preset"))
+    segment = event.get("segment") if isinstance(event.get("segment"), dict) else {}
+    metadata = segment.get("metadata") if isinstance(segment.get("metadata"), dict) else {}
+    raw_policy = _label(event.get("raw_audio_policy")) or _label(metadata.get("raw_audio_policy"))
+    memory = event.get("memory") if isinstance(event.get("memory"), dict) else {}
+    trace_id = _label(result.get("trace_id")) or _label(trace.get("id")) or _label(memory.get("saved_trace_id"))
+    if trace.get("listeningEventId", event["id"]) != event["id"]:
+        raise ValueError("Oída trace belongs to another listening event")
+    memory_status = _label(result.get("memory_status"))
+    persistence = None
+    record_id = _label(result.get("akousma_id")) or _label(memory.get("akousma_id"))
+    if trace_id or record_id or memory_status == "saved":
+        persistence = "remembered"
+    elif earworm.get("persistence") == "session_only":
+        persistence = "session_only"
+    version = _label(command.get("akouo_version"))
     session = earworm.get("session") if isinstance(earworm.get("session"), dict) else {}
     return {
         "claim_taxonomy": copy.deepcopy(command.get("claim_summary") or _empty_claims()),
         "akouo_routing_plan": copy.deepcopy(command.get("routing_plan")),
         "akouo_mode_outputs": copy.deepcopy(outputs),
-        "akouo_contract_version": f"akouo/v{command.get('akouo_version') or '0.9'}",
-        "earworm_trace": _compact_earworm(earworm, remembered=trace is not None, event=event),
+        "akouo_contract_version": f"akouo/v{version}" if version else None,
+        "earworm_trace": _compact_earworm(earworm, persistence=persistence, event=event) if session else None,
         "oida_gateway": {
             "contract": result["contract"],
-            "perception_path": str(result.get("perception_path") or "oida_owned"),
-            "listening_event_id": str(event.get("id") or "unknown-event"),
+            "perception_path": _label(result.get("perception_path")),
+            "listening_event_id": event["id"],
             "route_preset": route_preset,
+            "requested_preset": _label(plan.get("requested_preset")),
+            "retention_allowed": result.get("retention_allowed") if isinstance(result.get("retention_allowed"), bool) else None,
             "earworm_session_id": session.get("session_id"),
-            "akousmata_trace_id": trace.get("id") if trace else None,
-            "apparatus": copy.deepcopy(first_output.get("apparatus") or perception.get("apparatus") or {}),
+            "akousmata_trace_id": trace_id,
+            "akousma_id": record_id,
+            "apparatus": copy.deepcopy(first_output.get("apparatus") or perception.get("apparatus") or event.get("apparatus") or {}),
             "host": copy.deepcopy(perception.get("host")) if isinstance(perception.get("host"), dict) else None,
-            "raw_audio_policy": str(event.get("raw_audio_policy") or "not_stored"),
-            "memory_persistence": "remembered" if trace else "session_only",
+            "raw_audio_policy": raw_policy,
+            "memory_persistence": persistence,
+            "memory_status": memory_status,
         },
     }
 
 
 def apply_to_report(report: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of an Algophony report with real gateway fields attached."""
+    patch = algophony_patch(result)
+    if (
+        result.get("retention_allowed") is not True
+        or result["listening_event"].get("privacy_mode") == "incognito"
+        or result.get("memory_status") == "withheld"
+    ):
+        raise ValueError("Oída did not authorize attaching this listening to a report")
     updated = copy.deepcopy(report)
-    updated.update(algophony_patch(result))
+    updated.update(patch)
     return updated
 
 
-def _compact_earworm(earworm: dict[str, Any], *, remembered: bool, event: dict[str, Any]) -> dict[str, Any]:
+def _compact_earworm(earworm: dict[str, Any], *, persistence: str | None, event: dict[str, Any]) -> dict[str, Any]:
     session = earworm.get("session") if isinstance(earworm.get("session"), dict) else {}
     session_id = session.get("session_id")
     events = session.get("events") if isinstance(session.get("events"), list) else []
     assets = session.get("assets") if isinstance(session.get("assets"), list) else []
     provenance = session.get("provenance") if isinstance(session.get("provenance"), list) else []
     policy = session.get("policy") if isinstance(session.get("policy"), dict) else {}
+    retention_class = "unknown"
+    if persistence == "session_only":
+        retention_class = "session"
+    elif policy.get("mode") == "project_lifetime":
+        retention_class = "project"
+    elif policy.get("mode") == "ephemeral":
+        retention_class = "ephemeral"
 
     event_chain = []
     signal_packets = []
@@ -185,10 +233,10 @@ def _compact_earworm(earworm: dict[str, Any], *, remembered: bool, event: dict[s
     aggregate = event.get("aggregate") if isinstance(event.get("aggregate"), dict) else {}
     bundle_id = f"bundle_{session_id or event.get('id') or 'oida'}"
     return {
-        "trace_status": "active",
+        "trace_status": "active" if session_id else "unknown",
         "session_id": str(session_id) if session_id else None,
         "app_id": "algophony.oida",
-        "akousmata_operations": ["remember", "list", "search", "similarity", "export", "forget"],
+        "akousmata_operations": [],
         "event_chain": event_chain,
         "asset_refs": asset_refs,
         "provenance_refs": provenance_refs,
@@ -204,14 +252,14 @@ def _compact_earworm(earworm: dict[str, Any], *, remembered: bool, event: dict[s
             }
         ],
         "retention_policy": {
-            "retention_class": "project" if remembered else "session",
+            "retention_class": retention_class,
             "consent_status": consent,
-            "local_only": bool(policy.get("local_only", True)),
-            "deletion_supported": True,
-            "expires_at": None,
+            "local_only": policy.get("local_only") if isinstance(policy.get("local_only"), bool) else None,
+            "deletion_supported": policy.get("deletion_supported") if isinstance(policy.get("deletion_supported"), bool) else None,
+            "expires_at": _label(policy.get("expires_at")),
         },
         "notes": [
-            "Gateway context is durable only when akousmata_trace_id is present.",
+            "A listening event alone does not confirm durable memory.",
             "Raw local paths are omitted from the Algophony trace reference.",
         ],
     }

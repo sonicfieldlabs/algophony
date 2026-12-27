@@ -15,14 +15,18 @@
   ],
   "properties": {
     "contract": {"enum": ["oida/gateway/v0.5", "oida/gateway/v0.6"]},
-    "perception_path": {"enum": ["oida_owned", "host_supplied"]},
+    "perception_path": {"enum": ["oida_owned", "host_supplied", null]},
     "listening_event_id": {"type": "string", "minLength": 1},
-    "route_preset": {"type": "string", "minLength": 1},
+    "route_preset": {"type": ["string", "null"], "minLength": 1},
+    "requested_preset": {"type": ["string", "null"], "minLength": 1},
+    "retention_allowed": {"type": ["boolean", "null"]},
     "earworm_session_id": {"type": ["string", "null"]},
     "akousmata_trace_id": {"type": ["string", "null"]},
+    "akousma_id": {"type": ["string", "null"]},
     "apparatus": {"type": "object"},
     "host": {"type": ["object", "null"]},
-    "raw_audio_policy": {"enum": ["not_stored", "temp", "saved", "external_ref"]},
-    "memory_persistence": {"enum": ["session_only", "remembered"]}
+    "raw_audio_policy": {"enum": ["not_stored", "temp", "saved", "external_ref", null]},
+    "memory_persistence": {"enum": ["session_only", "remembered", null]},
+    "memory_status": {"type": ["string", "null"]}
   }
 }
