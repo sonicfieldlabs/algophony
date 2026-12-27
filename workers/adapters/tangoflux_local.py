@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import random
+
+import numpy as np
 
 from .base import GenerationAdapter, GenerationError
 
@@ -24,15 +27,33 @@ class TangoFluxLocalAdapter(GenerationAdapter):
         self.model_version = self.model_id
         self._model = None
 
+    def _resolve_device(self, torch):
+        if self.device != "auto":
+            return self.device
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+
     def _load_model(self):
         if self._model is not None:
             return self._model
         try:
+            import torch
             from tangoflux import TangoFluxInference
         except ImportError as e:
-            raise GenerationError("not_installed", "TangoFlux requires the tangoflux package. Install requirements-local-audio.txt.") from e
+            raise GenerationError("not_installed", "TangoFlux requires the tangoflux package and torch. Install requirements-local-audio.txt.") from e
         try:
-            self._model = TangoFluxInference(name=self.model_id)
+            device = self._resolve_device(torch)
+            try:
+                model = TangoFluxInference(name=self.model_id, device=device)
+            except TypeError:
+                model = TangoFluxInference(name=self.model_id)
+                if hasattr(model, "to"):
+                    model = model.to(device)
+            self._model = model
+            self.device = device
         except Exception as e:
             raise GenerationError("model_access_error", f"Could not load TangoFlux model {self.model_id}: {e}") from e
         return self._model
@@ -48,6 +69,14 @@ class TangoFluxLocalAdapter(GenerationAdapter):
         variant = self.resolve_variant(generation_params)
         duration = self.resolve_duration(prompt_record, generation_params)
         steps = int(generation_params.get("steps", self.steps))
+        seed = generation_params.get("seed")
+        if seed is not None:
+            seed = int(seed)
+            random.seed(seed)
+            np.random.seed(seed % (2**32))
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
         audio_id = self.build_audio_id(prompt_record["prompt_id"], variant)
         try:
             audio = model.generate(prompt_text, steps=steps, duration=duration)
@@ -69,8 +98,15 @@ class TangoFluxLocalAdapter(GenerationAdapter):
             variant=variant,
             duration=duration,
             storage_uri=self.relative_storage_uri(audio_id, "wav"),
-            parameters={"model_id": self.model_id, "duration_seconds": duration, "steps": steps, "sample_rate": 44100},
-            seed=generation_params.get("seed"),
+            parameters={
+                "model_id": self.model_id,
+                "duration_seconds": duration,
+                "steps": steps,
+                "sample_rate": 44100,
+                "device": self.device,
+                "seed": seed,
+            },
+            seed=seed,
             sha256=sha256,
             file_format="wav",
         )

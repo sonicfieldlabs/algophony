@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Unit & integration tests for Phase 1 schemas, Foundry curation, prompt compiler, and blind packager."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import unittest
+
+from jsonschema import Draft202012Validator
+import numpy as np
+import pyarrow.parquet as pq
+import soundfile as sf
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from workers.curation.blind_packager import (  # noqa: E402
+    PUBLIC_BLIND_KEYS,
+    ShortcutAuditBlockerError,
+    decrypt_sealed_key,
+    encrypt_sealed_key,
+    package_blind_release,
+)
+from workers.curation.foundry_curate import curate_from_foundry  # noqa: E402
+from workers.curation.generate_pairs import run_pair_generation  # noqa: E402
+from workers.curation.prompt_compiler import (  # noqa: E402
+    build_diagnostic_specs,
+    compile_pair_specs,
+    compile_scene_and_prompts,
+    scrub_prompt_text,
+    verify_prompt_scrubbed,
+)
+
+
+def _write_noise_flac(path: Path, sr: int = 32000, duration_s: float = 10.5, seed: int = 1) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    n = int(round(sr * duration_s))
+    audio = rng.standard_normal(n).astype(np.float32) * 0.08
+    sf.write(str(path), audio, sr)
+
+
+class NewSchemasValidationTests(unittest.TestCase):
+    def _validator(self, name: str) -> Draft202012Validator:
+        schema = json.loads((REPO_ROOT / "schemas" / name).read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(schema)
+        return Draft202012Validator(schema)
+
+    def test_all_four_algophony_test_schemas(self):
+        v_item = self._validator("algophony-test-item.schema.json")
+        v_item.validate(
+            {
+                "item_id": "alg_v1_eval_0123456789",
+                "split": "eval_public",
+                "track": "core_mono",
+                "duration_s": 10.0,
+                "sample_rate_hz": 32000,
+                "channels": 1,
+                "bit_depth": 16,
+                "n_samples": 320000,
+                "sha256": "a" * 64,
+                "audio_relpath": "audio/alg_v1_eval_0123456789.wav",
+            }
+        )
+
+        v_sub = self._validator("algophony-test-submission.schema.json")
+        v_sub.validate(
+            {
+                "item_id": "alg_v1_eval_0123456789",
+                "phase_a": {
+                    "scene_summary": "Steady woodland breeze with intermittent distant avian calls.",
+                    "source_inventory": [
+                        {"layer": "biophony", "label": "distant bird calls", "claim_status": "inferred"},
+                        {"layer": "geophony", "label": "foliage breeze", "claim_status": "inferred"},
+                    ],
+                    "acoustic_observations": ["consistent ambient floor", "irregular call spacing"],
+                },
+                "phase_b": {
+                    "verdict": "REAL_FIELD_RECORDING",
+                    "p_synthetic": 0.18,
+                    "supporting_cues": [
+                        {
+                            "cue": "irregular inter-call intervals matching natural distance attenuation",
+                            "cue_type": "ecological_coherence",
+                            "polarity": "supports_real",
+                        }
+                    ],
+                    "undetermined": ["exact species identity"],
+                    "rationale": "Natural reverberation decay and irregular spacing favor an unmediated recording.",
+                },
+                "meta": {
+                    "prompt_variant": "two_phase_neutral_v1",
+                    "parse_status": "strict_json_ok",
+                    "latency_ms": 840.2,
+                    "raw_response": "{...}",
+                },
+            }
+        )
+
+        v_human = self._validator("algophony-test-human-response.schema.json")
+        v_human.validate(
+            {
+                "response_id": "resp_001",
+                "session_id": "sess_001",
+                "rater_id_hash": "0123456789abcdef",
+                "item_id": "alg_v1_eval_0123456789",
+                "submitted_at": "2026-12-27T18:00:00Z",
+                "cohort": "field_recordist",
+                "playback_device": "studio_headphones",
+                "headphone_check_passed": True,
+                "authenticity_rating": 2,
+                "spatial_coherence": 4,
+                "ecological_plausibility": 5,
+                "cue_types": ["ecological_coherence_or_violation", "temporal_causality"],
+                "perceived_layers": ["biophony", "geophony"],
+                "note": "Natural wind gust across foliage.",
+                "playback_ratio": 1.0,
+                "play_count": 1,
+                "reaction_time_ms": 14200,
+                "is_attention_check": False,
+            }
+        )
+
+        v_lb = self._validator("algophony-test-leaderboard.schema.json")
+        v_lb.validate(
+            {
+                "schema_version": "1.0.0",
+                "benchmark_version": "0.1.0-preview",
+                "is_illustrative_preview": True,
+                "generated_at": "2026-12-27T18:00:00Z",
+                "dataset_summary": {
+                    "split": "eval_public",
+                    "total_clips": 100,
+                    "real_clips": 50,
+                    "synthetic_clips": 50,
+                    "diagnostic_controls": 20,
+                    "signal_channel": {
+                        "sample_rate_hz": 32000,
+                        "channels": 1,
+                        "duration_s": 10.0,
+                        "hpf_hz": 30,
+                        "lpf_hz": 14000,
+                        "fade_ms": 30,
+                        "target_lufs": -23.0,
+                        "lufs_tolerance_lu": 1.0,
+                        "pair_match_tolerance_lu": 0.25,
+                        "true_peak_max_dbtp": -1.5,
+                        "bit_depth": 16,
+                    },
+                    "shortcut_audit": {
+                        "gate0_passed": True,
+                        "gate1_passed": True,
+                        "gate1_pooled_auroc": 0.52,
+                        "gate1_worst_generator_auroc": 0.56,
+                        "gate1_worst_generator": "el_sfx",
+                        "gate1_pooled_ba": 0.51,
+                        "gate2_max_cross_sim": 0.74,
+                    },
+                    "contamination_strata": {
+                        "low_exposure_public": 25,
+                        "public_bioacoustic_archive": 15,
+                        "freesound_public": 10,
+                        "unseen_private_owned": 0,
+                    },
+                },
+                "track1_models": [
+                    {
+                        "model_id": "gemini-2.5-pro",
+                        "model_name": "Gemini 2.5 Pro",
+                        "provider_openness": "closed_api",
+                        "akouo_apparatus": "audio_token_model (native WAV)",
+                        "ALI": 62.4,
+                        "EAI": 58.1,
+                        "LGI": 75.3,
+                        "ba": 0.78,
+                        "auroc": 0.84,
+                        "s_disc": 0.62,
+                        "bs": 0.16,
+                        "s_prob": 0.36,
+                        "ece_10": 0.05,
+                        "s_rel": 0.80,
+                        "s_cal": 0.58,
+                        "oce": 0.14,
+                        "fa_bal": 0.72,
+                        "s_faith": 0.44,
+                        "s_listen": 0.753,
+                        "coverage": 1.0,
+                        "refusal_rate": 0.0,
+                        "order_flip_rate": 0.04,
+                        "failure_modes": {
+                            "faithful_hit": 0.68,
+                            "lucky_confabulation": 0.08,
+                            "self_contradiction": 0.02,
+                            "coherent_miss": 0.14,
+                            "hallucinated_miss": 0.08,
+                            "refusal_or_parse_fail": 0.0,
+                        },
+                        "strata_auroc": {
+                            "low_exposure_public": 0.82,
+                            "public_bioacoustic_archive": 0.86,
+                            "freesound_public": 0.85,
+                            "unseen_private_owned": None,
+                        },
+                    }
+                ],
+                "track2_generators": [
+                    {
+                        "generator_id": "el_sfx",
+                        "generator_name": "ElevenLabs SFX v2",
+                        "provider_openness": "closed_api",
+                        "cohort": "all_raters",
+                        "n_clips": 25,
+                        "n_ratings": 125,
+                        "ASI": 71.2,
+                        "IND": 74.0,
+                        "EWF": 67.8,
+                        "fool_rate": 0.41,
+                        "auroc_human": 0.63,
+                        "d_prime": 0.48,
+                        "criterion_c": -0.05,
+                        "hyper_real_flag": False,
+                        "ci95_asi": [64.5, 77.9],
+                        "spatial_coherence_norm": 0.69,
+                        "ecological_plausibility_norm": 0.666,
+                        "krippendorff_alpha": 0.42,
+                        "elo_rating": 1465.0,
+                        "delta_elo": 35.0,
+                    }
+                ],
+                "coupled_gaps": [
+                    {
+                        "model_id": "gemini-2.5-pro",
+                        "model_name": "Gemini 2.5 Pro",
+                        "generator_id": "el_sfx",
+                        "generator_name": "ElevenLabs SFX v2",
+                        "human_cohort": "all_raters",
+                        "delta_d_prime_hm": -0.62,
+                        "delta_auroc_hm": -0.21,
+                        "item_spearman_rho": 0.24,
+                        "cue_jsd": 0.31,
+                        "expertise_gap_d_prime": 0.44,
+                        "self_recognition_delta": None,
+                    }
+                ],
+            }
+        )
+
+
+class FoundryCurationAndCompilerTests(unittest.TestCase):
+    def _build_mini_foundry(self, root: Path) -> None:
+        (root / "ledgers").mkdir(parents=True, exist_ok=True)
+        entries = []
+        manifests: dict[str, list[dict]] = {}
+
+        def _add(ds: str, idx: int, split: str = "reserved_test", dur: float = 10.5, sr: int = 32000, ch: int = 1, cat: str = "bioacoustics_soundscape", tags=None, remix: bool = False):
+            eid = f"{ds}_{idx:04d}"
+            fam = f"{ds}_fam_{idx:04d}"
+            rel = f"datasets/tier_a/{ds}/audio/{eid}.flac"
+            _write_noise_flac(root / rel, sr=sr, duration_s=min(dur, 1.0), seed=idx + len(ds))
+            entries.append(
+                {
+                    "entry_id": eid,
+                    "source_dataset": ds,
+                    "category": cat,
+                    "family_id": fam,
+                    "split": split,
+                    "license_spdx": "CC-BY-4.0",
+                    "raw_audio_redistributed": True,
+                    "relative_path": rel,
+                    "sample_rate_hz": sr,
+                    "channels": ch,
+                    "duration_sec": dur,
+                    "sha256": hashlib.sha256(eid.encode()).hexdigest(),
+                }
+            )
+            manifests.setdefault(ds, []).append(
+                {
+                    "entry_id": eid,
+                    "source_dataset": ds,
+                    "category": cat,
+                    "acoustic_caption": f"Passive acoustic monitoring soundscape from Jardín, Colombia. Annotated avian vocalizations present: Turdus merula. Measured energy center 4100 Hz, RMS -42.0 dBFS, duration {dur} s.",
+                    "acousmatic_caption": "A delicate textured composite mass shaped by irregular intermittent pulse articulation.",
+                    "dsp_summary": {"centroid_hz": 4100.0, "crest_db": 18.0, "onset_rate_hz": 1.4},
+                    "raw_tags": tags or ["nature", "rain"],
+                    "is_remix": remix,
+                }
+            )
+
+        for i in range(25):
+            _add("colombia_nes", i)
+            _add("amazon_per", i)
+            _add("noaa_sanctsound", i, dur=12.0, sr=48000, cat="marine_hydrophone")
+            _add("isd_binaural", i, dur=11.0, sr=44100, ch=2, cat="binaural_soundscape")
+            _add("freesound_ecology_cc0", i, dur=15.0, sr=44100, cat="river_stream")
+
+        # Items that MUST be rejected
+        _add("bci_katydids", 0, dur=8.0, sr=96000)
+        _add("iris_planetary", 0, dur=10.0, sr=48000)
+        _add("tinysol", 0, dur=12.0, sr=44100)
+        _add("acoulogy_microsound_synth_v1", 0, dur=12.0, sr=48000)
+        _add("colombia_nes", 999, split="train", dur=10.0, sr=32000)
+        _add("freesound_ecology_cc0", 900, dur=15.0, sr=44100, cat="bowed_cymbal")  # Foley excluded
+        _add("freesound_ecology_cc0", 901, dur=15.0, sr=44100, cat="wind_forest", tags=["modular", "synth"])
+        _add("freesound_ecology_cc0", 902, dur=15.0, sr=44100, cat="wind_forest", remix=True)
+
+        (root / "ledgers" / "stage1_s0_public_tier_a.ledger.json").write_text(
+            json.dumps({"entries": entries}), encoding="utf-8"
+        )
+        for ds, recs in manifests.items():
+            mp = root / "datasets" / "tier_a" / ds / "metadata" / "manifest.jsonl"
+            mp.parent.mkdir(parents=True, exist_ok=True)
+            mp.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    def test_foundry_curation_rules_and_prompt_scrubbing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "foundry"
+            self._build_mini_foundry(root)
+            out = Path(tmp) / "staging"
+
+            res = curate_from_foundry(foundry_root=root, preset="pilot_v0.1", out_dir=out, seed=42)
+            items = res["items"]
+            summary = res["summary"]
+
+            self.assertEqual(summary["total_curated"], 60)
+            self.assertEqual(summary["counts_by_split"], {"dev": 10, "eval_public": 50, "test_hidden": 0})
+            self.assertLessEqual(summary["eval_public_freesound_share"], 0.25)
+            self.assertTrue(summary["family_overlap_verified_zero"])
+
+            # Ensure excluded datasets never appear
+            datasets_seen = {i["source_dataset"] for i in items}
+            self.assertFalse(datasets_seen & {"bci_katydids", "iris_planetary", "tinysol", "acoulogy_microsound_synth_v1"})
+            self.assertTrue(all(i["source_split"] == "reserved_test" for i in items))
+
+            # Prompt compiler scrubbing & <= 440 chars
+            dirty = "Authentic field recording from Jardín, Colombia on Zoom H4n (Zenodo XC12345 Turdus merula). Measured energy center 4100 Hz, RMS -42.0 dBFS."
+            clean = scrub_prompt_text(dirty)
+            self.assertEqual(verify_prompt_scrubbed(clean), [])
+            self.assertNotIn("Colombia", clean)
+            self.assertNotIn("Zoom", clean)
+            self.assertNotIn("Turdus", clean)
+
+            pairs = compile_pair_specs(items)
+            self.assertEqual(len(pairs), 60)
+            for p in pairs:
+                self.assertEqual(verify_prompt_scrubbed(p["compiled_prompt"]), [])
+                self.assertLessEqual(len(p["compiled_prompt"]), 440)
+                self.assertEqual(p["target_generation_duration_s"], 14.0)
+
+            diags = build_diagnostic_specs(items, n_same_roundtrip=4, n_impossible_ecology=3, n_procedural=3)
+            self.assertEqual(len(diags), 10)
+            self.assertTrue(all(d["split"] == "diagnostic" for d in diags))
+
+
+class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
+    def test_generate_pairs_dry_run_and_resume_checkpointing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            specs = [
+                {
+                    "matched_pair_id": f"pair_eval_{i:03d}",
+                    "split": "eval_public",
+                    "family_id": f"fam_{i:03d}",
+                    "source_dataset": "noaa_sanctsound",
+                    "contamination_stratum": "low_exposure_public",
+                    "generator_id": "el_sfx",
+                    "prompt_tier": "tier2_ecological_matched",
+                    "generation_mode": "text_to_audio",
+                    "target_generation_duration_s": 1.0,
+                    "seed": 100 + i,
+                    "compiled_prompt": "Submerged coastal ocean ambience with soft current rumble.",
+                }
+                for i in range(3)
+            ]
+
+            dry = run_pair_generation(specs, output_dir=tdir, dry_run=True)
+            self.assertEqual(dry["planned_count"], 3)
+            self.assertEqual(dry["generated_count"], 0)
+
+            run1 = run_pair_generation(specs, output_dir=tdir, provider_override="synth_baseline", max_clips=2)
+            self.assertEqual(run1["generated_count"], 2)
+            self.assertEqual(run1["skipped_resume_count"], 0)
+
+            # Second run with max_clips=3 skips the 2 completed pairs and generates only the 3rd
+            run2 = run_pair_generation(specs, output_dir=tdir, provider_override="synth_baseline", max_clips=3)
+            self.assertEqual(run2["skipped_resume_count"], 2)
+            self.assertEqual(run2["generated_count"], 1)
+
+    def test_blind_packager_end_to_end_encryption_and_exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            staged = []
+            for idx in range(12):
+                split = "dev" if idx < 2 else ("test_hidden" if idx >= 10 else "eval_public")
+                r_path = tdir / f"real_{idx}.flac"
+                s_path = tdir / f"synth_{idx}.wav"
+                _write_noise_flac(r_path, sr=32000, duration_s=10.5, seed=500 + idx)
+                _write_noise_flac(s_path, sr=32000, duration_s=14.0, seed=700 + idx)
+                staged.append(
+                    {
+                        "matched_pair_id": f"pair_{idx:03d}",
+                        "split": split,
+                        "real_entry_id": f"entry_{idx:03d}",
+                        "real_audio_path": str(r_path),
+                        "synth_audio_path": str(s_path),
+                        "family_id": f"fam_{idx:03d}",
+                        "source_dataset": "eme_owned_archive" if split == "test_hidden" else "noaa_sanctsound",
+                        "contamination_stratum": "unseen_private_owned" if split == "test_hidden" else "low_exposure_public",
+                        "license_spdx": "US-GOV-PUBLIC-DOMAIN",
+                        "generator_id": "el_sfx" if idx % 2 == 0 else "stable_audio_3_local",
+                        "provider_openness": "closed_api" if idx % 2 == 0 else "open_weights_local",
+                        "prompt_tier": "tier2_ecological_matched",
+                        "compiled_prompt": "Submerged ocean ambience with gentle current rumble.",
+                    }
+                )
+
+            out_dir = tdir / "release"
+            res = package_blind_release(
+                staged,
+                out_dir=out_dir,
+                benchmark_version="0.1.0-test",
+                allow_audit_fail=True,
+                export_webdataset=True,
+                export_parquet=True,
+                seal_passphrase="correct-horse-battery",
+                audit_permutations=10,
+                run_16k_ablation=False,
+            )
+
+            pub_dir = Path(res["public_dir"])
+            sealed_dir = Path(res["sealed_dir"])
+
+            # eval_public manifest MUST contain ONLY public blind keys (ZERO ground truth!)
+            eval_lines = (pub_dir / "eval_public" / "manifest.jsonl").read_text().splitlines()
+            self.assertEqual(len(eval_lines), 16)  # 8 pairs
+            for line in eval_lines:
+                rec = json.loads(line)
+                self.assertEqual(set(rec.keys()), set(PUBLIC_BLIND_KEYS))
+                self.assertNotIn("source_class", rec)
+                self.assertNotIn("generator_id", rec)
+                self.assertNotIn("matched_pair_id", rec)
+
+            # test_hidden MUST NOT exist anywhere in public/
+            self.assertFalse((pub_dir / "test_hidden").exists())
+            self.assertTrue((sealed_dir / "test_hidden" / "audio").exists())
+            self.assertTrue((sealed_dir / "key_test_hidden.jsonl").exists())
+
+            # Sealed passphrase encryption round-trip
+            enc_bytes = (sealed_dir / "key_eval_public.jsonl.enc").read_bytes()
+            plain = decrypt_sealed_key(enc_bytes, "correct-horse-battery").decode("utf-8")
+            self.assertEqual(plain, (sealed_dir / "key_eval_public.jsonl").read_text(encoding="utf-8"))
+            with self.assertRaises(ValueError):
+                decrypt_sealed_key(enc_bytes, "wrong-passphrase")
+
+            # WebDataset tar & HF Parquet verified readable
+            with tarfile.open(pub_dir / "webdataset" / "eval_public-000000.tar", "r") as tf:
+                names = tf.getnames()
+                self.assertEqual(len(names), 32)  # 16 wav + 16 json
+            table = pq.read_table(pub_dir / "parquet" / "eval_public-00000-of-00001.parquet")
+            self.assertEqual(table.num_rows, 16)
+            self.assertNotIn("source_class", table.column_names)
+
+            # SHA256SUMS matches every public file
+            sums = (pub_dir / "SHA256SUMS").read_text().splitlines()
+            self.assertGreater(len(sums), 10)
+            for row in sums[:5]:
+                expected_hash, rel = row.split("  ", 1)
+                self.assertEqual(hashlib.sha256((pub_dir / rel).read_bytes()).hexdigest(), expected_hash)
+
+    def test_blind_packager_hard_blocks_on_shortcut_unless_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            staged = []
+            # Make real clips pure low-freq sine and synth clips pure high-freq noise -> guaranteed Gate 1 BLOCKER
+            for idx in range(8):
+                r_path = tdir / f"r_{idx}.wav"
+                s_path = tdir / f"s_{idx}.wav"
+                t = np.arange(int(10.5 * 32000)) / 32000.0
+                sf.write(str(r_path), (0.1 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32), 32000)
+                _write_noise_flac(s_path, sr=32000, duration_s=14.0, seed=900 + idx)
+                staged.append(
+                    {
+                        "matched_pair_id": f"p_{idx:03d}",
+                        "split": "eval_public",
+                        "real_audio_path": str(r_path),
+                        "synth_audio_path": str(s_path),
+                        "family_id": f"f_{idx:03d}",
+                        "source_dataset": "noaa_sanctsound",
+                        "contamination_stratum": "low_exposure_public",
+                        "generator_id": "el_sfx",
+                    }
+                )
+            with self.assertRaises(ShortcutAuditBlockerError):
+                package_blind_release(
+                    staged,
+                    out_dir=tdir / "blocked_out",
+                    allow_audit_fail=False,
+                    audit_permutations=10,
+                    run_16k_ablation=False,
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

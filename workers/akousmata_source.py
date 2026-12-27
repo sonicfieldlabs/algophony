@@ -133,31 +133,99 @@ def _listening_text(record: dict[str, Any]) -> str:
     return ", ".join(str(t) for t in record.get("tags") or [])
 
 
+_PROVENANCE_SOURCE_TYPES = {"generated", "recorded", "imported", "cloned", "designed", "unknown"}
+_PROVENANCE_CONSENT_STATUSES = {"owned", "licensed", "public_domain", "unknown", "restricted"}
+_PRIVATE_URI_PREFIXES = ("/Users/", "/home/")
+
+
+def _is_private_local_uri(uri: str) -> bool:
+    if uri.startswith(_PRIVATE_URI_PREFIXES):
+        return True
+    return len(uri) >= 3 and uri[1:3] == ":\\"
+
+
 def build_earworm_trace(record: dict[str, Any]) -> dict[str, Any]:
     """A compact, schema-conformant ``earworm_trace`` bridge for one akousma."""
     provenance = record.get("provenance") or {}
     audio = record.get("audio") or {}
     lineage = record.get("lineage") or {}
     consent = provenance.get("consent_status") or "unknown"
+    retention_consent = consent if consent in (*_PROVENANCE_CONSENT_STATUSES, "not_applicable") else "unknown"
+    prov_consent = consent if consent in _PROVENANCE_CONSENT_STATUSES else "unknown"
+    wall_clock = str(
+        record.get("created_at")
+        or record.get("updated_at")
+        or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    )
+
+    event_chain: list[dict[str, Any]] = []
+    for raw_ev in lineage.get("event_ids") or []:
+        if isinstance(raw_ev, dict) and raw_ev.get("event_id"):
+            event_chain.append(raw_ev)
+        elif raw_ev:
+            event_chain.append(
+                {
+                    "event_id": str(raw_ev),
+                    "type": "akousmata.operation.applied",
+                    "actor": "system",
+                    "wall_clock": wall_clock,
+                    "parent_event_ids": [],
+                }
+            )
+
+    asset_refs: list[dict[str, Any]] = []
+    if audio.get("asset_id"):
+        asset_entry: dict[str, Any] = {
+            "asset_id": str(audio["asset_id"]),
+            "type": "audio",
+        }
+        uri = audio.get("uri")
+        if isinstance(uri, str) and uri and not _is_private_local_uri(uri):
+            asset_entry["uri"] = uri
+        if isinstance(audio.get("duration_seconds"), (int, float)) and audio["duration_seconds"] >= 0:
+            asset_entry["duration_seconds"] = float(audio["duration_seconds"])
+        if isinstance(audio.get("sample_rate"), int) and audio["sample_rate"] >= 1:
+            asset_entry["sample_rate"] = audio["sample_rate"]
+        if isinstance(audio.get("channels"), int) and audio["channels"] >= 1:
+            asset_entry["channels"] = audio["channels"]
+        if provenance.get("provenance_id"):
+            asset_entry["provenance_id"] = str(provenance["provenance_id"])
+        asset_refs.append(asset_entry)
+
+    provenance_refs: list[dict[str, Any]] = []
+    if provenance.get("provenance_id"):
+        raw_source_type = str(provenance.get("source_type") or "unknown")
+        prov_entry: dict[str, Any] = {
+            "provenance_id": str(provenance["provenance_id"]),
+            "source_type": raw_source_type if raw_source_type in _PROVENANCE_SOURCE_TYPES else "unknown",
+            "consent_status": prov_consent,
+            "usage_constraints": [],
+        }
+        if provenance.get("originating_app"):
+            prov_entry["provider"] = str(provenance["originating_app"])
+        if lineage.get("model"):
+            prov_entry["model_id"] = str(lineage["model"])
+        if audio.get("content_hash"):
+            prov_entry["asset_hash"] = str(audio["content_hash"])
+        provenance_refs.append(prov_entry)
+
     return {
         "trace_status": "active",
-        "session_id": record.get("session_id"),
+        "session_id": record.get("session_id") or None,
         "app_id": f"{provenance.get('originating_app', 'unknown')}.akousmata",
         "akousmata_operations": ["remember"],
-        "event_chain": list(lineage.get("event_ids") or []),
-        "asset_refs": [audio.get("asset_id")] if audio.get("asset_id") else [],
-        "provenance_refs": (
-            [provenance.get("provenance_id")] if provenance.get("provenance_id") else []
-        ),
+        "event_chain": event_chain,
+        "asset_refs": asset_refs,
+        "provenance_refs": provenance_refs,
         "signal_packets": [],
         "context_bundle_refs": [],
         "retention_policy": {
             "retention_class": "project",
-            "consent_status": consent if consent != "not_applicable" else "unknown",
+            "consent_status": retention_consent,
             "local_only": True,
             "deletion_supported": True,
         },
-        "notes": f"bridged from akousma {record.get('akousma_id', '?')}",
+        "notes": [f"bridged from akousma {record.get('akousma_id', '?')}"],
     }
 
 

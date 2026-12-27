@@ -64,22 +64,24 @@ class ProviderContractTests(unittest.TestCase):
     def test_elevenlabs_sound_generation_payload_and_metadata(self) -> None:
         calls = []
 
-        def fake_post(url, json=None, headers=None, timeout=None):
-            calls.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
-            return MockResponse("audio/mpeg")
+        def fake_post(url, params=None, json=None, headers=None, timeout=None):
+            calls.append({"url": url, "params": params, "json": json, "headers": headers, "timeout": timeout})
+            return MockResponse("audio/pcm", b"\x00\x01" * 512)
 
         with tempfile.TemporaryDirectory() as tmp, patch("workers.adapters.elevenlabs_sfx.requests.post", fake_post):
             adapter = ElevenLabsSFXAdapter(api_key="test-key", storage_dir=tmp)
             meta = adapter.generate(PROMPT, {"duration_seconds": 12, "loop": True, "variant": "A"})
 
         self.assertEqual(calls[0]["url"], "https://api.elevenlabs.io/v1/sound-generation")
+        self.assertEqual(calls[0]["params"], {"output_format": "pcm_44100"})
         self.assertEqual(calls[0]["headers"]["xi-api-key"], "test-key")
         self.assertEqual(calls[0]["json"]["model_id"], "eleven_text_to_sound_v2")
         self.assertEqual(calls[0]["json"]["duration_seconds"], 12)
         self.assertTrue(calls[0]["json"]["loop"])
         self.assertEqual(meta["source_type"], "generated_ml")
-        self.assertEqual(meta["file_format"], "mp3")
-        self.assertTrue(meta["storage_uri"].endswith(".mp3"))
+        self.assertEqual(meta["file_format"], "wav")
+        self.assertEqual(meta["parameters"]["output_format"], "pcm_44100")
+        self.assertTrue(meta["storage_uri"].endswith(".wav"))
 
     def test_stable_audio_25_uses_multipart_text_to_audio_contract(self) -> None:
         calls = []

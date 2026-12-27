@@ -41,10 +41,20 @@ class StableAudio25ReplicateAdapter(GenerationAdapter):
         if seed is not None:
             inputs["seed"] = seed
 
+        model_ref = self.model.strip()
+        if "/" in model_ref and ":" not in model_ref:
+            owner, name = model_ref.split("/", 1)
+            endpoint_url = f"https://api.replicate.com/v1/models/{owner}/{name}/predictions"
+            request_body: dict[str, object] = {"input": inputs}
+        else:
+            version_hash = model_ref.split(":", 1)[1] if ":" in model_ref else model_ref
+            endpoint_url = "https://api.replicate.com/v1/predictions"
+            request_body = {"version": version_hash, "input": inputs}
+
         try:
             create = requests.post(
-                "https://api.replicate.com/v1/predictions",
-                json={"model": self.model, "input": inputs},
+                endpoint_url,
+                json=request_body,
                 headers={"Authorization": f"Bearer {self.api_token}", "Content-Type": "application/json"},
                 timeout=120,
             )

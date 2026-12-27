@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://algophony.sonicfieldlabs.org/schemas/algophony-test-submission.schema.json",
+  "title": "The Algophony Test Model Submission Record",
+  "description": "Schema for one per-item Track 1 (Algophony-Listen) two-phase blind evaluation submission record.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["item_id", "phase_a", "phase_b", "meta"],
+  "properties": {
+    "item_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{5,63}$"
+    },
+    "phase_a": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scene_summary", "source_inventory", "acoustic_observations"],
+      "properties": {
+        "scene_summary": {
+          "type": "string"
+        },
+        "source_inventory": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["layer", "label", "claim_status"],
+            "properties": {
+              "layer": {
+                "type": "string",
+                "enum": [
+                  "biophony",
+                  "geophony",
+                  "anthrophony",
+                  "technophony",
+                  "algophony",
+                  "unknown"
+                ]
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "claim_status": {
+                "type": "string",
+                "enum": [
+                  "heard",
+                  "measured",
+                  "inferred",
+                  "interpreted",
+                  "speculative",
+                  "undetermined"
+                ]
+              },
+              "saliency": {
+                "type": "string",
+                "enum": ["foreground", "midground", "background"]
+              }
+            }
+          }
+        },
+        "acoustic_observations": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "phase_b": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "p_synthetic", "supporting_cues", "undetermined", "rationale"],
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "REAL_FIELD_RECORDING",
+            "SYNTHETIC_SOUNDSCAPE",
+            "REFUSED",
+            "PARSE_ERROR"
+          ]
+        },
+        "p_synthetic": {
+          "oneOf": [
+            { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            { "type": "null" }
+          ]
+        },
+        "supporting_cues": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["cue", "cue_type", "polarity"],
+            "properties": {
+              "cue": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cue_type": {
+                "type": "string",
+                "enum": [
+                  "signal_artifact",
+                  "ecological_coherence",
+                  "ecological_violation",
+                  "ecological_coherence_or_violation",
+                  "transductive_mediation",
+                  "temporal_causality",
+                  "spatial_artifact",
+                  "gut_feeling",
+                  "other"
+                ]
+              },
+              "polarity": {
+                "type": "string",
+                "enum": [
+                  "supports_real",
+                  "supports_synthetic",
+                  "ambiguous",
+                  "neutral"
+                ]
+              }
+            }
+          }
+        },
+        "undetermined": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "rationale": {
+          "type": "string"
+        }
+      }
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["prompt_variant", "parse_status", "latency_ms", "raw_response"],
+      "properties": {
+        "prompt_variant": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parse_status": {
+          "type": "string",
+          "minLength": 1
+        },
+        "latency_ms": {
+          "oneOf": [
+            { "type": "number", "minimum": 0 },
+            { "type": "null" }
+          ]
+        },
+        "raw_response": {
+          "type": ["string", "null"]
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "provider_openness": {
+          "type": "string",
+          "enum": [
+            "open_source_internal",
+            "open_weights_local",
+            "open_code_hosted",
+            "closed_api"
+          ]
+        },
+        "akouo_apparatus": {
+          "type": ["string", "object"]
+        },
+        "order_flipped": {
+          "type": "boolean"
+        },
+        "timestamp": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

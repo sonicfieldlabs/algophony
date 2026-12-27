@@ -74,13 +74,21 @@
         "acoulogical-object-listening",
         "embodied-affective-listening",
         "transductive-media-listening",
+        "corpus-listening",
         "forensic-archival-listening",
         "ecological-posthuman-listening",
         "critical-political-listening",
         "musical-aesthetic-listening",
-        "symbolic-fictional-listening"
+        "symbolic-fictional-listening",
+        "audiovisual-scenic-listening",
+        "voice-speech-listening",
+        "accessibility-normative-listening",
+        "material-event-listening",
+        "memory-lineage-listening",
+        "sovereign-listening",
+        "agent-native-listening"
       ],
-      "description": "Primary AKOÚŌ listening mode for evaluation."
+      "description": "Primary AKOÚŌ v0.10 listening mode for evaluation."
     },
     "duration_target": {
       "type": "integer",

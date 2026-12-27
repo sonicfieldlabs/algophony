@@ -138,7 +138,9 @@ class AkousmataSourceTests(unittest.TestCase):
         for key in required:
             self.assertIn(key, trace)
         self.assertEqual(trace["trace_status"], "active")
-        self.assertEqual(trace["asset_refs"], ["cap_1"])
+        self.assertEqual(len(trace["asset_refs"]), 1)
+        self.assertEqual(trace["asset_refs"][0]["asset_id"], "cap_1")
+        self.assertIsInstance(trace["notes"], list)
         policy = trace["retention_policy"]
         for key in ("retention_class", "consent_status", "local_only", "deletion_supported"):
             self.assertIn(key, policy)

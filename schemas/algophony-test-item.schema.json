@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://algophony.sonicfieldlabs.org/schemas/algophony-test-item.schema.json",
+  "title": "The Algophony Test Benchmark Item",
+  "description": "Schema for a blinded public evaluation item or sealed ground-truth answer-key item in The Algophony Test.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "item_id",
+    "split",
+    "track",
+    "duration_s",
+    "sample_rate_hz",
+    "channels",
+    "bit_depth",
+    "sha256",
+    "audio_relpath"
+  ],
+  "properties": {
+    "item_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{5,63}$",
+      "description": "Opaque CSPRNG item identifier containing zero class, provider, or archive leakage."
+    },
+    "split": {
+      "type": "string",
+      "enum": ["dev", "eval_public", "test_hidden", "diagnostic"]
+    },
+    "track": {
+      "type": "string",
+      "enum": ["core_mono", "stereo_companion"]
+    },
+    "duration_s": {
+      "type": "number",
+      "minimum": 1.0,
+      "maximum": 60.0
+    },
+    "sample_rate_hz": {
+      "type": "integer",
+      "enum": [16000, 32000, 44100, 48000]
+    },
+    "channels": {
+      "type": "integer",
+      "enum": [1, 2]
+    },
+    "bit_depth": {
+      "type": "integer",
+      "const": 16
+    },
+    "n_samples": {
+      "type": "integer",
+      "minimum": 16000
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "audio_relpath": {
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "^(/Users/|/home/|[A-Za-z]:\\\\)"
+      }
+    },
+    "source_class": {
+      "type": ["string", "null"],
+      "enum": ["real", "synthetic", "hybrid", "diagnostic_control", null],
+      "description": "Sealed ground-truth class. MUST be omitted from public eval_public manifests."
+    },
+    "diagnostic_stratum": {
+      "type": ["string", "null"],
+      "enum": [
+        "sa3_same_roundtrip",
+        "impossible_ecology",
+        "procedural_anchor",
+        "inpaint_hybrid",
+        null
+      ]
+    },
+    "matched_pair_id": {
+      "type": ["string", "null"]
+    },
+    "family_id": {
+      "type": ["string", "null"]
+    },
+    "source_dataset": {
+      "type": ["string", "null"]
+    },
+    "source_entry_id": {
+      "type": ["string", "null"]
+    },
+    "contamination_stratum": {
+      "type": ["string", "null"],
+      "enum": [
+        "low_exposure_public",
+        "public_bioacoustic_archive",
+        "freesound_public",
+        "unseen_private_owned",
+        "synthetic_generated",
+        "diagnostic_control",
+        null
+      ]
+    },
+    "generator_id": {
+      "type": ["string", "null"]
+    },
+    "provider_openness": {
+      "type": ["string", "null"],
+      "enum": [
+        "open_source_internal",
+        "open_weights_local",
+        "open_code_hosted",
+        "closed_api",
+        null
+      ]
+    },
+    "prompt_tier": {
+      "type": ["string", "null"],
+      "enum": [
+        "tier1_naive",
+        "tier2_ecological_matched",
+        "tier3_hybrid",
+        "tier4_diagnostic",
+        null
+      ]
+    },
+    "compiled_prompt": {
+      "type": ["string", "null"]
+    },
+    "license_spdx": {
+      "type": ["string", "null"]
+    },
+    "attribution": {
+      "type": ["string", "null"]
+    },
+    "raw_audio_redistributed": {
+      "type": ["boolean", "null"]
+    },
+    "is_attention_check": {
+      "type": "boolean",
+      "default": false
+    },
+    "reference_scene_card": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "summary": { "type": "string" },
+        "layers": {
+          "type": "object",
+          "properties": {
+            "biophony": { "type": "array", "items": { "type": "string" } },
+            "geophony": { "type": "array", "items": { "type": "string" } },
+            "anthrophony": { "type": "array", "items": { "type": "string" } },
+            "technophony": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "foreground_sources": { "type": "array", "items": { "type": "string" } },
+        "background_sources": { "type": "array", "items": { "type": "string" } },
+        "spatial_perspective": { "type": "string" },
+        "acoustic_regime": { "type": "string" },
+        "dsp_profile": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "sanitize_metrics": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "final_lufs": { "type": "number" },
+        "final_true_peak_dbtp": { "type": "number" },
+        "crop_start_s": { "type": "number" },
+        "crop_end_s": { "type": "number" },
+        "codec_match_bitrate": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
