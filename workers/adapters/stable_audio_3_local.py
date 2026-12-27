@@ -10,13 +10,62 @@ from __future__ import annotations
 
 import os
 import random
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .base import GenerationAdapter, GenerationError
+
+
+_SAME_MLX_ROUNDTRIP_SCRIPT = """
+import math, sys
+import numpy as np
+import mlx.core as mx
+
+mlx_dir, init_wav, out_wav, decoder_name, seconds_str = sys.argv[1:6]
+sys.path.insert(0, mlx_dir)
+sys.path.insert(0, mlx_dir + "/scripts")
+import sa3_mlx as sa3
+from models.defs.sa3_pipeline import patched_decode
+
+audio_np = sa3.read_wav(init_wav)
+n_in = audio_np.shape[-1]
+req_samples = int(round(float(seconds_str) * sa3.SAMPLE_RATE)) if float(seconds_str) > 0 else n_in
+target_out = min(n_in, req_samples)
+T_lat = max(1, math.ceil(target_out / sa3.SAMPLES_PER_LATENT))
+if decoder_name == "same-s" and T_lat % 2 != 0:
+    T_lat += 1
+target_samples = T_lat * sa3.SAMPLES_PER_LATENT
+if n_in < target_samples:
+    audio_np = np.pad(audio_np, ((0, 0), (0, target_samples - n_in)), mode="constant")
+else:
+    audio_np = audio_np[:, :target_samples]
+
+enc_model, pad_mod = sa3.load_encoder(decoder_name, mx.float32)
+patches_in = sa3.patch_audio(audio_np[None, ...], patch_size=256)
+assert patches_in.shape[-1] % pad_mod == 0, f"T_audio_patches={patches_in.shape[-1]} not divisible by {pad_mod}"
+latents = enc_model(mx.array(patches_in))
+mx.eval(latents)
+del enc_model
+
+decoder, chunk_fn, (chunk, ovl) = sa3.load_decoder(decoder_name, mx.float32)
+kernel = chunk + 2 * ovl
+if T_lat > kernel:
+    patches_out = chunk_fn(decoder, latents.astype(mx.float32), chunk, ovl)
+elif T_lat % 2 == 0:
+    patches_out = decoder(latents.astype(mx.float32))
+else:
+    patches_out = chunk_fn(decoder, latents.astype(mx.float32), 2, 2)
+mx.eval(patches_out)
+rec = patched_decode(patches_out, patch_size=256, channels=2)
+mx.eval(rec)
+rec_np = np.array(rec.astype(mx.float32))[0, :, :target_out]
+sa3.save_wav(out_wav, rec_np)
+"""
 
 
 def _seed_everything(seed: int, torch_module: Any | None = None) -> None:
@@ -50,6 +99,7 @@ class StableAudio3LocalAdapter(GenerationAdapter):
     def __init__(
         self,
         model_variant: str | None = None,
+        decoder_variant: str | None = None,
         backend: str | None = None,
         mlx_bin: str | None = None,
         storage_dir: str = "generations/audio",
@@ -62,7 +112,10 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             or os.getenv("ALGOPHONY_SA3_LOCAL_MODEL", "medium").strip()
             or "medium"
         )
-        self.decoder_variant = os.getenv("ALGOPHONY_SA3_DECODER", "same-l").strip() or "same-l"
+        dit_key = self.MLX_DIT_MAP.get(self.model_variant, self.model_variant)
+        default_dec = "same-s" if dit_key in ("sm-sfx", "sm-music") else "same-l"
+        env_dec = os.getenv("ALGOPHONY_SA3_DECODER", "").strip()
+        self.decoder_variant = (decoder_variant or env_dec or default_dec).strip()
         self.mlx_bin = (
             mlx_bin
             or os.getenv("ALGOPHONY_SA3_MLX_BIN", "").strip()
@@ -145,6 +198,38 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             raise GenerationError("model_access_error", f"Could not load SAME autoencoder {target}: {e}") from e
         return self._autoencoder
 
+    def _prepare_mlx_init_wav(self, init_audio_path: str, tmp_dir: Path, duration: float) -> Path:
+        """Ensure init_audio is a 44.1 kHz 16-bit PCM stereo WAV expected by sa3_mlx.py."""
+        src = Path(init_audio_path).expanduser().resolve()
+        if not src.exists():
+            raise GenerationError("config_error", f"init_audio_path does not exist: {src}")
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return src
+        converted = tmp_dir / "init_44k1_s16.wav"
+        cmd = [
+            ffmpeg_bin,
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(src),
+            "-t",
+            f"{float(duration):.4f}",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-sample_fmt",
+            "s16",
+            str(converted),
+        ]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise GenerationError("resource_error", f"Failed converting init audio for SA3 MLX: {e}") from e
+        return converted
+
     def _run_mlx(
         self,
         *,
@@ -159,69 +244,134 @@ class StableAudio3LocalAdapter(GenerationAdapter):
         init_audio_path: str | None = None,
         init_noise_level: float | None = None,
         inpaint_ranges: list[tuple[float, float]] | None = None,
+        model_variant: str | None = None,
+        decoder_variant: str | None = None,
     ) -> dict[str, Any]:
         if not self.mlx_bin:
             raise GenerationError("config_error", "Missing ALGOPHONY_SA3_MLX_BIN for MLX backend.")
-        binary = Path(self.mlx_bin).expanduser()
+        binary = Path(self.mlx_bin).expanduser().resolve()
         if not binary.exists():
             raise GenerationError("config_error", f"Stable Audio 3 MLX binary does not exist: {binary}")
 
-        dit_name = self.MLX_DIT_MAP.get(self.model_variant, self.model_variant)
-        cmd = [
-            str(binary),
-            "--prompt",
-            prompt_text,
-            "--dit",
-            dit_name,
-            "--decoder",
-            self.decoder_variant,
-            "--seconds",
-            str(duration),
-            "--steps",
-            str(steps),
-            "--cfg",
-            str(cfg_scale),
-            "--out",
-            str(out_path),
-        ]
-        if negative_prompt:
-            cmd.extend(["--negative-prompt", negative_prompt])
-        if seed is not None:
-            cmd.extend(["--seed", str(int(seed))])
+        active_variant = model_variant or self.model_variant
+        dit_name = self.MLX_DIT_MAP.get(active_variant, active_variant)
+        if decoder_variant:
+            active_decoder = decoder_variant
+        elif model_variant:
+            active_decoder = "same-s" if dit_name in ("sm-sfx", "sm-music") else "same-l"
+        else:
+            active_decoder = self.decoder_variant
 
-        if mode == "same_roundtrip":
-            if not init_audio_path:
-                raise GenerationError("config_error", "same_roundtrip mode requires init_audio_path.")
-            cmd.extend(["--init-audio", str(init_audio_path), "--init-noise-level", "0.0"])
-        elif mode == "inpaint_hybrid":
-            if not init_audio_path:
-                raise GenerationError("config_error", "inpaint_hybrid mode requires init_audio_path.")
-            cmd.extend(["--init-audio", str(init_audio_path)])
-            ranges = inpaint_ranges or [(2.0, min(duration, 6.0))]
-            for start_s, end_s in ranges:
-                cmd.extend(["--inpaint-range", f"{float(start_s)},{float(end_s)}"])
-        elif init_audio_path:
-            cmd.extend(["--init-audio", str(init_audio_path)])
-            if init_noise_level is not None:
-                cmd.extend(["--init-noise-level", str(float(init_noise_level))])
+        mlx_dir = binary.parent
+        mlx_script = mlx_dir / "scripts" / "sa3_mlx.py"
+        mlx_python = mlx_dir / ".venv" / "bin" / "python"
+        is_real_mlx_repo = mlx_script.is_file() and mlx_python.is_file()
+        abs_out = out_path.resolve()
+        sub_env = {
+            **os.environ,
+            "HF_HUB_OFFLINE": os.getenv("HF_HUB_OFFLINE", "1"),
+            "TRANSFORMERS_OFFLINE": os.getenv("TRANSFORMERS_OFFLINE", "1"),
+        }
 
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        except (OSError, subprocess.SubprocessError) as e:
-            raise GenerationError("resource_error", f"Stable Audio 3 MLX execution failed: {e}") from e
+        with tempfile.TemporaryDirectory(prefix="algophony-sa3-mlx-") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            effective_init: str | None = None
+            if init_audio_path:
+                if is_real_mlx_repo:
+                    effective_init = str(self._prepare_mlx_init_wav(str(init_audio_path), tmp_dir, duration))
+                else:
+                    effective_init = str(init_audio_path)
 
-        if proc.returncode != 0:
-            raise GenerationError(
-                "api_error",
-                f"Stable Audio 3 MLX exited {proc.returncode}: {(proc.stderr or proc.stdout)[:400]}",
-            )
-        if not out_path.exists() or out_path.stat().st_size < 100:
-            raise GenerationError("empty_response", f"Stable Audio 3 MLX did not write audio at {out_path}")
+            if mode == "same_roundtrip":
+                if not effective_init:
+                    raise GenerationError("config_error", "same_roundtrip mode requires init_audio_path.")
+                if is_real_mlx_repo:
+                    try:
+                        proc = subprocess.run(
+                            [
+                                str(mlx_python),
+                                "-c",
+                                _SAME_MLX_ROUNDTRIP_SCRIPT,
+                                str(mlx_dir),
+                                effective_init,
+                                str(abs_out),
+                                active_decoder,
+                                str(duration),
+                            ],
+                            cwd=str(mlx_dir),
+                            env=sub_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=600,
+                        )
+                    except (OSError, subprocess.SubprocessError) as e:
+                        raise GenerationError("resource_error", f"Stable Audio 3 MLX SAME roundtrip failed: {e}") from e
+                    if proc.returncode != 0:
+                        raise GenerationError(
+                            "api_error",
+                            f"Stable Audio 3 MLX SAME roundtrip exited {proc.returncode}: {(proc.stderr or proc.stdout)[:400]}",
+                        )
+                    if not abs_out.exists() or abs_out.stat().st_size < 100:
+                        raise GenerationError("empty_response", f"Stable Audio 3 MLX SAME roundtrip did not write audio at {abs_out}")
+                    return {
+                        "backend": "mlx_same_autoencoder",
+                        "dit": None,
+                        "decoder": active_decoder,
+                    }
+
+            cmd = [
+                str(binary),
+                "--prompt",
+                prompt_text,
+                "--dit",
+                dit_name,
+                "--decoder",
+                active_decoder,
+                "--seconds",
+                str(duration),
+                "--steps",
+                str(steps),
+                "--cfg",
+                str(cfg_scale),
+                "--out",
+                str(abs_out),
+            ]
+            if negative_prompt:
+                cmd.extend(["--negative-prompt", negative_prompt])
+            if seed is not None:
+                cmd.extend(["--seed", str(int(seed))])
+
+            if mode == "same_roundtrip":
+                cmd.extend(["--init-audio", str(effective_init), "--init-noise-level", "0.0"])
+            elif mode == "inpaint_hybrid":
+                if not effective_init:
+                    raise GenerationError("config_error", "inpaint_hybrid mode requires init_audio_path.")
+                cmd.extend(["--init-audio", str(effective_init)])
+                ranges = inpaint_ranges or [(2.0, min(duration, 6.0))]
+                for start_s, end_s in ranges:
+                    cmd.extend(["--inpaint-range", f"{float(start_s)},{float(end_s)}"])
+            elif effective_init:
+                cmd.extend(["--init-audio", str(effective_init)])
+                if init_noise_level is not None:
+                    cmd.extend(["--init-noise-level", str(float(init_noise_level))])
+
+            try:
+                proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=600)
+            except (OSError, subprocess.SubprocessError) as e:
+                raise GenerationError("resource_error", f"Stable Audio 3 MLX execution failed: {e}") from e
+
+            if proc.returncode != 0:
+                raise GenerationError(
+                    "api_error",
+                    f"Stable Audio 3 MLX exited {proc.returncode}: {(proc.stderr or proc.stdout)[:400]}",
+                )
+            if not abs_out.exists() or abs_out.stat().st_size < 100:
+                raise GenerationError("empty_response", f"Stable Audio 3 MLX did not write audio at {abs_out}")
 
         return {
             "backend": "mlx",
             "dit": dit_name,
-            "decoder": self.decoder_variant,
+            "decoder": active_decoder,
         }
 
     def _run_python(
@@ -349,27 +499,45 @@ class StableAudio3LocalAdapter(GenerationAdapter):
 
         audio_id = self.build_audio_id(prompt_record["prompt_id"], variant)
         out_path = self.output_path(audio_id, "wav")
+        model_override = generation_params.get("model_variant")
+        decoder_override = generation_params.get("decoder_variant")
 
         backend = self._select_backend()
-        runner = self._run_mlx if backend == "mlx" else self._run_python
-        backend_meta = runner(
-            mode=mode,
-            prompt_text=prompt_text,
-            negative_prompt=negative_prompt,
-            duration=duration,
-            steps=steps,
-            cfg_scale=cfg_scale,
-            seed=seed,
-            out_path=out_path,
-            init_audio_path=init_audio_path,
-            init_noise_level=init_noise_level,
-            inpaint_ranges=inpaint_ranges,
-        )
+        if backend == "mlx":
+            backend_meta = self._run_mlx(
+                mode=mode,
+                prompt_text=prompt_text,
+                negative_prompt=negative_prompt,
+                duration=duration,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed,
+                out_path=out_path,
+                init_audio_path=init_audio_path,
+                init_noise_level=init_noise_level,
+                inpaint_ranges=inpaint_ranges,
+                model_variant=model_override,
+                decoder_variant=decoder_override,
+            )
+        else:
+            backend_meta = self._run_python(
+                mode=mode,
+                prompt_text=prompt_text,
+                negative_prompt=negative_prompt,
+                duration=duration,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed,
+                out_path=out_path,
+                init_audio_path=init_audio_path,
+                init_noise_level=init_noise_level,
+                inpaint_ranges=inpaint_ranges,
+            )
 
         sha256 = self.sha256_file(out_path)
         params_out: dict[str, Any] = {
             "mode": mode,
-            "model_variant": self.model_variant,
+            "model_variant": model_override or self.model_variant,
             "duration_seconds": duration,
             "steps": steps,
             "cfg_scale": cfg_scale,

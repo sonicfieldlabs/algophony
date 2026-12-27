@@ -63,8 +63,11 @@ _SAFE_CAPITALIZED_STARTERS = {
     "Quiet", "Warm", "Deep", "Bright", "Low", "High", "Slow", "Fast", "Natural",
     "Continuous", "Intermittent", "Layered", "Diffuse", "Sparse", "Open", "Wet",
     "Dry", "Nocturnal", "Underwater", "Coastal", "Forest", "Urban", "Ambient",
-    "Subtle", "Broadband", "Organic", "Natural", "Wind", "Rain", "Water", "Bird",
+    "Subtle", "Broadband", "Organic", "Wind", "Rain", "Water", "Bird",
     "Insect", "Marine", "Outdoor", "Evening", "Morning", "Dawn", "Dusk", "Night",
+    "Foreground", "Background", "Acoustic", "Brief", "Humid", "Submerged",
+    "Summer", "Woodland", "Exposed", "Soundscape", "Arctic", "Desert", "Tropical",
+    "Procedural",
 }
 
 _FORBIDDEN_VERIFY_WORDS = (

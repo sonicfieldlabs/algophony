@@ -39,6 +39,14 @@ def _load_completed_keys(checkpoint_path: Path) -> set[tuple[str, str]]:
     return done
 
 
+SA3_VARIANT_CONFIG: dict[str, tuple[str, str]] = {
+    "stable_audio_3_medium": ("medium", "same-l"),
+    "stable_audio_3_small_sfx": ("sm-sfx", "same-s"),
+    "stable_audio_3_sm_sfx": ("sm-sfx", "same-s"),
+    "stable_audio_3_small_music": ("sm-music", "same-s"),
+}
+
+
 def run_pair_generation(
     pair_specs: list[dict[str, Any]],
     *,
@@ -70,9 +78,11 @@ def run_pair_generation(
     for spec in target_specs:
         pair_id = str(spec["matched_pair_id"])
         raw_gen_id = provider_override or str(spec.get("generator_id") or "el_sfx")
-        gen_id = canonical_provider_id(raw_gen_id)
+        sa3_variant = SA3_VARIANT_CONFIG.get(raw_gen_id)
+        adapter_provider_id = canonical_provider_id(raw_gen_id)
+        gen_id = raw_gen_id if sa3_variant is not None else adapter_provider_id
 
-        if allowed_providers is not None and gen_id not in allowed_providers:
+        if allowed_providers is not None and gen_id not in allowed_providers and adapter_provider_id not in allowed_providers:
             continue
 
         if (pair_id, gen_id) in completed:
@@ -81,7 +91,10 @@ def run_pair_generation(
 
         duration_s = float(spec.get("target_generation_duration_s", 14.0))
         gen_mode = str(spec.get("generation_mode", "text_to_audio"))
-        provider_spec = PROVIDER_REGISTRY.get(gen_id)
+        if gen_mode == "inpaint_hybrid" and spec.get("real_audio_path"):
+            # Avoid zero-padding 10.0s real clips during latent inpainting
+            duration_s = min(duration_s, 10.0)
+        provider_spec = PROVIDER_REGISTRY.get(adapter_provider_id)
         openness = provider_openness(provider_spec) if provider_spec else "closed_api"
 
         plan_entry = {
@@ -102,7 +115,10 @@ def run_pair_generation(
 
         try:
             if gen_id not in adapters:
-                adapters[gen_id] = get_adapter(gen_id, storage_dir=str(audio_dir))
+                extra_kwargs: dict[str, Any] = {}
+                if sa3_variant is not None:
+                    extra_kwargs["model_variant"], extra_kwargs["decoder_variant"] = sa3_variant
+                adapters[gen_id] = get_adapter(adapter_provider_id, storage_dir=str(audio_dir), **extra_kwargs)
             adapter = adapters[gen_id]
 
             prompt_record = {
@@ -119,13 +135,17 @@ def run_pair_generation(
                 "seed": spec.get("seed"),
                 "loop": False,
             }
-            if gen_mode in ("inpaint_hybrid", "same_roundtrip") and gen_id in ("stable_audio_3_local", "stable_audio_3_mlx"):
+            if sa3_variant is not None:
+                gen_params["model_variant"], gen_params["decoder_variant"] = sa3_variant
+            if gen_mode in ("inpaint_hybrid", "same_roundtrip") and adapter_provider_id in ("stable_audio_3_local", "stable_audio_3_mlx"):
                 gen_params["mode"] = gen_mode
                 gen_params["init_audio_path"] = spec.get("real_audio_path")
                 if gen_mode == "inpaint_hybrid":
-                    gen_params["inpaint_ranges"] = [(3.0, 7.0)]
+                    gen_params["inpaint_ranges"] = [(1.5, min(duration_s - 1.5, 8.5))]
 
+            t0 = time.monotonic()
             meta = adapter.generate(prompt_record, gen_params)
+            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
             audio_id = meta["audio_id"]
             ext = meta.get("file_format", "wav")
             raw_path = (audio_dir / f"{audio_id}.{ext}").resolve()
@@ -141,14 +161,17 @@ def run_pair_generation(
                 "contamination_stratum": "synthetic_generated",
                 "generator_id": gen_id,
                 "provider_openness": openness,
-                "compute_provenance": compute_provenance_for(gen_id),
+                "compute_provenance": compute_provenance_for(adapter_provider_id),
                 "prompt_tier": spec.get("prompt_tier"),
                 "generation_mode": gen_mode,
                 "compiled_prompt": spec.get("compiled_prompt"),
                 "audio_path": str(raw_path),
+                "file_format": ext,
                 "raw_sha256": meta.get("sha256"),
                 "duration_seconds": meta.get("duration"),
                 "seed": meta.get("seed"),
+                "elapsed_ms": elapsed_ms,
+                "adapter_parameters": meta.get("parameters"),
                 "reference_scene_card": spec.get("reference_scene_card"),
                 "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }

@@ -164,9 +164,21 @@ class ElevenLabsSFXAdapter(GenerationAdapter):
 
         audio_id = self.build_audio_id(prompt_record["prompt_id"], variant)
         raw_bytes = resp.content
+        pcm_channels: int | None = None
         if effective_format.startswith("pcm_"):
             sr = _parse_pcm_sample_rate(effective_format)
-            audio_bytes = _wrap_pcm_s16le_as_wav(raw_bytes, sample_rate=sr, channels=1)
+            expected_mono_bytes = int(round(duration * sr)) * 2
+            # ElevenLabs Sound Effects v2 returns interleaved stereo s16le PCM
+            # (2 * duration * sr * 2 bytes), while synthetic/mock payloads may be mono.
+            if (
+                expected_mono_bytes > 0
+                and len(raw_bytes) >= int(expected_mono_bytes * 1.5)
+                and abs(len(raw_bytes) - 2 * expected_mono_bytes) < abs(len(raw_bytes) - expected_mono_bytes)
+            ):
+                pcm_channels = 2
+            else:
+                pcm_channels = 1
+            audio_bytes = _wrap_pcm_s16le_as_wav(raw_bytes, sample_rate=sr, channels=pcm_channels)
             ext = "wav"
         else:
             audio_bytes = raw_bytes
@@ -174,21 +186,28 @@ class ElevenLabsSFXAdapter(GenerationAdapter):
 
         _, sha256 = self.write_bytes(audio_id, ext, audio_bytes)
 
+        params_meta = {
+            "model_id": self.model_id,
+            "requested_duration_seconds": requested_duration,
+            "duration_seconds": duration,
+            "loop": loop,
+            "prompt_influence": prompt_influence,
+            "output_format": effective_format,
+            "requested_output_format": requested_format,
+            "output_format_fallback": fallback_applied,
+        }
+        if pcm_channels is not None:
+            params_meta["channels"] = pcm_channels
+        char_cost = getattr(resp, "headers", {}).get("character-cost")
+        if char_cost is not None:
+            params_meta["character_cost"] = char_cost
+
         return self.build_metadata(
             prompt_record=prompt_record,
             variant=variant,
             duration=duration,
             storage_uri=self.relative_storage_uri(audio_id, ext),
-            parameters={
-                "model_id": self.model_id,
-                "requested_duration_seconds": requested_duration,
-                "duration_seconds": duration,
-                "loop": loop,
-                "prompt_influence": prompt_influence,
-                "output_format": effective_format,
-                "requested_output_format": requested_format,
-                "output_format_fallback": fallback_applied,
-            },
+            parameters=params_meta,
             sha256=sha256,
             file_format=ext,
         )
