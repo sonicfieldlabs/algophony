@@ -24,10 +24,11 @@ surface over that store:
 - ``find_by_hash(...)``              — recurrence/dedupe lookup by audio content hash
 - ``verify_store(...)``              — integrity report; absence is information
 
-The ``akousma`` reference package lives in the earworm repo
-(``earworm/packages/py-akousma``); install with::
+Use an overlay-capable Earworm checkout (py-akousma >= 0.12) for writes::
 
-    pip install "akousma @ git+https://github.com/sonicfieldlabs/earworm.git@v0.9.1#subdirectory=packages/py-akousma"
+    pip install -e ../earworm/packages/py-akousma
+
+Portable exports also require Akousmata's governed Auditum exporter.
 
 The dependency is optional: without it, calls raise ``AkousmataUnavailable`` and the
 rest of Algophony is unaffected. The store uses the platform application-data
@@ -38,9 +39,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 
@@ -93,6 +94,29 @@ def load_akousmata(
     owns = store is None
     store = store or open_store()
     try:
+        if hasattr(store, "effective_record") and (tag is not None or text is not None):
+            # Page after folding: a changed tag or evaluation can introduce a
+            # match that the canonical text index cannot find.
+            found = []
+            offset = 0
+            while limit < 0 or len(found) < limit:
+                rows = store.query(
+                    originating_app=originating_app, source_type=source_type, origin=origin,
+                    since=since, until=until, offset=offset, limit=200,
+                )
+                for base in rows:
+                    record = _effective(store, base)
+                    if tag is not None and tag not in record.get("tags", []):
+                        continue
+                    if text is not None and text.casefold() not in json.dumps(record, ensure_ascii=False).casefold():
+                        continue
+                    found.append(record)
+                    if len(found) == limit:
+                        break
+                if len(rows) < 200:
+                    break
+                offset += len(rows)
+            return found
         try:
             records = store.query(
                 originating_app=originating_app,
@@ -311,7 +335,9 @@ def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[
     """Append evaluation results as a non-destructive ``evaluation`` overlay
     surfaced under ``effective_record()["extensions"]["algophony.eval"]``.
 
-    Never rewrites the canonical stored record. Requires py-akousma >= 0.12
+    Repeating the current evaluation preserves its original timestamp and
+    overlay. A changed result appends a new evaluation, even if an older
+    result was identical. Requires py-akousma >= 0.12
     with ``append_overlay`` / ``effective_record``.
     """
     owns = store is None
@@ -321,10 +347,17 @@ def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[
             raise AkousmataUnavailable(
                 "py-akousma >= 0.12 (with append_overlay) is required for non-destructive evaluation overlays"
             )
-        if store.get(akousma_id) is None:
+        current = store.effective_record(akousma_id)
+        if current is None:
             raise KeyError(f"akousma not found: {akousma_id}")
+        previous = (current.get("extensions") or {}).get("algophony.eval")
+        values = {k: v for k, v in payload.items() if k != "evaluated_at"}
+        if isinstance(previous, dict) and "evaluated_at" in previous and (
+            {k: v for k, v in previous.items() if k != "evaluated_at"} == values
+        ):
+            return current
         stamped = {
-            **payload,
+            **values,
             "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         store.append_overlay(
@@ -350,22 +383,32 @@ def related(akousma_id: str, rel_type: str | None = None, *, store=None) -> list
     try:
         if not hasattr(store, "related"):
             return []
-        edges = list(store.related(akousma_id, rel_type))
-        if hasattr(store, "effective_record"):
-            eff = store.effective_record(akousma_id)
-            if eff is not None:
-                seen = {(e["type"], e["akousma_id"], e["direction"]) for e in edges}
-                for rel in (eff.get("lineage") or {}).get("relations") or []:
-                    rtype = rel.get("type")
-                    target = rel.get("target_akousma_id")
-                    if not rtype or not target:
-                        continue
-                    if rel_type is not None and rtype != rel_type:
-                        continue
-                    key = (rtype, target, "outgoing")
-                    if key not in seen:
-                        seen.add(key)
-                        edges.append({"type": rtype, "akousma_id": target, "direction": "outgoing"})
+        if not hasattr(store, "effective_record"):
+            return list(store.related(akousma_id, rel_type))
+        if store.get(akousma_id) is None:
+            return []
+        # The base relation index has no overlay-only incoming edges. Rebuild
+        # both directions for modified sources and keep untouched indexed links.
+        sources = {akousma_id}
+        sources.update(row[0] for row in store.conn.execute(
+            "SELECT DISTINCT target_akousma_id FROM record_overlays"
+        ))
+        edges = [
+            edge for edge in store.related(akousma_id, rel_type)
+            if edge["direction"] == "incoming" and edge["akousma_id"] not in sources
+        ]
+        for source in sorted(sources):
+            record = store.effective_record(source)
+            if record is None:
+                continue
+            for rel in (record.get("lineage") or {}).get("relations") or []:
+                kind, target = rel.get("type"), rel.get("target_akousma_id")
+                if not kind or not target or (rel_type is not None and rel_type != kind):
+                    continue
+                if source == akousma_id:
+                    edges.append({"type": kind, "akousma_id": target, "direction": "outgoing"})
+                elif target == akousma_id:
+                    edges.append({"type": kind, "akousma_id": source, "direction": "incoming"})
         return edges
     finally:
         if owns:
@@ -383,8 +426,8 @@ def add_relation(
     """Append a typed kinship link as a non-destructive ``relation`` overlay
     (e.g. ``compares_with`` between the members of an evaluation batch).
 
-    Idempotent against ``store.effective_record(akousma_id)`` and never
-    rewrites the canonical stored record. Requires py-akousma >= 0.12.
+    Both records must exist and be distinct. Retrying the same type and
+    target preserves the original note. Requires py-akousma >= 0.12.
     """
     lib = _akousma()
     if not hasattr(lib, "relation"):
@@ -398,6 +441,10 @@ def add_relation(
             )
         if store.get(akousma_id) is None:
             raise KeyError(f"akousma not found: {akousma_id}")
+        if target_akousma_id == akousma_id:
+            raise ValueError("A relation requires two distinct records")
+        if store.get(target_akousma_id) is None:
+            raise KeyError(f"relation target not found: {target_akousma_id}")
         effective = store.effective_record(akousma_id)
         if effective is None:  # pragma: no cover - defensive
             raise KeyError(f"akousma not found: {akousma_id}")
@@ -429,7 +476,11 @@ def export_eval_auditum(
     store=None,
     target_projection: str = "full",
     include_audio: bool = False,
-    **kwargs: Any,
+    media_release_audience: str | None = None,
+    media_release_authority: str | None = None,
+    media_release_basis: str | None = None,
+    strip_audiences: list[str] | None = None,
+    authority: str | None = None,
 ) -> Path | bytes:
     """Export an akousma encounter and its additive evaluation/relation
     overlays as a verified portable ``.auditum`` archive.
@@ -446,13 +497,28 @@ def export_eval_auditum(
             )
         if store.get(akousma_id) is None:
             raise KeyError(f"akousma not found: {akousma_id}")
-        return store.export_record_as_auditum(
-            akousma_id,
-            output_path=output_path,
-            target_projection=target_projection,
-            include_audio=include_audio,
-            **kwargs,
+        try:
+            from akousmata_app.auditum_io import export_auditum
+        except ImportError as exc:
+            raise AkousmataUnavailable("Governed Auditum export requires Akousmata") from exc
+        if not isinstance(include_audio, bool):
+            raise TypeError("include_audio must be boolean")
+        if (include_audio and not media_release_audience) or (
+            media_release_audience is not None and (
+                not media_release_audience.strip() or media_release_audience != media_release_audience.strip()
+                or media_release_audience == "owner_local" or len(media_release_audience) > 256
+            )
+        ):
+            raise ValueError("Audio export requires an explicit non-local audience")
+        exported = export_auditum(
+            store, akousma_id, output_path=output_path, projection=target_projection,
+            include_audio=include_audio, local_only=False,
+            media_release_audience=media_release_audience or "public",
+            media_release_authority=media_release_authority,
+            media_release_basis=media_release_basis, authority=authority,
+            strip_audiences=sorted({"owner_local", *(strip_audiences or [])}),
         )
+        return Path(output_path) if output_path is not None else exported["archive_bytes"]
     finally:
         if owns:
             store.close()

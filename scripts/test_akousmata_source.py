@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Akousmata source adapter tests against an isolated temp store.
 
 Skips cleanly when the optional ``akousma`` package is unavailable (public clones
@@ -14,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -37,6 +37,13 @@ try:
     HAVE_AUDITUM = True
 except ModuleNotFoundError:
     HAVE_AUDITUM = False
+
+try:
+    from akousmata_app.auditum_io import import_auditum
+    from akousmata_app.records import effective_record
+    HAVE_GOVERNED_IO = True
+except ImportError:
+    HAVE_GOVERNED_IO = False
 
 from workers import akousmata_source
 
@@ -122,6 +129,7 @@ class AkousmataSourceTests(unittest.TestCase):
             prompt="make it metallic",
             model="stable-audio-3",
         )
+        child["provenance"]["consent_status"] = "owned"
         self.store.put(child)
         self.parent, self.child = parent, child
 
@@ -204,6 +212,72 @@ class AkousmataSourceTests(unittest.TestCase):
         loaded = akousmata_source.load_akousmata(originating_app="germ", store=self.store)
         self.assertEqual(len(loaded), 1)
         self.assertEqual(loaded[0]["extensions"]["algophony.eval"]["score"], 0.82)
+
+    def test_retry_and_effective_filter_before_limit(self):
+        cid = self.child["akousma_id"]
+        original = akousmata_source.write_eval(cid, {"score": 0.5, "suite": "my-eval"}, store=self.store)
+        retry = akousmata_source.write_eval(cid, {"score": 0.5, "suite": "my-eval"}, store=self.store)
+        self.assertEqual(original, retry)
+        self.assertEqual(len(self.store.list_overlays(cid)), 1)
+        self.assertEqual(akousmata_source.load_akousmata(text="my-eval", limit=1, store=self.store), [retry])
+        akousmata_source.write_eval(cid, {"score": 0.7}, store=self.store)
+        self.assertEqual(len(self.store.list_overlays(cid)), 2)
+        self.assertEqual(akousmata_source.load_akousmata(text="my-eval", store=self.store), [])
+        self.store.append_overlay(cid, kind="annotation", payload={"akousmata_curation": {"tags_set": ["changed"]}})
+        found = akousmata_source.load_akousmata(tag="changed", limit=1, store=self.store)
+        self.assertEqual([r["akousma_id"] for r in found], [cid])
+
+    def test_relation_targets_and_effective_removal(self):
+        cid, pid = self.child["akousma_id"], self.parent["akousma_id"]
+        with self.assertRaises(KeyError):
+            akousmata_source.add_relation(cid, "compares_with", "unknown", store=self.store)
+        with self.assertRaises(ValueError):
+            akousmata_source.add_relation(cid, "compares_with", cid, store=self.store)
+        self.assertFalse(self.store.list_overlays(cid))
+        akousmata_source.add_relation(cid, "compares_with", pid, store=self.store)
+        self.assertEqual(akousmata_source.related(pid, "compares_with", store=self.store), [
+            {"type": "compares_with", "akousma_id": cid, "direction": "incoming"}
+        ])
+        self.assertFalse(akousmata_source.related(pid, "series_with", store=self.store))
+        self.store.append_overlay(cid, kind="annotation", payload={"akousmata_curation": {
+            "relation_remove": {"type": "compares_with", "target_akousma_id": pid}
+        }})
+        self.assertFalse(akousmata_source.related(pid, store=self.store))
+        self.assertFalse(akousmata_source.related(cid, store=self.store))
+
+    def test_no_governed_exporter_no_audio(self):
+        with (
+            patch.dict(sys.modules, {"akousmata_app.auditum_io": None}),
+            self.assertRaises(akousmata_source.AkousmataUnavailable),
+        ):
+            akousmata_source.export_eval_auditum(
+                self.child["akousma_id"], store=self.store, include_audio=True, media_release_audience="public",
+            )
+
+    @unittest.skipUnless(HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_spectral_export_and_owner_local_denied(self):
+        uri = self.store.put_audio(b"test audio", ext="wav")
+        rec = akousma.new_akousma(
+            audio={"asset_id": "spec", "uri": uri}, originating_app="oida",
+            extensions={"oida.spectral": {"bundle_id": "missing"}},
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        with self.assertRaisesRegex(ValueError, "derivative grant"):
+            akousmata_source.export_eval_auditum(
+                rid, store=self.store, include_audio=True, media_release_audience="public",
+            )
+        with self.assertRaises(ValueError):
+            akousmata_source.export_eval_auditum(rid, store=self.store, media_release_audience="owner_local")
+        akousmata_source.write_eval(rid, {"location": {"label": "private-area"}}, store=self.store)
+        raw = akousmata_source.export_eval_auditum(
+            rid, store=self.store, target_projection="redacted", strip_audiences=[],
+        )
+        path = Path(self.tmp.name) / "public.auditum"
+        path.write_bytes(raw)
+        container = auditum.load_container(path)
+        self.assertFalse(any(p.startswith(("media/", "disclosures/")) for p in container.payloads))
+        self.assertNotIn(b"private-area", b"".join(container.payloads.values()))
 
     def test_write_eval_unknown_id(self):
         with self.assertRaises(KeyError):
@@ -312,7 +386,7 @@ class AkousmataSourceTests(unittest.TestCase):
             akousmata_source.export_eval_auditum(self.child["akousma_id"], store=legacy)
         self.assertFalse(legacy.put_called)
 
-    @unittest.skipUnless(HAVE_AUDITUM, "auditum package not available")
+    @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
     def test_export_eval_auditum_produces_verified_archive_with_overlays(self):
         cid = self.child["akousma_id"]
         pid = self.parent["akousma_id"]
@@ -349,7 +423,7 @@ class AkousmataSourceTests(unittest.TestCase):
             json.loads(p.read_text("utf-8"))
             for p in sorted((unpacked / "layers" / "sha256").glob("*.json"))
         ]
-        ann_types = [l.get("annotation_type") for l in layers if l.get("kind") == "annotation"]
+        ann_types = [layer.get("annotation_type") for layer in layers if layer.get("kind") == "annotation"]
         self.assertIn("evaluation", ann_types)
         self.assertIn("relation", ann_types)
 
@@ -361,6 +435,12 @@ class AkousmataSourceTests(unittest.TestCase):
         mem_path.write_bytes(raw_bytes)
         report_mem = auditum.verify(mem_path, verify_signatures=False)
         self.assertTrue(report_mem.ok)
+
+        with akousma.AkousmataStore(Path(self.tmp.name) / "restore") as target:
+            import_auditum(target, raw_bytes, import_akousma=True)
+            self.assertEqual(self.store.list_overlays(cid), target.list_overlays(cid))
+            self.assertEqual(self.store.effective_record(cid), effective_record(target, cid))
+            self.assertEqual(target.effective_record(cid), effective_record(target, cid))
 
         # Canonical stored record remained immutable throughout
         self.assertEqual(self.store.record_sha256(cid), sha_before)
