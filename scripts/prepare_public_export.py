@@ -43,6 +43,7 @@ INCLUDE_FILES = [
     "requirements-local-audio.txt",
     "requirements-local-macos-mlx.txt",
     "benchmark/DATASET_CARD.md",
+    "benchmark/exports/algophony-test-leaderboard.json",
     "benchmark/exports/algophony-test-leaderboard.preview.json",
     "benchmark/exports/provider-status.json",
 ]
