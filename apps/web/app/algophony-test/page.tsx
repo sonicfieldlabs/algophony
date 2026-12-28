@@ -1,4 +1,4 @@
-import { loadAlgophonyTestLeaderboard } from "../lib/algophony-test";
+import { getAuditBadge, loadAlgophonyTestLeaderboard } from "../lib/algophony-test";
 import AlgophonyTestClient from "./AlgophonyTestClient";
 
 export const dynamic = "force-dynamic";
@@ -22,5 +22,9 @@ export default function AlgophonyTestPage() {
     );
   }
 
-  return <AlgophonyTestClient leaderboard={loaded.data} source={loaded.source} />;
+  const badge = getAuditBadge(
+    loaded.data.dataset_summary.shortcut_audit,
+    loaded.data.is_illustrative_preview || loaded.source === "preview",
+  );
+  return <AlgophonyTestClient leaderboard={loaded.data} badge={badge} />;
 }

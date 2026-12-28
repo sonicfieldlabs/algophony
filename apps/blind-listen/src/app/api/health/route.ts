@@ -1,18 +1,26 @@
 import { NextResponse } from "next/server";
 import { getServerConfig } from "@/lib/server/config";
-import { loadSealedCorpus } from "@/lib/server/corpus";
+import { loadSealedCorpus, singleSessionReady } from "@/lib/server/corpus";
 import { createStoreFromConfig } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const cfg = getServerConfig();
+  let cfg;
+  try {
+    cfg = getServerConfig();
+  } catch {
+    return NextResponse.json(
+      { ok: false, corpus_ready: false, storage_ok: false },
+      { status: 503, headers: { "Cache-Control": "private, no-store" } },
+    );
+  }
   let corpusReady = false;
   let totalClips = 0;
 
   try {
     const corpus = await loadSealedCorpus();
-    corpusReady = corpus.items.length > 0;
+    corpusReady = singleSessionReady(corpus, cfg);
     totalClips = corpus.items.length;
   } catch {
     corpusReady = false;

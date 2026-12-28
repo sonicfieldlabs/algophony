@@ -14,6 +14,9 @@ export interface StoredSessionRecord {
   cohort: ListenerCohort;
   playback_device: PlaybackDevice;
   headphone_check_passed: boolean;
+  research_sharing_consent: boolean;
+  consent_version: string | null;
+  consent_timestamp: string | null;
   /** Opaque clip IDs (single) or pair token refs (pairwise). Never ground truth. */
   queue: string[];
   created_at: string;

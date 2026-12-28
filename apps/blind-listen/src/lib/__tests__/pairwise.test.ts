@@ -76,6 +76,7 @@ describe("Pairwise 2AFC Protocol", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           consent_accepted: true,
+          research_sharing_consent: true,
           cohort: "ai_researcher",
           playback_device: "studio_headphones",
           headphone_check_passed: true,

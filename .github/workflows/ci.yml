@@ -78,7 +78,76 @@ jobs:
           cache: pip
       - run: python3 -m pip install -e "packages/algophony-bench[dev]"
       - run: python3 -m pytest packages/algophony-bench
+      - name: Compare scores across Python hash seeds
+        run: |
+          check_dir="$(mktemp -d)"
+          cp packages/algophony-bench/tests/conftest.py "$check_dir/"
+          cat > "$check_dir/test_scores.py" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from algophony_bench.dataset import EvaluationClip
+          from algophony_bench.runners.mock import MockAudioRunner
+          from algophony_bench.scoring.gap import compute_coupled_gap
+          from algophony_bench.scoring.listen import score_track1_listen
+          from algophony_bench.scoring.synth import score_track2_synth
+
+          def test_scores(sample_reference_items, sample_human_responses):
+              refs, ratings = sample_reference_items, sample_human_responses
+              runner = MockAudioRunner(reference_hints={r.item_id: r for r in refs})
+              submissions = [runner.evaluate_clip(EvaluationClip(item_id=r.item_id, audio_path=None))
+                             for r in refs if r.is_primary_binary]
+              scores = [
+                  score_track1_listen(submissions, refs),
+                  score_track2_synth(ratings, refs, n_bootstrap=80, seed=42),
+                  compute_coupled_gap(submissions, ratings, refs),
+              ]
+              output = Path(__file__).with_name(os.environ["PYTHONHASHSEED"] + ".json")
+              output.write_text(json.dumps(scores, sort_keys=True, indent=2, allow_nan=False))
+          PY
+          for seed in 1 271828; do
+            PYTHONHASHSEED="$seed" python3 -m pytest -q "$check_dir/test_scores.py"
+          done
+          diff -u "$check_dir/1.json" "$check_dir/271828.json"
+      - name: Parse notebook JSON and Python code cells
+        run: |
+          python3 - <<'PY'
+          import ast
+          import json
+          from pathlib import Path
+
+          notebooks = sorted(Path("notebooks").glob("*.ipynb"))
+          assert len(notebooks) >= 3, "Expected all three benchmark notebooks"
+          for path in notebooks:
+              cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+              code = [(i, cell) for i, cell in enumerate(cells, 1) if cell["cell_type"] == "code"]
+              assert code, f"{path} has no code cells"
+              for i, cell in code:
+                  ast.parse("".join(cell["source"]), filename=f"{path} cell {i}")
+              print(f"{path}: parsed {len(code)} code cells")
+          PY
+      - name: Install Space runtime alongside the checkout SDK
+        run: python3 -m pip install -r spaces/algophony-grader/requirements.txt "httpx>=0.27,<1"
       - run: python3 -m pytest spaces/algophony-grader/test_grader.py
+      - name: Import the Space and check unconfigured grader readiness
+        working-directory: spaces/algophony-grader
+        env:
+          GRADIO_ANALYTICS_ENABLED: "False"
+          SEALED_KEY_PATH: ""
+        run: |
+          python3 - <<'PY'
+          from fastapi.testclient import TestClient
+          from app import app
+
+          with TestClient(app) as client:
+              response = client.get("/api/health")
+              assert response.status_code == 200, response.text
+              health = response.json()
+              assert health["status"] == "ok", health
+              assert health["sealed_grader_configured"] is False, health
+              assert health["expected_primary_items"] is None, health
+              print(health)
+          PY
 
   web-build:
     name: Web app type-check + build

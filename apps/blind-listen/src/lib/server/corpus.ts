@@ -1,16 +1,17 @@
 import "server-only";
+import { createHash } from "node:crypto";
 import fs from "fs/promises";
 import {
   DEFAULT_CLIP_DURATION_SEC,
   isValidOpaqueItemId,
   type PublicClipRef,
 } from "@/lib/contracts";
-import { getServerConfig } from "@/lib/server/config";
+import { getServerConfig, type KeySource, type ServerConfig } from "@/lib/server/config";
 
 export type CanonicalSourceClass = "real" | "synthetic";
 
 /**
- * Sealed server-side corpus item loaded ONLY from BLIND_LISTEN_KEY_PATH.
+ * Sealed server-side corpus item from the configured private key.
  * NEVER serialize this structure to any client response!
  */
 export interface SealedCorpusItem {
@@ -59,12 +60,19 @@ function normalizeSourceClass(
       typeof rec?.diagnostic_stratum === "string"
         ? rec.diagnostic_stratum.trim().toLowerCase()
         : "";
+    if (stratum === "high_consensus_real" || rec?.attention_role === "high_consensus_real") {
+      return "real";
+    }
     if (
-      rec?.is_attention_check === true ||
       stratum === "procedural_anchor" ||
-      stratum === "procedural"
+      stratum === "procedural" ||
+      rec?.attention_role === "procedural_control"
     ) {
       return "synthetic";
+    }
+    if (rec?.is_attention_check === true) {
+      if (rec.attention_expected_class === "real") return "real";
+      if (rec.attention_expected_class === "synthetic") return "synthetic";
     }
     return "skip_diagnostic";
   }
@@ -174,6 +182,7 @@ export function parseSealedKeyContent(content: string): SealedCorpus {
         : "";
     const isAttentionCheck =
       rec.is_attention_check === true ||
+      diagStratum === "high_consensus_real" ||
       diagStratum === "procedural_anchor" ||
       diagStratum === "procedural" ||
       rawAttnRole === "high_consensus_real" ||
@@ -187,6 +196,13 @@ export function parseSealedKeyContent(content: string): SealedCorpus {
           ? "high_consensus_real"
           : "procedural_control"
       : null;
+
+    if (attentionRole && (
+      (attentionRole === "high_consensus_real") !== (sourceClass === "real") ||
+      (rec.attention_expected_class != null && rec.attention_expected_class !== sourceClass)
+    )) {
+      throw new Error("Inconsistent attention role in sealed key.");
+    }
 
     const rawDur = Number(
       rec.duration_s ?? rec.duration_sec ?? rec.duration ?? DEFAULT_CLIP_DURATION_SEC,
@@ -221,43 +237,101 @@ export function parseSealedKeyContent(content: string): SealedCorpus {
   return { items, byId };
 }
 
-let cachedCorpus: { path: string; mtimeMs: number; corpus: SealedCorpus } | null =
-  null;
+let cachedCorpus: { id: string; loading: Promise<SealedCorpus> } | null = null;
 
 export function clearCorpusCache(): void {
   cachedCorpus = null;
 }
 
-export async function loadSealedCorpus(
-  explicitKeyPath?: string,
-): Promise<SealedCorpus> {
-  const keyPath = explicitKeyPath ?? getServerConfig().keyPath;
+async function fileVersion(file: string): Promise<string> {
+  const stat = await fs.stat(file).catch(() => null);
+  if (!stat?.isFile()) throw new Error("Sealed key file unavailable.");
+  return `${stat.mtimeMs}:${stat.size}`;
+}
 
-  let stat;
+async function readKey(source: KeySource): Promise<Buffer> {
+  if (source.kind === "inline") {
+    const value = source.content.trim();
+    if (value.startsWith("[") || value.startsWith("{")) return Buffer.from(source.content);
+    return Buffer.from(value.replace(/^base64:/i, ""), "base64");
+  }
+  if (source.kind === "file") {
+    return fs.readFile(source.path).catch(() => {
+      throw new Error("Sealed key file unavailable.");
+    });
+  }
+
+  // Neither a signed URL nor a response body should appear in client-facing errors.
   try {
-    stat = await fs.stat(keyPath);
+    const response = await fetch(source.url, {
+      headers: source.token ? { Authorization: `Bearer ${source.token}` } : {},
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error();
+    return Buffer.from(await response.arrayBuffer());
   } catch {
-    throw new Error(
-      `Sealed key not found at "${keyPath}". Run "npm run seed:demo" for local testing or configure BLIND_LISTEN_KEY_PATH.`,
-    );
+    throw new Error("Private sealed key download failed.");
   }
+}
 
-  if (
-    cachedCorpus &&
-    cachedCorpus.path === keyPath &&
-    cachedCorpus.mtimeMs === stat.mtimeMs
-  ) {
-    return cachedCorpus.corpus;
+async function readCorpus(
+  source: KeySource,
+  expectedDigest: string | null,
+  diagnosticPath: string | null,
+): Promise<SealedCorpus> {
+  const bytes = await readKey(source);
+  if (expectedDigest && createHash("sha256").update(bytes).digest("hex") !== expectedDigest) {
+    throw new Error("Sealed key SHA-256 verification failed.");
   }
-
-  const content = await fs.readFile(keyPath, "utf8");
-  const corpus = parseSealedKeyContent(content);
-  if (corpus.items.length === 0) {
-    throw new Error(`Sealed key at "${keyPath}" contains zero valid items.`);
+  const diagnostic = diagnosticPath ? await readKey({ kind: "file", path: diagnosticPath }) : null;
+  try {
+    const primary = parseSealedKeyContent(bytes.toString("utf8"));
+    if (!primary.items.length) throw new Error();
+    if (!diagnostic) return primary;
+    const items = [...primary.items];
+    const byId = new Map(primary.byId);
+    for (const item of parseSealedKeyContent(diagnostic.toString("utf8")).items) {
+      if (!item.is_attention_check) continue;
+      if (byId.has(item.item_id)) throw new Error();
+      items.push(item);
+      byId.set(item.item_id, item);
+    }
+    return { items, byId };
+  } catch {
+    // JSON parser errors can quote fragments of the sealed key.
+    throw new Error("Invalid sealed key or diagnostic controls.");
   }
+}
 
-  cachedCorpus = { path: keyPath, mtimeMs: stat.mtimeMs, corpus };
-  return corpus;
+export async function loadSealedCorpus(explicitKeyPath?: string): Promise<SealedCorpus> {
+  const { keySource, keySha256, diagnosticKeyPath } = getServerConfig();
+  const source: KeySource = explicitKeyPath ? { kind: "file", path: explicitKeyPath } : keySource;
+  const id = createHash("sha256").update(JSON.stringify([
+    source, keySha256, diagnosticKeyPath,
+    source.kind === "file" ? await fileVersion(source.path) : null,
+    diagnosticKeyPath ? await fileVersion(diagnosticKeyPath) : null,
+  ])).digest("hex");
+  if (cachedCorpus?.id === id) return cachedCorpus.loading;
+
+  const loading = readCorpus(source, keySha256, diagnosticKeyPath);
+  cachedCorpus = { id, loading };
+  try {
+    return await loading;
+  } catch (error) {
+    if (cachedCorpus?.loading === loading) clearCorpusCache();
+    throw error;
+  }
+}
+
+export function singleSessionReady(corpus: SealedCorpus, config: ServerConfig): boolean {
+  const primary = corpus.items.some((item) => !item.is_attention_check);
+  if (config.mode === "practice") return primary;
+  const procedural = corpus.items.filter((item) => item.attention_role === "procedural_control");
+  return primary && config.sessionSize >= 4 && corpus.items.some((item) =>
+    item.attention_role === "high_consensus_real" &&
+    procedural.some((other) => !item.matched_pair_id || item.matched_pair_id !== other.matched_pair_id),
+  );
 }
 
 /**

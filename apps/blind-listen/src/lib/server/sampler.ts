@@ -112,7 +112,12 @@ export function sampleSessionQueue(
 
   if (targetSize >= 4) {
     if (attentionRealCandidates.length > 0) {
-      const pick = attentionRealCandidates[0];
+      // A least-rated real anchor must still leave room for a distinct control.
+      const pick = attentionRealCandidates.find((real) =>
+        attentionSynthCandidates.some((synth) =>
+          !real.matched_pair_id || real.matched_pair_id !== synth.matched_pair_id,
+        ),
+      ) ?? attentionRealCandidates[0];
       selectedAttention.push(pick);
       usedItemIds.add(pick.item_id);
       if (pick.matched_pair_id) usedPairIds.add(pick.matched_pair_id);

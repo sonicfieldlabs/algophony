@@ -833,11 +833,44 @@ input[type="range"] {
   line-height: 1.55;
 }
 
-.at-status-preview {
+.at-status-flagged, .at-status-pending, .at-status-preview {
   background: #fef3c7;
   border-color: #f59e0b;
   color: #92400e;
 }
+.at-status-flagged {
+  border-radius: var(--radius-sm);
+  font-weight: 700;
+  line-height: 1.45;
+  padding: 7px 10px;
+  text-wrap: balance;
+}
+.at-audit-explanation {
+  color: #92400e;
+  font-size: 13px;
+  line-height: 1.55;
+  margin-top: 14px;
+  max-width: 64ch;
+}
+.at-similarity {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 10px;
+  font-size: 12px;
+  margin-top: 8px;
+}
+.at-similarity dd {
+  font-family: var(--font-mono);
+  text-align: right;
+}
+.at-study-pending {
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.at-study-pending p { color: var(--text-secondary); max-width: 75ch; }
+.at-study-pending a { justify-self: start; text-decoration: underline; text-underline-offset: 3px; }
 .at-status-live {
   background: rgba(18, 183, 106, 0.12);
   border-color: rgba(18, 183, 106, 0.4);

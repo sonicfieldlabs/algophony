@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 import {
+  RESEARCH_CONSENT_VERSION,
   StartSessionRequestSchema,
   type PublicSessionState,
 } from "@/lib/contracts";
 import { getServerConfig } from "@/lib/server/config";
-import { loadSealedCorpus, toPublicClipRef } from "@/lib/server/corpus";
+import { loadSealedCorpus, singleSessionReady, toPublicClipRef } from "@/lib/server/corpus";
 import { sampleSessionQueue } from "@/lib/server/sampler";
 import {
   buildExpiryEpochSeconds,
@@ -51,6 +52,12 @@ export async function POST(request: Request) {
   try {
     const cfg = getServerConfig();
     const corpus = await loadSealedCorpus();
+    if (!singleSessionReady(corpus, cfg)) {
+      return NextResponse.json(
+        { error: "The listening study is not ready yet." },
+        { status: 503, headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
     const store = createStoreFromConfig();
     const ratingCounts = await store.getItemRatingCounts();
 
@@ -77,6 +84,9 @@ export async function POST(request: Request) {
       playback_device: parsed.data.playback_device,
       headphone_check_passed: parsed.data.headphone_check_passed,
       queue: sampled.queue,
+      research_sharing_consent: parsed.data.research_sharing_consent,
+      consent_version: RESEARCH_CONSENT_VERSION,
+      consent_timestamp: issuedAt,
       created_at: issuedAt,
     });
 

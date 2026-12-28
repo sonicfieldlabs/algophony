@@ -5,6 +5,7 @@ import type {
   AlgophonyTestLeaderboard,
   ContaminationStratum,
   FailureModes,
+  getAuditBadge,
   ProviderOpenness,
   Track1ModelEntry,
   Track2GeneratorEntry,
@@ -121,12 +122,40 @@ function apparatusBlindSpots(m: Track1ModelEntry): string[] {
   return app.known_blind_spots;
 }
 
+function PendingStudy({
+  coupled = false,
+  track1Complete,
+}: {
+  coupled?: boolean;
+  track1Complete: boolean;
+}) {
+  return (
+    <section className="detail-section">
+      <h2 className="detail-section-title">
+        {coupled ? "Coupled Human–Machine Gap" : "Track 2 · Algophony-Synth"}
+      </h2>
+      <div className="card at-study-pending">
+        <strong>{coupled ? "Awaiting matched ratings" : "Blind listening study pending"}</strong>
+        <p>
+          {track1Complete && "Track 1 model scoring is complete. "}
+          {coupled
+            ? "The gap can be measured once people and models have judged the same clips."
+            : "Generator scores will appear after listeners rate authenticity, spatial coherence and ecological plausibility."}
+        </p>
+        <a href="https://sonicfield.org/benchmarks/algophony-test">
+          Upcoming Track 2 listening quiz at Sonic Field <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </section>
+  );
+}
+
 export default function AlgophonyTestClient({
   leaderboard,
-  source,
+  badge,
 }: {
   leaderboard: AlgophonyTestLeaderboard;
-  source: "live" | "preview";
+  badge: ReturnType<typeof getAuditBadge>;
 }) {
   const [section, setSection] = useState<ViewSection>("all");
   const [stratum, setStratum] = useState<StratumFilter>("all");
@@ -140,7 +169,7 @@ export default function AlgophonyTestClient({
   });
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
 
-  const isPreview = leaderboard.is_illustrative_preview || source === "preview";
+  const isPreview = badge.tone === "preview";
   const ds = leaderboard.dataset_summary;
   const sc = ds.signal_channel;
   const audit = ds.shortcut_audit;
@@ -214,16 +243,18 @@ export default function AlgophonyTestClient({
           <p className="bench-eyebrow">The Algophony Test · Acousmatic Turing Observatory</p>
           <h1 className="page-title">Dual-Benchmark Observatory</h1>
           <p className="page-subtitle">
-            Matched real bioacoustic/field recordings and AI-generated soundscapes graded simultaneously by Audio LLMs
-            (Track 1 · <strong>Algophony-Listen</strong>), blind human cohorts (Track 2 · <strong>Algophony-Synth</strong>),
-            and their Coupled Perceptual Gap Matrix.
+            Track 1 tests how audio models distinguish field recordings from generated soundscapes.
+            Track 2 asks listeners to judge the same clips in a blind study.
           </p>
+          {badge.detail && <p className="at-audit-explanation">{badge.detail}</p>}
         </div>
         <div className="bench-hero-panel">
-          <span className={`status-pill ${isPreview ? "at-status-preview" : "at-status-live"}`}>
-            {isPreview ? "schema preview" : "live export"} · v{leaderboard.benchmark_version}
-          </span>
+          <span className={`status-pill at-status-${badge.tone}`}>{badge.label}</span>
           <div className="bench-metadata">
+            <div className="bench-metadata-row">
+              <span className="bench-metadata-label">Benchmark</span>
+              <span className="bench-metadata-value">v{leaderboard.benchmark_version}</span>
+            </div>
             <div className="bench-metadata-row">
               <span className="bench-metadata-label">Split</span>
               <span className="bench-metadata-value">{ds.split}</span>
@@ -314,21 +345,19 @@ export default function AlgophonyTestClient({
             </div>
           </div>
           <div className="at-audit-item">
-            <div className="at-audit-label">Gate 2 · Cross-Split Sim</div>
+            <div className="at-audit-label">Gate 2 · Maximum cosine similarity</div>
             <div className="at-audit-val">
-              <span
-                className={`badge ${
-                  audit.gate2_passed === false
-                    ? "badge-revise"
-                    : audit.gate2_max_cross_sim != null
-                      ? "badge-keep"
-                      : "badge-revise"
-                }`}
-              >
-                max cos {audit.gate2_max_cross_sim != null ? fmtNum(audit.gate2_max_cross_sim, 2) : "—"}
+              <span className={`badge ${audit.gate2_passed === true ? "badge-keep" : audit.gate2_passed === false ? "badge-reject" : "badge-revise"}`}>
+                {audit.gate2_passed === true ? "PASS" : audit.gate2_passed === false ? "FAIL" : "PENDING"}
               </span>
-              <span className="at-audit-sub">threshold &lt; 0.92 · whole-session family holdout</span>
+              <span className="at-audit-sub">Threshold &lt; 0.92</span>
             </div>
+            <dl className="at-similarity">
+              <dt>Cross-class</dt>
+              <dd>{audit.gate2_max_cross_class_sim != null ? fmtNum(audit.gate2_max_cross_class_sim, 4) : "Unreported"}</dd>
+              <dt>Cross-split</dt>
+              <dd>{audit.gate2_max_cross_split_sim != null ? fmtNum(audit.gate2_max_cross_split_sim, 4) : "Unreported"}</dd>
+            </dl>
           </div>
         </div>
       </section>
@@ -628,7 +657,9 @@ export default function AlgophonyTestClient({
       )}
 
       {/* ================= TRACK 2: ALGOPHONY-SYNTH ================= */}
-      {(section === "all" || section === "track2") && (
+      {(section === "all" || section === "track2") && (sortedTrack2.length === 0 ? (
+        <PendingStudy track1Complete={!isPreview && sortedTrack1.length > 0} />
+      ) : (
         <section className="detail-section" aria-label="Track 2 Algophony-Synth Human Leaderboard">
           <h2 className="detail-section-title">
             Track 2 · Algophony-Synth (Blind Human Indistinguishability &amp; World-Fidelity)
@@ -761,10 +792,12 @@ export default function AlgophonyTestClient({
             </table>
           </div>
         </section>
-      )}
+      ))}
 
       {/* ================= COUPLED HUMAN-VS-MACHINE GAP MATRIX ================= */}
-      {(section === "all" || section === "coupled") && (
+      {(section === "all" || section === "coupled") && (leaderboard.coupled_gaps.length === 0 ? (
+        <PendingStudy coupled track1Complete={!isPreview && sortedTrack1.length > 0} />
+      ) : (
         <section className="detail-section" aria-label="Coupled Human vs Machine Gap Matrix">
           <h2 className="detail-section-title">
             Coupled Human-vs-Machine Perceptual Gap Matrix (Identical D_coupled Stimuli)
@@ -863,7 +896,7 @@ export default function AlgophonyTestClient({
             </table>
           </div>
         </section>
-      )}
+      ))}
     </>
   );
 }

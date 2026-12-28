@@ -7,11 +7,17 @@ export type BlindListenMode = "eval" | "practice";
 export type StorageMode = "local" | "supabase" | "d1";
 export type RemoteAudioMode = "proxy" | "redirect";
 export type StreamAuthMode = "session" | "open";
+export type KeySource =
+  | { kind: "file"; path: string }
+  | { kind: "inline"; content: string }
+  | { kind: "remote"; url: string; token: string | null };
 
 export interface ServerConfig {
   mode: BlindListenMode;
   sessionSize: number;
-  keyPath: string;
+  keySource: KeySource;
+  keySha256: string | null;
+  diagnosticKeyPath: string | null;
   manifestPath: string | null;
   audioDir: string;
   audioBaseUrl: string | null;
@@ -32,13 +38,42 @@ export interface ServerConfig {
 
 // Ephemeral fallback secret for zero-setup local dev/testing only.
 // In production deployments set BLIND_LISTEN_SESSION_SECRET and BLIND_LISTEN_RATER_SALT.
-const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString("hex");
-const EPHEMERAL_DEV_SALT = crypto.randomBytes(16).toString("hex");
+let devSecret: string | undefined;
+let devSalt: string | undefined;
 
 function resolveAppPath(raw: string): string {
   return path.isAbsolute(raw)
     ? raw
     : path.resolve(/*turbopackIgnore: true*/ process.cwd(), raw);
+}
+
+function getKeySource(): KeySource {
+  const content = process.env.BLIND_LISTEN_KEY_JSON;
+  const url = process.env.BLIND_LISTEN_KEY_URL?.trim();
+  const repo = process.env.BLIND_LISTEN_KEY_HF_REPO?.trim();
+  const keyPath = process.env.BLIND_LISTEN_KEY_PATH?.trim();
+  if ([content?.trim(), url, repo, keyPath].filter(Boolean).length > 1) {
+    throw new Error("Configure just one blind listening key source.");
+  }
+  if (content?.trim()) return { kind: "inline", content };
+  if (repo) {
+    const token = process.env.BLIND_LISTEN_KEY_HF_TOKEN?.trim();
+    if (!/^[\w-][\w.-]*\/[\w-][\w.-]*$/.test(repo) || !token) {
+      throw new Error("BLIND_LISTEN_KEY_HF_REPO needs owner/dataset and BLIND_LISTEN_KEY_HF_TOKEN.");
+    }
+    return {
+      kind: "remote",
+      url: `https://huggingface.co/datasets/${repo}/resolve/main/key_eval_public.jsonl`,
+      token,
+    };
+  }
+  if (url) {
+    if (!URL.canParse(url) || new URL(url).protocol !== "https:") {
+      throw new Error("BLIND_LISTEN_KEY_URL requires an HTTPS URL.");
+    }
+    return { kind: "remote", url, token: process.env.BLIND_LISTEN_KEY_URL_TOKEN?.trim() || null };
+  }
+  return { kind: "file", path: resolveAppPath(keyPath || ".demo-bundle/sealed_key.jsonl") };
 }
 
 export function getServerConfig(): ServerConfig {
@@ -54,9 +89,11 @@ export function getServerConfig(): ServerConfig {
       ? parsedSize
       : DEFAULT_SESSION_SIZE;
 
-  const keyPath = resolveAppPath(
-    process.env.BLIND_LISTEN_KEY_PATH?.trim() || ".demo-bundle/sealed_key.jsonl",
-  );
+  const diagnosticPath = process.env.BLIND_LISTEN_DIAGNOSTIC_KEY_PATH?.trim();
+  const keySha256 = process.env.BLIND_LISTEN_KEY_SHA256?.trim().toLowerCase() || null;
+  if (keySha256 && !/^[0-9a-f]{64}$/.test(keySha256)) {
+    throw new Error("BLIND_LISTEN_KEY_SHA256 must contain 64 hexadecimal digits.");
+  }
   const manifestPath = process.env.BLIND_LISTEN_MANIFEST_PATH?.trim()
     ? resolveAppPath(process.env.BLIND_LISTEN_MANIFEST_PATH.trim())
     : null;
@@ -98,20 +135,31 @@ export function getServerConfig(): ServerConfig {
   );
 
   const envSecret = process.env.BLIND_LISTEN_SESSION_SECRET?.trim() ?? "";
-  const sessionSecret =
-    envSecret.length >= 16 ? envSecret : EPHEMERAL_DEV_SECRET;
-
   const envSalt = process.env.BLIND_LISTEN_RATER_SALT?.trim() ?? "";
-  const raterSalt = envSalt.length >= 8 ? envSalt : EPHEMERAL_DEV_SALT;
+  const hasSecret = envSecret.length >= 16 && !envSecret.startsWith("replace-with-");
+  const hasSalt = envSalt.length >= 8 && !envSalt.startsWith("replace-with-");
+  if (process.env.NODE_ENV === "production") {
+    if (!hasSecret || !hasSalt) {
+      throw new Error("Production requires stable BLIND_LISTEN_SESSION_SECRET and BLIND_LISTEN_RATER_SALT.");
+    }
+    if (
+      storageMode === "local" &&
+      (rawStorage !== "local" || process.env.BLIND_LISTEN_ALLOW_LOCAL_PROD !== "true")
+    ) {
+      throw new Error("Production requires durable storage or explicit BLIND_LISTEN_ALLOW_LOCAL_PROD=true for local storage.");
+    }
+  }
 
   // Fail-closed: admin token must be explicitly configured with >= 16 chars
   const envAdmin = process.env.BLIND_LISTEN_ADMIN_TOKEN?.trim() ?? "";
-  const adminToken = envAdmin.length >= 16 ? envAdmin : null;
+  const adminToken = envAdmin.length >= 16 && !envAdmin.startsWith("replace-with-") ? envAdmin : null;
 
   return {
     mode,
     sessionSize,
-    keyPath,
+    keySource: getKeySource(),
+    keySha256,
+    diagnosticKeyPath: diagnosticPath ? resolveAppPath(diagnosticPath) : null,
     manifestPath,
     audioDir,
     audioBaseUrl,
@@ -120,8 +168,8 @@ export function getServerConfig(): ServerConfig {
     streamAuthMode,
     storageMode,
     dataDir,
-    sessionSecret,
-    raterSalt,
+    sessionSecret: hasSecret ? envSecret : (devSecret ??= crypto.randomBytes(32).toString("hex")),
+    raterSalt: hasSalt ? envSalt : (devSalt ??= crypto.randomBytes(16).toString("hex")),
     adminToken,
     supabaseUrl: process.env.SUPABASE_URL?.trim()?.replace(/\/+$/, "") || null,
     supabaseServiceRoleKey:

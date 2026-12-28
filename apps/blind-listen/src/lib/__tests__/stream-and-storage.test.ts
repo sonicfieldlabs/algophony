@@ -264,3 +264,79 @@ describe("Opaque Audio Streaming & Pluggable Storage", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("Remote session consent and export pagination", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("uses stable offsets for responses, sessions, pairwise votes and counts beyond 1,000 rows", async () => {
+    const store = new SupabaseRestStore("https://demo.supabase.co", "service-test");
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const { searchParams } = new URL(String(input));
+      const offset = Number(searchParams.get("offset"));
+      expect(searchParams.get("limit")).toBe("1000");
+      expect(searchParams.get("order")).toMatch(/_at\.asc,(session|response|vote)_id\.asc$/);
+      expect(new Headers(init?.headers).get("prefer")).toBe("count=exact");
+      // Exercise a lower server-side cap, including ties on submitted_at.
+      const length = Math.min(600, 1201 - offset);
+      const rows = Array.from({ length }, (_, index) => ({
+        response_id: `response_${offset + index}`, session_id: `session_${offset + index}`,
+        vote_id: `vote_${offset + index}`, matched_pair_id: "pair_1", item_id: "item_1",
+        submitted_at: "2026-12-27T12:00:00Z", cue_types_json: "[]",
+        perceived_layers_json: "[]", queue_json: "[]", research_sharing_consent: true,
+      }));
+      return Response.json(rows, {
+        status: 206, headers: { "Content-Range": `${offset}-${offset + length - 1}/1201` },
+      });
+    });
+    const records = await store.listAllResponses();
+    expect(records).toHaveLength(1201);
+    expect(new Set(records.map((r) => r.response_id)).size).toBe(1201);
+    expect((await store.listAllSessions())[1200].research_sharing_consent).toBe(true);
+    expect((await store.listAllPairwiseVotes())[1200].vote_id).toBe("vote_1200");
+    expect(await store.getItemRatingCounts()).toEqual({ item_1: 1201 });
+    expect(await store.getPairVoteCounts()).toEqual({ pair_1: 1201 });
+    expect(fetchMock).toHaveBeenCalledTimes(15);
+  });
+
+  it("rejects incomplete results when PostgREST reports more rows than it delivers", async () => {
+    const store = new SupabaseRestStore("https://demo.supabase.co", "service-test");
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json([{ item_id: "one" }], { headers: { "Content-Range": "0-0/2" } }))
+      .mockResolvedValueOnce(Response.json([]));
+    await expect(store.getItemRatingCounts()).rejects.toThrow("Incomplete");
+  });
+
+  it.each(["supabase", "d1"])("round trips the consent decision and metadata in %s", async (mode) => {
+    const store = mode === "supabase"
+      ? new SupabaseRestStore("https://demo.supabase.co", "service-test")
+      : new CloudflareD1Store("account", "db", "token");
+    const session = {
+      session_id: "session_01", session_kind: "single", rater_id_hash: "a".repeat(64),
+      cohort: "general", playback_device: "other", headphone_check_passed: true,
+      queue: ["item_001"], created_at: "2026-12-27T12:00:00Z",
+      research_sharing_consent: true, consent_version: "1.0", consent_timestamp: "2026-12-27T12:00:00Z",
+    } as const;
+    let row: Record<string, unknown>;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (mode === "supabase") {
+        if (init?.method === "POST") {
+          row = body;
+          return new Response(null, { status: 201 });
+        }
+        return Response.json([row]);
+      }
+      const insert = body.sql.startsWith("INSERT");
+      if (insert) {
+        const columns = body.sql.split("(")[1].split(")")[0].split(",");
+        row = Object.fromEntries(columns.map((c: string, i: number) => [c.trim(), body.params[i]]));
+      }
+      return Response.json({ success: true, result: [{ success: true, results: insert ? [] : [row] }] });
+    });
+    for (const value of [true, false]) {
+      const record = { ...session, queue: [...session.queue], research_sharing_consent: value };
+      await store.saveSession(record);
+      expect(await store.getSession(session.session_id)).toEqual(record);
+    }
+  });
+});
