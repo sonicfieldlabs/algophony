@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any
 
 from algophony_bench.dataset import EvaluationClip
@@ -25,7 +26,9 @@ class MLXAudioLLMRunner(BaseAudioRunner):
         max_new_tokens: int = 512,
         temperature: float = 0.0,
         local_model_path: str | None = None,
+        audio_transform: str | None = None,
     ) -> None:
+        super().__init__(audio_transform=audio_transform)
         spec = resolve_model_spec(model)
         if spec.backend != "mlx_audio_llm":
             raise ValueError(
@@ -94,22 +97,21 @@ class MLXAudioLLMRunner(BaseAudioRunner):
             combined_prompt,
             num_audios=1,
         )
-        result = mlx_vlm.generate(
-            model,
-            processor,
-            formatted_prompt,
-            audio=str(clip.audio_path),
-            max_tokens=self.max_new_tokens,
-            temperature=self.temperature,
-            verbose=False,
-        )
-        try:
+        with self.audio_path(clip) as path:
+            result = mlx_vlm.generate(
+                model,
+                processor,
+                formatted_prompt,
+                audio=str(path),
+                max_tokens=self.max_new_tokens,
+                temperature=self.temperature,
+                verbose=False,
+            )
+        with suppress(ImportError, RuntimeError):
             import mlx.core as mx  # type: ignore[import-not-found]
 
             if hasattr(mx, "clear_cache"):
                 mx.clear_cache()
-        except Exception:
-            pass
         text = result.text if hasattr(result, "text") else str(result)
         return text.strip()
 

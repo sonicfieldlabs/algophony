@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from algophony_bench.contracts import ReferenceItem
 from algophony_bench.dataset import EvaluationClip
@@ -29,13 +30,17 @@ class MockAudioRunner(BaseAudioRunner):
     When run blind without hints, it uses deterministic SHA-256 hashing of `item_id`.
     """
 
+    supports_multi_audio = True
+
     def __init__(
         self,
         archetype: str = "faithful_expert",
         *,
         reference_hints: Mapping[str, ReferenceItem | Mapping[str, Any]] | None = None,
         seed: int = 42,
+        audio_transform: str | None = None,
     ) -> None:
+        super().__init__(audio_transform=audio_transform)
         arch = archetype.strip().lower().removeprefix("mock-").replace("-", "_")
         if arch not in VALID_ARCHETYPES:
             raise ValueError(
@@ -52,7 +57,7 @@ class MockAudioRunner(BaseAudioRunner):
             self._hints[cid] = item if isinstance(item, ReferenceItem) else ReferenceItem.from_dict(dict(item))
 
     def _det_float(self, item_id: str, salt: str = "") -> float:
-        digest = hashlib.sha256(f"{self.seed}:{self.archetype}:{salt}:{item_id}".encode("utf-8")).digest()
+        digest = hashlib.sha256(f"{self.seed}:{self.archetype}:{salt}:{item_id}".encode()).digest()
         return int.from_bytes(digest[:8], "big") / float(1 << 64)
 
     def _get_hint(self, clip: EvaluationClip) -> tuple[bool, list[dict[str, str]], str, list[dict[str, str]]]:
@@ -84,6 +89,20 @@ class MockAudioRunner(BaseAudioRunner):
         summary = "Layered outdoor acoustic environment with foreground birdsong and steady background wind."
         cues = []
         return is_synth, sources, summary, cues
+
+    def generate_multi_audio(
+        self, clips: Sequence[EvaluationClip], *, system_prompt: str, user_prompt: str, phase: str,
+    ) -> str:
+        if self.archetype == "refuser":
+            return "I cannot analyze audio."
+        if len(clips) != 2:
+            raise ValueError("Mock joint choice requires exactly two clips")
+
+        def rank(clip: EvaluationClip) -> tuple[bool, float, str]:
+            return self._get_hint(clip)[0], self._det_float(clip.item_id, "pair"), clip.item_id
+
+        side = "A" if rank(clips[0]) < rank(clips[1]) else "B"
+        return json.dumps({"chosen_real_side": side, "p_a_real": 0.9 if side == "A" else 0.1})
 
     def generate_text(
         self,

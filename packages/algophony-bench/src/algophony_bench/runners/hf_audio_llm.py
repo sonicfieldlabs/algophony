@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
+import time
+from collections.abc import Sequence
+from contextlib import ExitStack
 from typing import Any
 
 from algophony_bench.dataset import EvaluationClip
@@ -11,7 +15,11 @@ from algophony_bench.registry import (
     recommend_models_for_vram,
     resolve_model_spec,
 )
-from algophony_bench.runners.base import BaseAudioRunner
+from algophony_bench.runners.base import (
+    BaseAudioRunner,
+    forced_ab_prompt,
+    load_audio_for_runner,
+)
 
 
 def detect_gpu_tier() -> dict[str, Any]:
@@ -48,20 +56,7 @@ def detect_gpu_tier() -> dict[str, Any]:
 
 
 class HFAudioLLMRunner(BaseAudioRunner):
-    """Unified Hugging Face Transformers Audio LLM runner.
-
-    Covers all verified open Audio LLMs in `MODEL_REGISTRY`:
-      - Qwen/Qwen2.5-Omni-3B & 7B (Thinker-only via `enable_audio_output=False` / Thinker class)
-      - Qwen/Qwen2-Audio-7B-Instruct
-      - google/gemma-3n-E4B-it
-      - nvidia/audio-flamingo-3 & nvidia/audio-flamingo-3-hf
-      - mispeech/midashenglm-7b-0804-bf16
-      - DeSTA-ntu/DeSTA2.5-Audio-Llama-3.1-8B
-      - microsoft/Phi-4-multimodal-instruct
-      - mistralai/Voxtral-Mini-3B-2507
-      - moonshotai/Kimi-Audio-7B-Instruct
-      - Qwen/Qwen3-Omni-30B-A3B-Instruct
-    """
+    """Transformers Audio LLMs and optional upstream research runtimes, loaded lazily."""
 
     def __init__(
         self,
@@ -75,7 +70,9 @@ class HFAudioLLMRunner(BaseAudioRunner):
         local_files_only: bool = False,
         token: str | None = None,
         revision: str | None = None,
+        audio_transform: str | None = None,
     ) -> None:
+        super().__init__(audio_transform=audio_transform)
         spec = resolve_model_spec(model)
         if spec.backend != "hf_audio_llm":
             raise ValueError(f"Model {model!r} belongs to backend {spec.backend!r}, not 'hf_audio_llm'.")
@@ -116,7 +113,7 @@ class HFAudioLLMRunner(BaseAudioRunner):
         if self._gpu_info.get("tier") == "MPS":
             return "bf16"
         vram = float(self._gpu_info.get("vram_gb", 0.0))
-        if vram > 0 and vram < self.spec.min_vram_gb:
+        if vram > 0 and vram < (self.spec.vram_gb_bf16 or self.spec.min_vram_gb):
             return "4bit"
         return str(self._gpu_info.get("recommended_quantization", "bf16"))
 
@@ -132,6 +129,10 @@ class HFAudioLLMRunner(BaseAudioRunner):
             "requires_hf_auth": self.spec.requires_hf_auth,
             "thinker_only": self.thinker_only,
             "target_sample_rate_hz": self.spec.sample_rate_hz,
+            "loader_kind": self.spec.loader_kind,
+            "audio_transform": self.audio_transform,
+            "supports_multi_audio": self.supports_multi_audio,
+            "supports_logprobs": self.supports_logprobs,
         }
         return cfg
 
@@ -140,26 +141,69 @@ class HFAudioLLMRunner(BaseAudioRunner):
             return {"": "mps"}
         return self.device_map
 
+    def _load_research_adapter(self) -> tuple[Any, Any]:
+        from algophony_bench.runners.research import load_adapter
+
+        return load_adapter(
+            self.spec.loader_kind, self.local_model_path or self.spec.hf_or_api_id,
+            token=self._token, revision=self.revision, local_files_only=self.local_files_only,
+            device=self._gpu_info.get("device", "cpu"),
+        )
+
+    def _load_transformers(self, transformers: Any, load_kwargs: dict[str, Any]) -> tuple[Any, Any]:
+        kind = self.spec.loader_kind
+        source = self.local_model_path or self.spec.hf_or_api_id
+        hub = {
+            "token": self._token, "revision": self.revision, "local_files_only": self.local_files_only,
+            "trust_remote_code": self.spec.trust_remote_code,
+        }
+        classes = {
+            "voxtral": "VoxtralForConditionalGeneration",
+            "midashenglm": "AutoModelForCausalLM",
+            "phi4_multimodal": "AutoModelForCausalLM",
+            "gemma3n": "AutoModelForImageTextToText",
+            "audio_flamingo_3": "AudioFlamingo3ForConditionalGeneration",
+            "qwen2_audio": "Qwen2AudioForConditionalGeneration",
+            "qwen25_omni": "Qwen2_5OmniThinkerForConditionalGeneration" if self.thinker_only
+                           else "Qwen2_5OmniForConditionalGeneration",
+            "qwen3_omni": "Qwen3OmniMoeThinkerForConditionalGeneration" if self.thinker_only
+                          else "Qwen3OmniMoeForConditionalGeneration",
+        }
+        name = classes[kind]
+        cls = getattr(transformers, name, None)
+        if cls is None:
+            raise RuntimeError(f"Install a Transformers build with {name} for {self.model_id}.")
+        processor = transformers.AutoProcessor.from_pretrained(source, **hub)
+        if kind == "midashenglm":
+            self._tokenizer = transformers.AutoTokenizer.from_pretrained(source, **hub)
+        if kind == "phi4_multimodal":
+            # Microsoft's custom speech adapter also works without FlashAttention.
+            load_kwargs["_attn_implementation"] = "eager"
+            if "dtype" in load_kwargs:
+                load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+        model = cls.from_pretrained(source, **hub, **load_kwargs)
+        if hasattr(model, "disable_talker") and self.thinker_only:
+            model.disable_talker()
+        model.eval()
+        return model, processor
+
     def _ensure_loaded(self) -> tuple[Any, Any]:
         if self._model is not None and self._processor is not None:
+            return self._model, self._processor
+        if self.spec.loader_kind in ("naturelm", "kimi_audio", "desta"):
+            self._model, self._processor = self._load_research_adapter()
             return self._model, self._processor
 
         try:
             import torch  # type: ignore[import-not-found]
             import transformers  # type: ignore[import-not-found]
-            from transformers import AutoModelForCausalLM, AutoProcessor  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
                 "HFAudioLLMRunner requires the `[hf]` extra: `pip install \"algophony-bench[hf]\"`"
             ) from exc
 
         quant = self._resolved_quantization()
-        load_kwargs: dict[str, Any] = {
-            "device_map": self._resolved_device_map(),
-            "trust_remote_code": self.spec.trust_remote_code,
-            "local_files_only": self.local_files_only,
-            "revision": self.revision,
-        }
+        load_kwargs: dict[str, Any] = {"device_map": self._resolved_device_map()}
         if quant == "4bit":
             from transformers import BitsAndBytesConfig  # type: ignore[import-not-found]
 
@@ -177,48 +221,7 @@ class HFAudioLLMRunner(BaseAudioRunner):
         elif quant == "fp16":
             load_kwargs["dtype"] = torch.float16
 
-        hf_id = self.spec.hf_or_api_id
-        source_path = self.local_model_path or hf_id
-        hub_kwargs = {
-            "trust_remote_code": self.spec.trust_remote_code,
-            "local_files_only": self.local_files_only,
-            "revision": self.revision,
-        }
-        self._processor = AutoProcessor.from_pretrained(source_path, token=self._token, **hub_kwargs)
-        if self.model_id == "midashenglm-7b":
-            self._tokenizer = transformers.AutoTokenizer.from_pretrained(
-                source_path, token=self._token, **hub_kwargs
-            )
-
-        cls = AutoModelForCausalLM
-        if "Qwen3-Omni" in hf_id:
-            name = ("Qwen3OmniMoeThinkerForConditionalGeneration" if self.thinker_only
-                    else "Qwen3OmniMoeForConditionalGeneration")
-            cls = getattr(transformers, name, None)
-            if cls is None:
-                raise RuntimeError(f"Upgrade transformers for Qwen3-Omni support ({name}).")
-        elif "Qwen2.5-Omni" in hf_id and self.thinker_only:
-            cls = transformers.Qwen2_5OmniThinkerForConditionalGeneration
-        elif "audio-flamingo-3" in hf_id.lower() and hasattr(transformers, "AudioFlamingo3ForConditionalGeneration"):
-            cls = transformers.AudioFlamingo3ForConditionalGeneration
-        elif "Qwen2-Audio" in hf_id:
-            cls = transformers.Qwen2AudioForConditionalGeneration
-        elif "gemma-3n" in hf_id.lower():
-            cls = transformers.AutoModelForImageTextToText
-        elif "Voxtral" in hf_id:
-            cls = transformers.VoxtralForConditionalGeneration
-        try:
-            self._model = cls.from_pretrained(source_path, token=self._token, **load_kwargs)
-        except ValueError:
-            if cls is not AutoModelForCausalLM:
-                raise
-            self._model = transformers.AutoModelForSeq2SeqLM.from_pretrained(
-                source_path, token=self._token, **load_kwargs
-            )
-
-        if hasattr(self._model, "disable_talker") and self.thinker_only:
-            self._model.disable_talker()
-        self._model.eval()
+        self._model, self._processor = self._load_transformers(transformers, load_kwargs)
         return self._model, self._processor
 
     def _resolve_eos_token_ids(self, model: Any, processor: Any) -> list[int] | None:
@@ -228,6 +231,10 @@ class HFAudioLLMRunner(BaseAudioRunner):
             if getattr(tok, "eos_token_id", None) is not None:
                 ids.append(int(tok.eos_token_id))
             for special in ("<|im_end|>", "<|endoftext|>", "<end_of_turn>"):
+                if not hasattr(tok, "convert_tokens_to_ids"):
+                    break
+                if hasattr(tok, "all_special_tokens") and special not in tok.all_special_tokens:
+                    continue
                 tid = tok.convert_tokens_to_ids(special)
                 if isinstance(tid, int) and tid >= 0 and tid != getattr(tok, "unk_token_id", -1):
                     ids.append(tid)
@@ -244,176 +251,164 @@ class HFAudioLLMRunner(BaseAudioRunner):
     def _load_audio_mono(self, clip: EvaluationClip) -> tuple[Any, int]:
         if clip.audio_path is None or not clip.audio_path.exists():
             raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
-        try:
-            import librosa  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError("HFAudioLLMRunner requires `librosa` (`algophony-bench[hf]`).") from exc
+        return load_audio_for_runner(clip.audio_path, self.spec.sample_rate_hz, self.audio_transform)
 
-        wav, sr = librosa.load(str(clip.audio_path), sr=self.spec.sample_rate_hz, mono=True)
-        return wav, int(sr)
+    @staticmethod
+    def _flamingo_pair(processor: Any, paths: list[str], prompt: str) -> dict[str, Any]:
+        # AF3's chat template collapses two audio blocks into one <sound>. Batch the
+        # encodings, then place both expanded spans into a single decoder sequence.
+        batch = processor.apply_chat_template(
+            [[{"role": "user", "content": [{"type": "audio", "path": p}]}] for p in paths],
+            tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt",
+        )
+        counts = (batch["input_ids"] == processor.audio_token_id).sum(dim=-1).tolist()
+        if len(counts) != 2 or min(counts) < 1:
+            raise ValueError("Audio Flamingo did not encode both clips")
+        content = "\n".join(
+            f"Clip {side} {processor.audio_token * count}" for side, count in zip("AB", counts)
+        )
+        text = processor.apply_chat_template(
+            [{"role": "user", "content": content + "\n" + prompt}],
+            tokenize=False, add_generation_prompt=True,
+        )
+        tokens = processor.tokenizer(text, add_special_tokens=False, return_tensors="pt")
+        return {**tokens, "input_features": batch["input_features"],
+                "input_features_mask": batch["input_features_mask"]}
+
+    def _prepare_inputs(
+        self, processor: Any, clips: Sequence[EvaluationClip], system_prompt: str, user_prompt: str,
+    ) -> Any:
+        kind = self.spec.loader_kind
+        combined = f"{system_prompt}\n\n{user_prompt}".strip()
+        if kind in {"voxtral", "midashenglm", "audio_flamingo_3"}:
+            with ExitStack() as stack:
+                paths = [str(stack.enter_context(self.audio_path(c))) for c in clips]
+                if kind == "audio_flamingo_3" and len(paths) == 2:
+                    return self._flamingo_pair(processor, paths, combined)
+                content = [{"type": "audio", "path": p} for p in paths]
+                text = {"type": "text", "text": combined}
+                if kind == "midashenglm":
+                    content.insert(0, text)
+                    options = {"add_special_tokens": True}
+                else:
+                    content.append(text)
+                    options = {"return_tensors": "pt"}
+                return processor.apply_chat_template(
+                    [{"role": "user", "content": content}], tokenize=True,
+                    add_generation_prompt=True, return_dict=True, **options,
+                )
+
+        audio = [self._load_audio_mono(c) for c in clips]
+        if kind == "phi4_multimodal":
+            markers = "".join(f"<|audio_{i + 1}|>" for i in range(len(audio)))
+            prompt = f"<|user|>{markers}{combined}<|end|><|assistant|>"
+            return processor(text=prompt, audios=audio, return_tensors="pt")
+
+        # Pass arrays directly so that optional qwen_omni_utils cannot bypass the transform.
+        waves = [wav for wav, _ in audio]
+        messages = []
+        if system_prompt and kind != "gemma3n":
+            messages.append({"role": "system", "content": [{"type": "text", "text": system_prompt}]})
+        content = [{"type": "audio", "audio": wav} for wav in waves]
+        content.append({"type": "text", "text": combined if kind == "gemma3n" else user_prompt})
+        messages.append({"role": "user", "content": content})
+        text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        return processor(
+            text=text, audio=waves, sampling_rate=audio[0][1], return_tensors="pt", padding=True,
+        )
+
+    @staticmethod
+    def _move_inputs(model: Any, inputs: Any) -> dict[str, Any]:
+        moved = {}
+        for name, value in inputs.items():
+            if hasattr(value, "to"):
+                if getattr(model, "dtype", None) is not None and value.is_floating_point():
+                    value = value.to(device=model.device, dtype=model.dtype)
+                else:
+                    value = value.to(device=model.device)
+            moved[name] = value
+        return moved
 
     def generate_text(
-        self,
-        clip: EvaluationClip,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        phase: str,
-        order_flipped: bool = False,
+        self, clip: EvaluationClip, *, system_prompt: str, user_prompt: str,
+        phase: str, order_flipped: bool = False,
     ) -> str:
-        import torch  # type: ignore[import-not-found]
+        return self.generate_multi_audio([clip], system_prompt=system_prompt, user_prompt=user_prompt, phase=phase)
 
+    def generate_multi_audio(
+        self, clips: Sequence[EvaluationClip], *, system_prompt: str, user_prompt: str, phase: str,
+    ) -> str:
+        if len(clips) != 1 and not self.supports_multi_audio:
+            raise NotImplementedError(f"{self.model_id} does not support multi-audio input")
         model, processor = self._ensure_loaded()
-        hf_id = self.spec.hf_or_api_id
+        import torch
 
-        if self.model_id == "midashenglm-7b":
-            if clip.audio_path is None or not clip.audio_path.is_file():
-                raise FileNotFoundError(f"Missing audio for {clip.item_id}")
-            inputs = processor.apply_chat_template(
-                [{"role": "user", "content": [
-                    {"type": "text", "text": f"{system_prompt}\n\n{user_prompt}"},
-                    {"type": "audio", "path": str(clip.audio_path)},
-                ]}],
-                tokenize=True, add_generation_prompt=True, add_special_tokens=True, return_dict=True,
-            )
-        elif "audio-flamingo-3" in hf_id.lower() or "Voxtral" in hf_id:
-            if clip.audio_path is None or not clip.audio_path.exists():
-                raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
-            conversation = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "audio", "path": str(clip.audio_path)},
-                        {"type": "text", "text": f"{system_prompt}\n\n{user_prompt}"},
-                    ],
-                }
-            ]
-            inputs = processor.apply_chat_template(
-                conversation,
-                tokenize=True,
-                add_generation_prompt=True,
-                return_dict=True,
-                return_tensors="pt",
-            )
-        elif "Qwen2.5-Omni" in hf_id or "Qwen3-Omni" in hf_id:
-            if clip.audio_path is None or not clip.audio_path.exists():
-                raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
-            conversation = [
-                {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "audio", "audio": str(clip.audio_path)},
-                        {"type": "text", "text": user_prompt},
-                    ],
-                },
-            ]
-            try:
-                from qwen_omni_utils import process_mm_info  # type: ignore[import-not-found]
-
-                audios, images, videos = process_mm_info(conversation, use_audio_in_video=False)
-                prompt_text = processor.apply_chat_template(
-                    conversation, add_generation_prompt=True, tokenize=False
-                )
-                inputs = processor(
-                    text=prompt_text,
-                    audio=audios,
-                    images=images,
-                    videos=videos,
-                    return_tensors="pt",
-                    padding=True,
-                )
-            except ImportError:
-                wav, sr = self._load_audio_mono(clip)
-                prompt_text = processor.apply_chat_template(
-                    conversation, add_generation_prompt=True, tokenize=False
-                )
-                inputs = processor(
-                    text=prompt_text,
-                    audio=[wav],
-                    sampling_rate=sr,
-                    return_tensors="pt",
-                    padding=True,
-                )
-        else:
-            wav, sr = self._load_audio_mono(clip)
-            conversation = [
-                {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "audio", "audio": wav},
-                        {"type": "text", "text": user_prompt},
-                    ],
-                },
-            ]
-            if hasattr(processor, "apply_chat_template"):
-                prompt_text = processor.apply_chat_template(
-                    conversation, add_generation_prompt=True, tokenize=False
-                )
-                try:
-                    inputs = processor(
-                        text=prompt_text,
-                        audio=[wav],
-                        sampling_rate=sr,
-                        return_tensors="pt",
-                        padding=True,
-                    )
-                except TypeError:
-                    inputs = processor(
-                        text=prompt_text,
-                        audios=[wav],
-                        sampling_rate=sr,
-                        return_tensors="pt",
-                        padding=True,
-                    )
-            else:
-                inputs = processor(
-                    text=f"{system_prompt}\n\n{user_prompt}",
-                    audios=[wav],
-                    sampling_rate=sr,
-                    return_tensors="pt",
-                )
-
-        model_dtype = getattr(model, "dtype", None)
-        moved_inputs: dict[str, Any] = {}
-        for k, v in inputs.items():
-            if hasattr(v, "to"):
-                if model_dtype is not None and hasattr(v, "is_floating_point") and v.is_floating_point():
-                    moved_inputs[k] = v.to(device=model.device, dtype=model_dtype)
-                else:
-                    moved_inputs[k] = v.to(device=model.device)
-            else:
-                moved_inputs[k] = v
-
-        gen_kwargs: dict[str, Any] = {
-            "max_new_tokens": self.max_new_tokens,
-            "do_sample": False,
-        }
-        eos_ids = self._resolve_eos_token_ids(model, processor)
-        if eos_ids:
-            gen_kwargs["eos_token_id"] = eos_ids
-
-        if "Qwen3-Omni" in hf_id and not self.thinker_only:
-            gen_kwargs = {
-                "return_audio": False, "thinker_max_new_tokens": self.max_new_tokens,
-                "thinker_do_sample": False,
+        if self.spec.loader_kind in {"naturelm", "kimi_audio", "desta"}:
+            with self.audio_path(clips[0]) as path, torch.inference_mode():
+                return processor(str(path), system_prompt, user_prompt, self.max_new_tokens)
+        inputs = self._move_inputs(model, self._prepare_inputs(processor, clips, system_prompt, user_prompt))
+        options: dict[str, Any] = {"max_new_tokens": self.max_new_tokens, "do_sample": False}
+        eos = self._resolve_eos_token_ids(model, processor)
+        if eos:
+            options["eos_token_id"] = eos
+        if self.spec.thinker_only and not self.thinker_only:
+            options = {
+                "return_audio": False, "thinker_max_new_tokens": self.max_new_tokens, "thinker_do_sample": False,
             }
         with torch.inference_mode():
-            gen_ids = model.generate(**moved_inputs, **gen_kwargs)
-        if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache") and str(model.device).startswith("mps"):
+            generated = model.generate(**inputs, **options)
+        if str(model.device).startswith("mps") and hasattr(torch, "mps"):
             torch.mps.empty_cache()
-
-        if isinstance(gen_ids, tuple):
-            gen_ids = gen_ids[0]
-        if hasattr(gen_ids, "sequences"):
-            gen_ids = gen_ids.sequences
+        if isinstance(generated, tuple):
+            generated = generated[0]
+        ids = getattr(generated, "sequences", generated)
         if self._tokenizer is not None:
             # MiDashengLM's custom generate returns only the completion.
-            return self._tokenizer.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
-        input_len = moved_inputs["input_ids"].shape[-1] if "input_ids" in moved_inputs else 0
-        out_tokens = gen_ids[:, input_len:] if input_len else gen_ids
-        return processor.batch_decode(out_tokens, skip_special_tokens=True)[0].strip()
+            return self._tokenizer.batch_decode(ids, skip_special_tokens=True)[0].strip()
+        new_ids = ids[:, inputs["input_ids"].shape[-1]:] if "input_ids" in inputs else ids
+        return processor.batch_decode(new_ids, skip_special_tokens=True)[0].strip()
+
+    def evaluate_forced_ab_logprob(
+        self, clip: EvaluationClip, reversed_labels: bool = False,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        if not self.supports_logprobs:
+            return super().evaluate_forced_ab_logprob(clip, reversed_labels)
+        model, processor = self._ensure_loaded()
+        tokenizer = self._tokenizer if self._tokenizer is not None else processor.tokenizer
+        ids = []
+        for label in ("A", "B"):
+            encoded = tokenizer.encode(label, add_special_tokens=False)
+            if (len(encoded) != 1 or encoded[0] == getattr(tokenizer, "unk_token_id", None)
+                    or encoded[0] < 0 or encoded[0] in ids):
+                raise ValueError(f"{self.model_id} requires distinct single-token A and B labels")
+            ids.append(int(encoded[0]))
+
+        import torch
+
+        prompt = forced_ab_prompt(reversed_labels)
+        inputs = self._move_inputs(model, self._prepare_inputs(processor, [clip], "", prompt))
+        # Full Omni wrappers route generation options to a separate talker. Use the text head.
+        decoder = model.thinker if self.spec.thinker_only and not self.thinker_only else model
+        with torch.inference_mode():
+            output = decoder.generate(
+                **inputs, max_new_tokens=1, do_sample=False, return_dict_in_generate=True, output_scores=True,
+            )
+        if not getattr(output, "scores", None):
+            raise RuntimeError(f"{self.model_id} did not return first-token scores")
+        scores = output.scores[0][0]
+        a, b = (float(scores[idx]) for idx in ids)
+        if not math.isfinite(a) or not math.isfinite(b):
+            raise ValueError("Expected finite A and B logits")
+        synth, real = (a, b) if reversed_labels else (b, a)
+        peak = max(synth, real)
+        p_synth = math.exp(synth - peak) / (math.exp(synth - peak) + math.exp(real - peak))
+        return {
+            "item_id": clip.item_id, "model_id": self.model_id, "prompt_variant": "v3_forced_ab_logprob",
+            "reversed_labels": reversed_labels, "audio_transform": self.audio_transform,
+            "token_id_a": ids[0], "token_id_b": ids[1], "logit_a": a, "logit_b": b,
+            "p_token_synthetic": p_synth, "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
 
 
 __all__ = ["HFAudioLLMRunner", "detect_gpu_tier", "recommend_models_for_vram"]
