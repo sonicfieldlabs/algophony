@@ -8,6 +8,8 @@ without the earworm checkout); in the Sonic Field monorepo layout the sibling
 
 from __future__ import annotations
 
+import copy
+import json
 import sys
 import tempfile
 import unittest
@@ -20,11 +22,21 @@ _SIBLING_PKG = REPO_ROOT.parent / "earworm" / "packages" / "py-akousma"
 if _SIBLING_PKG.exists():
     sys.path.insert(0, str(_SIBLING_PKG))
 
+_SIBLING_AUDITUM = REPO_ROOT.parent / "auditum-record" / "packages" / "auditum-py" / "src"
+if _SIBLING_AUDITUM.exists():
+    sys.path.insert(0, str(_SIBLING_AUDITUM))
+
 try:
     import akousma
     HAVE_AKOUSMA = True
 except ModuleNotFoundError:
     HAVE_AKOUSMA = False
+
+try:
+    import auditum
+    HAVE_AUDITUM = True
+except ModuleNotFoundError:
+    HAVE_AUDITUM = False
 
 from workers import akousmata_source
 
@@ -159,17 +171,39 @@ class AkousmataSourceTests(unittest.TestCase):
         )
 
     def test_write_eval_stamps_extension(self):
+        cid = self.child["akousma_id"]
+        sha_before = self.store.record_sha256(cid)
+        canonical_before = copy.deepcopy(self.store.get(cid))
+
         updated = akousmata_source.write_eval(
-            self.child["akousma_id"],
+            cid,
             {"suite": "disclosure_integrity", "score": 0.82},
             store=self.store,
         )
+        # Immutability: canonical stored record and digest MUST be unchanged
+        self.assertEqual(self.store.record_sha256(cid), sha_before)
+        self.assertEqual(self.store.get(cid), canonical_before)
+        self.assertNotIn("algophony.eval", (self.store.get(cid) or {}).get("extensions") or {})
+
+        # Effective view and overlay history reflect the evaluation
         stamped = updated["extensions"]["algophony.eval"]
         self.assertEqual(stamped["suite"], "disclosure_integrity")
         self.assertEqual(stamped["score"], 0.82)
         self.assertIn("evaluated_at", stamped)
-        # persisted, not just in-memory
-        self.assertIn("algophony.eval", self.store.get(self.child["akousma_id"])["extensions"])
+
+        effective = self.store.effective_record(cid)
+        self.assertEqual(effective["extensions"]["algophony.eval"], stamped)
+
+        overlays = self.store.list_overlays(cid, kind="evaluation")
+        self.assertEqual(len(overlays), 1)
+        self.assertEqual(overlays[0]["actor"], "algophony")
+        self.assertEqual(overlays[0]["payload"]["namespace"], "algophony.eval")
+        self.assertEqual(overlays[0]["payload"]["value"]["score"], 0.82)
+
+        # Read paths surface the overlaid effective record
+        loaded = akousmata_source.load_akousmata(originating_app="germ", store=self.store)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["extensions"]["algophony.eval"]["score"], 0.82)
 
     def test_write_eval_unknown_id(self):
         with self.assertRaises(KeyError):
@@ -215,18 +249,121 @@ class AkousmataSourceTests(unittest.TestCase):
         ])
 
     def test_add_relation_compares_with(self):
-        akousmata_source.add_relation(
-            self.child["akousma_id"], "compares_with", self.parent["akousma_id"],
+        cid = self.child["akousma_id"]
+        pid = self.parent["akousma_id"]
+        sha_before = self.store.record_sha256(cid)
+        canonical_before = copy.deepcopy(self.store.get(cid))
+
+        updated = akousmata_source.add_relation(
+            cid, "compares_with", pid,
             note="evaluation batch pairing", store=self.store,
         )
-        stored = self.store.get(self.child["akousma_id"])
-        relations = stored["lineage"]["relations"]
+        # Immutability: canonical stored record and digest MUST be unchanged
+        self.assertEqual(self.store.record_sha256(cid), sha_before)
+        self.assertEqual(self.store.get(cid), canonical_before)
+
+        # Effective view, overlays, prompt record, and related() carry the relation
+        effective = self.store.effective_record(cid)
+        relations = effective["lineage"]["relations"]
+        self.assertEqual(len(relations), 1)
         self.assertEqual(relations[0]["type"], "compares_with")
-        # idempotent: adding the same link twice keeps one edge
-        akousmata_source.add_relation(
-            self.child["akousma_id"], "compares_with", self.parent["akousma_id"], store=self.store,
+        self.assertEqual(relations[0]["target_akousma_id"], pid)
+        self.assertEqual(updated["lineage"]["relations"], relations)
+        self.assertEqual(len(self.store.list_overlays(cid, kind="relation")), 1)
+        self.assertEqual(
+            akousmata_source.related(cid, "compares_with", store=self.store),
+            [{"type": "compares_with", "akousma_id": pid, "direction": "outgoing"}],
         )
-        self.assertEqual(len(self.store.get(self.child["akousma_id"])["lineage"]["relations"]), 1)
+        prompt = akousmata_source.akousma_to_prompt_record(effective)
+        self.assertEqual(prompt["relations"][0]["type"], "compares_with")
+
+        # Idempotent: adding the same link twice keeps one edge and one overlay
+        akousmata_source.add_relation(cid, "compares_with", pid, store=self.store)
+        self.assertEqual(len(self.store.effective_record(cid)["lineage"]["relations"]), 1)
+        self.assertEqual(len(self.store.list_overlays(cid, kind="relation")), 1)
+        self.assertEqual(self.store.record_sha256(cid), sha_before)
+
+    def test_add_relation_and_export_unknown_id(self):
+        with self.assertRaises(KeyError):
+            akousmata_source.add_relation("akm_missing", "compares_with", self.parent["akousma_id"], store=self.store)
+        with self.assertRaises(KeyError):
+            akousmata_source.export_eval_auditum("akm_missing", store=self.store)
+
+    def test_legacy_store_without_overlays_refuses_in_place_mutation(self):
+        class LegacyStore:
+            def __init__(self, rec):
+                self._rec = copy.deepcopy(rec)
+                self.put_called = False
+
+            def get(self, akousma_id):
+                return copy.deepcopy(self._rec) if akousma_id == self._rec["akousma_id"] else None
+
+            def put(self, rec):
+                self.put_called = True
+
+        legacy = LegacyStore(self.child)
+        with self.assertRaises(akousmata_source.AkousmataUnavailable):
+            akousmata_source.write_eval(self.child["akousma_id"], {"score": 0.5}, store=legacy)
+        with self.assertRaises(akousmata_source.AkousmataUnavailable):
+            akousmata_source.add_relation(
+                self.child["akousma_id"], "compares_with", self.parent["akousma_id"], store=legacy,
+            )
+        with self.assertRaises(akousmata_source.AkousmataUnavailable):
+            akousmata_source.export_eval_auditum(self.child["akousma_id"], store=legacy)
+        self.assertFalse(legacy.put_called)
+
+    @unittest.skipUnless(HAVE_AUDITUM, "auditum package not available")
+    def test_export_eval_auditum_produces_verified_archive_with_overlays(self):
+        cid = self.child["akousma_id"]
+        pid = self.parent["akousma_id"]
+        sha_before = self.store.record_sha256(cid)
+
+        akousmata_source.write_eval(
+            cid,
+            {"suite": "disclosure_integrity", "score": 0.91},
+            store=self.store,
+        )
+        akousmata_source.add_relation(
+            cid, "compares_with", pid, note="batch comparison", store=self.store,
+        )
+
+        out_path = Path(self.tmp.name) / f"{cid}.auditum"
+        written = akousmata_source.export_eval_auditum(
+            cid,
+            output_path=out_path,
+            store=self.store,
+            target_projection="full",
+            include_audio=False,
+        )
+        self.assertEqual(written, out_path)
+        self.assertTrue(out_path.is_file())
+
+        report = auditum.verify(out_path, verify_signatures=False)
+        self.assertTrue(report.ok, f"auditum.verify failed: {report}")
+        self.assertIn(f"urn:sfl:akousma:{cid}", report.manifest["logical_ids"])
+
+        # Inspect exported layers: genesis encounter + evaluation & relation annotation overlays
+        unpacked = Path(self.tmp.name) / "unpacked.auditum.d"
+        auditum.unpack(out_path, unpacked)
+        layers = [
+            json.loads(p.read_text("utf-8"))
+            for p in sorted((unpacked / "layers" / "sha256").glob("*.json"))
+        ]
+        ann_types = [l.get("annotation_type") for l in layers if l.get("kind") == "annotation"]
+        self.assertIn("evaluation", ann_types)
+        self.assertIn("relation", ann_types)
+
+        # In-memory bytes mode also returns a verified, deterministic archive
+        raw_bytes = akousmata_source.export_eval_auditum(cid, store=self.store)
+        self.assertIsInstance(raw_bytes, bytes)
+        self.assertEqual(raw_bytes, out_path.read_bytes())
+        mem_path = Path(self.tmp.name) / f"{cid}-mem.auditum"
+        mem_path.write_bytes(raw_bytes)
+        report_mem = auditum.verify(mem_path, verify_signatures=False)
+        self.assertTrue(report_mem.ok)
+
+        # Canonical stored record remained immutable throughout
+        self.assertEqual(self.store.record_sha256(cid), sha_before)
 
     def test_find_by_hash_and_verify(self):
         first = akousma.new_akousma(

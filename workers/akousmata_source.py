@@ -13,10 +13,14 @@ surface over that store:
   direction + window seconds), and a schema-conformant ``earworm_trace``
   bridge; reads both raw (v1.0) and enveloped (v1.1
   ``{contract, created_at, summary, payload}``) listening entries
-- ``write_eval(...)``                — stamp results back as ``extensions["algophony.eval"]``
+- ``write_eval(...)``                — append evaluation results as a non-destructive
+  ``evaluation`` overlay (surfaced via ``effective_record()["extensions"]["algophony.eval"]``
+  without rewriting the stored canonical record)
 - ``ancestry(...)``                  — what's behind a sound (causal lineage ids)
 - ``related(...)`` / ``add_relation(...)`` — typed kinship links (variants,
-  recurrences, series, ``compares_with`` across an evaluation batch)
+  recurrences, series, ``compares_with`` appended as a non-destructive ``relation`` overlay)
+- ``export_eval_auditum(...)``       — export an encounter plus its additive evaluation
+  and relation overlays as a verified portable ``.auditum`` archive
 - ``find_by_hash(...)``              — recurrence/dedupe lookup by audio content hash
 - ``verify_store(...)``              — integrity report; absence is information
 
@@ -34,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 import time
 from typing import Any
@@ -59,6 +64,15 @@ def open_store(root: str | None = None):
     return _akousma().AkousmataStore(root) if root else _akousma().AkousmataStore()
 
 
+def _effective(store, record: dict[str, Any]) -> dict[str, Any]:
+    """Return the overlay-folded effective view when supported, leaving canonical storage untouched."""
+    if hasattr(store, "effective_record") and "akousma_id" in record:
+        eff = store.effective_record(record["akousma_id"])
+        if eff is not None:
+            return eff
+    return record
+
+
 def load_akousmata(
     *,
     originating_app: str | None = None,
@@ -73,12 +87,14 @@ def load_akousmata(
 ) -> list[dict[str, Any]]:
     """Query records from the shared store for a batch run. The tag/text/
     since/until filters require py-akousma >= 0.2 and are ignored (with the
-    base filters still applied) on older stores."""
+    base filters still applied) on older stores. When py-akousma >= 0.12 is
+    available, returned records reflect append-only overlays via
+    ``effective_record()`` while canonical stored records remain immutable."""
     owns = store is None
     store = store or open_store()
     try:
         try:
-            return store.query(
+            records = store.query(
                 originating_app=originating_app,
                 source_type=source_type,
                 origin=origin,
@@ -90,12 +106,13 @@ def load_akousmata(
             )
         except TypeError:
             # pre-v0.2 store: fall back to the base filters
-            return store.query(
+            records = store.query(
                 originating_app=originating_app,
                 source_type=source_type,
                 origin=origin,
                 limit=limit,
             )
+        return [_effective(store, r) for r in records]
     finally:
         if owns:
             store.close()
@@ -291,55 +308,151 @@ def ancestry(akousma_id: str, *, store=None) -> list[str]:
 
 
 def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[str, Any]:
-    """Stamp evaluation results onto the shared record as ``extensions["algophony.eval"]``."""
+    """Append evaluation results as a non-destructive ``evaluation`` overlay
+    surfaced under ``effective_record()["extensions"]["algophony.eval"]``.
+
+    Never rewrites the canonical stored record. Requires py-akousma >= 0.12
+    with ``append_overlay`` / ``effective_record``.
+    """
     owns = store is None
     store = store or open_store()
     try:
-        record = store.get(akousma_id)
-        if record is None:
+        if not hasattr(store, "append_overlay") or not hasattr(store, "effective_record"):
+            raise AkousmataUnavailable(
+                "py-akousma >= 0.12 (with append_overlay) is required for non-destructive evaluation overlays"
+            )
+        if store.get(akousma_id) is None:
             raise KeyError(f"akousma not found: {akousma_id}")
-        record.setdefault("extensions", {})["algophony.eval"] = {
+        stamped = {
             **payload,
             "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        store.put(record)
-        return record
+        store.append_overlay(
+            akousma_id,
+            kind="evaluation",
+            payload={"namespace": "algophony.eval", "value": stamped},
+            actor="algophony",
+        )
+        effective = store.effective_record(akousma_id)
+        if effective is None:  # pragma: no cover - defensive
+            raise KeyError(f"akousma not found: {akousma_id}")
+        return effective
     finally:
         if owns:
             store.close()
 
 
 def related(akousma_id: str, rel_type: str | None = None, *, store=None) -> list[dict[str, str]]:
-    """Typed kinship links (spec v1.1 relations) around a record, both
-    directions. Empty on pre-v0.2 stores."""
+    """Typed kinship links (spec v1.1 relations + append-only relation overlays)
+    around a record, both directions. Empty on pre-v0.2 stores."""
     owns = store is None
     store = store or open_store()
     try:
         if not hasattr(store, "related"):
             return []
-        return store.related(akousma_id, rel_type)
+        edges = list(store.related(akousma_id, rel_type))
+        if hasattr(store, "effective_record"):
+            eff = store.effective_record(akousma_id)
+            if eff is not None:
+                seen = {(e["type"], e["akousma_id"], e["direction"]) for e in edges}
+                for rel in (eff.get("lineage") or {}).get("relations") or []:
+                    rtype = rel.get("type")
+                    target = rel.get("target_akousma_id")
+                    if not rtype or not target:
+                        continue
+                    if rel_type is not None and rtype != rel_type:
+                        continue
+                    key = (rtype, target, "outgoing")
+                    if key not in seen:
+                        seen.add(key)
+                        edges.append({"type": rtype, "akousma_id": target, "direction": "outgoing"})
+        return edges
     finally:
         if owns:
             store.close()
 
 
-def add_relation(akousma_id: str, rel_type: str, target_akousma_id: str, note: str | None = None, *, store=None) -> dict[str, Any]:
-    """Add a typed kinship link to a record (e.g. ``compares_with`` between the
-    members of an evaluation batch). Requires py-akousma >= 0.2."""
+def add_relation(
+    akousma_id: str,
+    rel_type: str,
+    target_akousma_id: str,
+    note: str | None = None,
+    *,
+    store=None,
+) -> dict[str, Any]:
+    """Append a typed kinship link as a non-destructive ``relation`` overlay
+    (e.g. ``compares_with`` between the members of an evaluation batch).
+
+    Idempotent against ``store.effective_record(akousma_id)`` and never
+    rewrites the canonical stored record. Requires py-akousma >= 0.12.
+    """
     lib = _akousma()
     if not hasattr(lib, "relation"):
         raise AkousmataUnavailable("py-akousma >= 0.2 is required for typed relations")
     owns = store is None
     store = store or open_store()
     try:
-        record = store.get(akousma_id)
-        if record is None:
+        if not hasattr(store, "append_overlay") or not hasattr(store, "effective_record"):
+            raise AkousmataUnavailable(
+                "py-akousma >= 0.12 (with append_overlay) is required for non-destructive relation overlays"
+            )
+        if store.get(akousma_id) is None:
             raise KeyError(f"akousma not found: {akousma_id}")
-        relations = record.setdefault("lineage", {}).setdefault("relations", [])
-        if not any(rel.get("target_akousma_id") == target_akousma_id and rel.get("type") == rel_type for rel in relations):
-            relations.append(lib.relation(rel_type, target_akousma_id, note))
-            store.put(record)
-        return record
+        effective = store.effective_record(akousma_id)
+        if effective is None:  # pragma: no cover - defensive
+            raise KeyError(f"akousma not found: {akousma_id}")
+        relations = (effective.get("lineage") or {}).get("relations") or []
+        if not any(
+            rel.get("target_akousma_id") == target_akousma_id and rel.get("type") == rel_type
+            for rel in relations
+        ):
+            rel_obj = lib.relation(rel_type, target_akousma_id, note)
+            store.append_overlay(
+                akousma_id,
+                kind="relation",
+                payload={"relation": rel_obj},
+                actor="algophony",
+            )
+            effective = store.effective_record(akousma_id)
+            if effective is None:  # pragma: no cover - defensive
+                raise KeyError(f"akousma not found: {akousma_id}")
+        return effective
+    finally:
+        if owns:
+            store.close()
+
+
+def export_eval_auditum(
+    akousma_id: str,
+    output_path: str | Path | None = None,
+    *,
+    store=None,
+    target_projection: str = "full",
+    include_audio: bool = False,
+    **kwargs: Any,
+) -> Path | bytes:
+    """Export an akousma encounter and its additive evaluation/relation
+    overlays as a verified portable ``.auditum`` archive.
+
+    Returns ``Path(output_path)`` when ``output_path`` is provided, or packed
+    ``.auditum`` bytes otherwise. Requires py-akousma >= 0.12.
+    """
+    owns = store is None
+    store = store or open_store()
+    try:
+        if not hasattr(store, "export_record_as_auditum"):
+            raise AkousmataUnavailable(
+                "py-akousma >= 0.12 (with export_record_as_auditum) is required for Auditum export"
+            )
+        if store.get(akousma_id) is None:
+            raise KeyError(f"akousma not found: {akousma_id}")
+        return store.export_record_as_auditum(
+            akousma_id,
+            output_path=output_path,
+            target_projection=target_projection,
+            include_audio=include_audio,
+            **kwargs,
+        )
     finally:
         if owns:
             store.close()
@@ -352,8 +465,13 @@ def find_by_hash(content_hash: str, *, store=None) -> list[dict[str, Any]]:
     store = store or open_store()
     try:
         if hasattr(store, "find_by_hash"):
-            return store.find_by_hash(content_hash)
-        return [r for r in store.query(limit=1000) if (r.get("audio") or {}).get("content_hash") == content_hash]
+            records = store.find_by_hash(content_hash)
+        else:
+            records = [
+                r for r in store.query(limit=1000)
+                if (r.get("audio") or {}).get("content_hash") == content_hash
+            ]
+        return [_effective(store, r) for r in records]
     finally:
         if owns:
             store.close()
@@ -399,7 +517,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.show:
             with open_store() as store:
-                record = store.get(args.show)
+                record = (
+                    store.effective_record(args.show)
+                    if hasattr(store, "effective_record")
+                    else store.get(args.show)
+                )
             if record is None:
                 print(f"not found: {args.show}", file=sys.stderr)
                 return 1
