@@ -19,7 +19,7 @@ def create_runner(
     if b == "mock":
         return MockAudioRunner(archetype=model or "faithful_expert", **kwargs)
     if b == "gemini":
-        return GeminiAudioRunner(model=model or "gemini-2.5-flash", **kwargs)
+        return GeminiAudioRunner(model=model or "gemini-3.8-flash", **kwargs)
     if b == "openai":
         return OpenAIAudioRunner(model=model or "gpt-audio-1.5", **kwargs)
     if b in {"hf", "hf_audio_llm", "open"}:

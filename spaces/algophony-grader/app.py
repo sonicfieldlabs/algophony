@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 import gradio as gr
 import pandas as pd
-
+from fastapi import FastAPI, HTTPException, Request, Response
 from grader import GraderError, SealedGrader, SealedGraderConfig
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 # Fallback illustrative schema preview when no live leaderboard JSON is mounted
 _FALLBACK_PREVIEW_LEADERBOARD: dict[str, Any] = {
@@ -128,7 +131,7 @@ _FALLBACK_PREVIEW_LEADERBOARD: dict[str, Any] = {
 def load_leaderboard_payload() -> dict[str, Any]:
     env_path = os.environ.get("LEADERBOARD_JSON_PATH", "").strip()
     candidates = [Path(env_path)] if env_path else []
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parent.parent.parent
     candidates.extend(
         [
             repo_root / "benchmark" / "exports" / "algophony-test-leaderboard.json",
@@ -163,6 +166,8 @@ def _track1_dataframe(lb: dict[str, Any]) -> pd.DataFrame:
                 "ALI": r.get("ALI"),
                 "EAI": r.get("EAI"),
                 "LGI": r.get("LGI"),
+                "C_pair": r.get("C_pair"),
+                "Provisional grounding": r.get("provisional_grounding"),
                 "BA": r.get("ba"),
                 "AUROC": r.get("auroc"),
                 "S_cal": r.get("s_cal"),
@@ -225,21 +230,24 @@ def _gap_dataframe(lb: dict[str, Any]) -> pd.DataFrame:
 def _grade_upload_ui(
     submission_file: Any,
     manifest_file: Any,
-    submitter_id: str,
     model_id: str,
     manifest_sha256: str,
+    request: gr.Request,
 ) -> tuple[str, dict[str, Any]]:
-    grader = _GRADER or _build_grader_or_none()
+    grader = _GRADER
     if grader is None:
         return (
-            "Sealed grader key (`SEALED_KEY_PATH`) is not mounted in this Space instance yet.",
+            "Sealed grading is currently unavailable.",
             {"status": "unconfigured"},
         )
     if submission_file is None:
         return "Please upload a `submission.jsonl` file.", {"status": "rejected"}
 
     sub_path = Path(submission_file if isinstance(submission_file, str) else submission_file.name)
-    raw_bytes = sub_path.read_bytes()
+    with sub_path.open("rb") as stream:
+        raw_bytes = stream.read(grader.config.max_submission_bytes + 1)
+    if len(raw_bytes) > grader.config.max_submission_bytes:
+        return "Submission too large.", {"status": "rejected"}
 
     resolved_model = (model_id or "").strip() or "submitted_model"
     resolved_sha = (manifest_sha256 or "").strip() or None
@@ -249,18 +257,26 @@ def _grade_upload_ui(
     if manifest_file is not None:
         mpath = Path(manifest_file if isinstance(manifest_file, str) else manifest_file.name)
         try:
-            mdata = json.loads(mpath.read_text(encoding="utf-8"))
-            resolved_model = mdata.get("model_id", resolved_model)
-            resolved_sha = resolved_sha or mdata.get("dataset_manifest_sha256")
-            provider_openness = mdata.get("provider_openness", provider_openness)
+            with mpath.open("rb") as stream:
+                manifest_bytes = stream.read(65537)
+            if len(manifest_bytes) > 65536:
+                raise ValueError("Manifest exceeds 64 KiB.")
+            mdata = json.loads(manifest_bytes)
+            if not isinstance(mdata, dict):
+                raise ValueError("Expected a manifest object.")
+            if "submission_sha256" in mdata and mdata["submission_sha256"] != hashlib.sha256(raw_bytes).hexdigest():
+                return "The submission does not match the run manifest.", {"status": "rejected"}
+            resolved_model = str(mdata.get("model_id") or resolved_model)
+            resolved_sha = resolved_sha or str(mdata.get("dataset_manifest_sha256") or "")
+            provider_openness = str(mdata.get("provider_openness") or provider_openness)
             apparatus = mdata.get("akouo_apparatus") or {}
-        except Exception as exc:
-            return f"Invalid run_manifest.json: {exc}", {"status": "rejected"}
+        except (ValueError, OSError):
+            return "Invalid run_manifest.json.", {"status": "rejected"}
 
     try:
         result = grader.grade_bytes(
             raw_bytes,
-            submitter_id=submitter_id or "anonymous",
+            submitter_id=_client_id(request),
             model_id=resolved_model,
             dataset_manifest_sha256=resolved_sha,
             provider_openness=provider_openness,
@@ -277,6 +293,8 @@ def _grade_upload_ui(
         f"- **Coverage**: `{result['coverage']:.3f}` | **Refusal Rate**: `{result['refusal_rate']:.3f}`\n"
         f"- **Submission SHA-256**: `{result['submission_sha256']}`"
     )
+    if result["provisional_grounding"]:
+        summary += "\n- Grounding is provisional (offline judge or shared reference cards)."
     return summary, result
 
 
@@ -284,7 +302,7 @@ def build_gradio_blocks() -> gr.Blocks:
     lb = load_leaderboard_payload()
     is_preview = bool(lb.get("is_illustrative_preview", True))
 
-    with gr.Blocks(title="The Algophony Test — Sealed Grader & Leaderboard", theme=gr.themes.Soft()) as demo:
+    with gr.Blocks(title="The Algophony Test — Sealed Grader & Leaderboard", analytics_enabled=False) as demo:
         gr.Markdown("# The Algophony Test — Acousmatic Turing Test & Epistemic Listening Benchmark")
         if is_preview:
             gr.Markdown(
@@ -323,7 +341,6 @@ def build_gradio_blocks() -> gr.Blocks:
                     sub_input = gr.File(label="submission.jsonl", file_types=[".jsonl"])
                     man_input = gr.File(label="run_manifest.json (optional)", file_types=[".json"])
                 with gr.Row():
-                    submitter_box = gr.Textbox(label="Submitter / Org ID", placeholder="e.g. sonicfieldlabs")
                     model_box = gr.Textbox(label="Model ID", placeholder="e.g. qwen2.5-omni-7b")
                     sha_box = gr.Textbox(label="Dataset Manifest SHA-256 (optional if in manifest)", placeholder="64-hex sha256")
                 grade_btn = gr.Button("Validate & Grade Sealed Submission", variant="primary")
@@ -331,7 +348,7 @@ def build_gradio_blocks() -> gr.Blocks:
                 result_json = gr.JSON(label="Aggregate Sealed Scorecard (Zero Per-Item Leakage)")
                 grade_btn.click(
                     fn=_grade_upload_ui,
-                    inputs=[sub_input, man_input, submitter_box, model_box, sha_box],
+                    inputs=[sub_input, man_input, model_box, sha_box],
                     outputs=[summary_md, result_json],
                 )
 
@@ -342,10 +359,12 @@ fastapi_app = FastAPI(title="The Algophony Test Sealed Grader API", version="0.1
 
 
 @fastapi_app.get("/api/health")
-def health() -> dict[str, Any]:
-    grader = _GRADER or _build_grader_or_none()
+def health(response: Response) -> dict[str, Any]:
+    grader = _GRADER
+    if grader is None:
+        response.status_code = 503
     return {
-        "status": "ok",
+        "status": "ok" if grader is not None else "unready",
         "sealed_grader_configured": grader is not None,
         "expected_primary_items": grader.expected_primary_count if grader is not None else None,
     }
@@ -356,30 +375,80 @@ def get_leaderboard() -> dict[str, Any]:
     return load_leaderboard_payload()
 
 
+def _client_id(request: Request | gr.Request) -> str:
+    # ASGI resolves trusted proxies. Never trust a client-provided header or form ID.
+    return request.client.host if request.client else "unknown"
+
+
+class _UploadTooLarge(MultiPartException):
+    pass
+
+
+class _SubmissionParser(MultiPartParser):
+    """Starlette limits form fields by default. Bound the file as it arrives, too."""
+
+    def __init__(self, request: Request, limit: int) -> None:
+        self.remaining = limit
+
+        async def bounded_stream():
+            # Cap multipart headers and metadata even without Content-Length.
+            left = limit + 65536
+            async for chunk in request.stream():
+                left -= len(chunk)
+                if left < 0:
+                    raise _UploadTooLarge("Request too large.")
+                yield chunk
+
+        super().__init__(request.headers, bounded_stream(), max_files=1, max_fields=4, max_part_size=8192)
+
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        if self._current_part.file is not None:
+            self.remaining -= end - start
+            if self.remaining < 0:
+                raise _UploadTooLarge("Submission too large.")
+        super().on_part_data(data, start, end)
+
+
 @fastapi_app.post("/api/grade")
-async def grade_submission_api(
-    submission: UploadFile = File(...),
-    submitter_id: str = Form("anonymous"),
-    model_id: str = Form("submitted_model"),
-    dataset_manifest_sha256: str = Form(""),
-) -> dict[str, Any]:
-    grader = _GRADER or _build_grader_or_none()
+async def grade_submission_api(request: Request) -> dict[str, Any]:
+    grader = _GRADER
     if grader is None:
-        raise HTTPException(status_code=503, detail="SEALED_KEY_PATH is not configured on this server.")
-    raw = await submission.read()
+        raise HTTPException(status_code=503, detail="Sealed grading is unavailable.")
+    limit = grader.config.max_submission_bytes
+    if not request.headers.get("content-type", "").startswith("multipart/form-data"):
+        raise HTTPException(status_code=415, detail="Multipart upload required.")
     try:
-        return grader.grade_bytes(
+        if int(request.headers.get("content-length", "0")) > limit + 65536:
+            raise _UploadTooLarge("Request too large.")
+        form = await _SubmissionParser(request, limit).parse()
+    except _UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=exc.message) from exc
+    except (MultiPartException, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid multipart upload.") from exc
+
+    try:
+        submission = form.get("submission")
+        if not isinstance(submission, UploadFile):
+            raise HTTPException(status_code=422, detail="Missing submission file.")
+        raw = await submission.read(limit + 1)
+        return await run_in_threadpool(
+            grader.grade_bytes,
             raw,
-            submitter_id=submitter_id,
-            model_id=model_id,
-            dataset_manifest_sha256=dataset_manifest_sha256 or None,
+            submitter_id=_client_id(request),
+            model_id=str(form.get("model_id", "submitted_model")),
+            dataset_manifest_sha256=str(form.get("dataset_manifest_sha256", "")) or None,
         )
     except GraderError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.to_public_dict()) from exc
+    finally:
+        await form.close()
 
 
 demo = build_gradio_blocks()
-app = gr.mount_gradio_app(fastapi_app, demo, path="/")
+app = gr.mount_gradio_app(
+    fastapi_app, demo, path="/",
+    max_file_size=_GRADER.config.max_submission_bytes if _GRADER else 1,
+)
 
 if __name__ == "__main__":
     import uvicorn

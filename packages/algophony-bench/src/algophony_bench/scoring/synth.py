@@ -13,6 +13,7 @@ from algophony_bench.contracts import (
     normalize_cohort,
     normalize_provider_openness,
 )
+from algophony_bench.scoring.common import matched_ids
 from algophony_bench.scoring.stats import (
     bradley_terry_elo,
     compute_auroc,
@@ -236,79 +237,22 @@ def _crossed_cluster_bootstrap_ci(
 
 
 def _derive_elo_matchups(
-    recs: Sequence[HumanResponseRecord],
     ref_map: Mapping[str, ReferenceItem],
-    pairwise_votes: Sequence[Mapping[str, Any]] | None = None,
+    pairwise_votes: Sequence[Mapping[str, Any]] | None,
 ) -> list[tuple[str, str, float, float]]:
-    """Build Bradley-Terry matchups either from explicit 2AFC votes or matched-pair ratings."""
-    if pairwise_votes:
-        matchups: list[tuple[str, str, float, float]] = []
-        for v in pairwise_votes:
-            if not isinstance(v, Mapping):
-                continue
-            a_id = str(v.get("clip_a_id") or "")
-            b_id = str(v.get("clip_b_id") or "")
-            if not a_id or not b_id:
-                continue
-            winner = str(v.get("chosen_real_id") or v.get("chosen_item_id") or "")
-            ref_a = ref_map.get(a_id)
-            ref_b = ref_map.get(b_id)
-            if ref_a is None or ref_b is None:
-                continue
-            p_a = "REAL" if ref_a.source_class == "real" else (ref_a.generator_id or "unknown")
-            p_b = "REAL" if ref_b.source_class == "real" else (ref_b.generator_id or "unknown")
-            if winner == a_id:
-                matchups.append((p_a, p_b, 1.0, 0.0))
-            elif winner == b_id:
-                matchups.append((p_a, p_b, 0.0, 1.0))
-            else:
-                matchups.append((p_a, p_b, 0.5, 0.5))
-        return matchups
-
-    # Derive matchups from matched pairs using per-clip mean authenticity rating
-    # Lower rating (closer to 1 = Definitely Real) wins realism comparison!
-    clip_means: dict[str, float] = {}
-    by_clip: dict[str, list[int]] = defaultdict(list)
-    for r in recs:
-        by_clip[r.item_id].append(r.authenticity_rating)
-    for cid, vals in by_clip.items():
-        clip_means[cid] = float(np.mean(vals))
-
-    by_pair: dict[str, list[tuple[str, float]]] = defaultdict(list)
-    for cid, mean_r in clip_means.items():
-        ref = ref_map.get(cid)
-        if ref is None or not ref.matched_pair_id:
-            continue
-        player = "REAL" if ref.source_class == "real" else (ref.generator_id or "unknown")
-        by_pair[ref.matched_pair_id].append((player, mean_r))
-
+    """Only genuine 2AFC votes count. Single-stimulus ratings carry no Elo evidence."""
     matchups = []
-    for entries in by_pair.values():
-        for i in range(len(entries)):
-            for j in range(i + 1, len(entries)):
-                pa, ma = entries[i]
-                pb, mb = entries[j]
-                if pa == pb:
-                    continue
-                if ma < mb:
-                    matchups.append((pa, pb, 1.0, 0.0))
-                elif mb < ma:
-                    matchups.append((pa, pb, 0.0, 1.0))
-                else:
-                    matchups.append((pa, pb, 0.5, 0.5))
-
-    # Fallback if no matched_pair_id metadata: compare every generator clip against mean real rating
-    if not matchups:
-        real_vals = [clip_means[cid] for cid in clip_means if ref_map[cid].source_class == "real"]
-        if real_vals:
-            for cid, m_val in clip_means.items():
-                ref = ref_map[cid]
-                if ref.source_class != "synthetic":
-                    continue
-                gen_id = ref.generator_id or "unknown"
-                wins_gen = sum(1.0 for rv in real_vals if m_val < rv) + 0.5 * sum(1.0 for rv in real_vals if m_val == rv)
-                wins_real = len(real_vals) - wins_gen
-                matchups.append((gen_id, "REAL", wins_gen, wins_real))
+    for vote in pairwise_votes or ():
+        a = ref_map.get(vote.get("clip_a_id"))
+        b = ref_map.get(vote.get("clip_b_id"))
+        if not a or not b or not a.is_primary_binary or not b.is_primary_binary:
+            continue
+        pa = "REAL" if a.source_class == "real" else (a.generator_id or "unknown_generator")
+        pb = "REAL" if b.source_class == "real" else (b.generator_id or "unknown_generator")
+        winner = vote.get("chosen_real_id") or vote.get("chosen_item_id")
+        if pa == pb or winner not in (a.item_id, b.item_id):
+            continue
+        matchups.append((pa, pb, float(winner == a.item_id), float(winner == b.item_id)))
     return matchups
 
 
@@ -363,7 +307,7 @@ def score_track2_synth(
         cohort_alpha = krippendorff_alpha(units_all, level="interval")
 
         # Bradley-Terry / Elo anchored to REAL = 1500
-        elo_matchups = _derive_elo_matchups(c_recs, ref_map, pairwise_votes=pairwise_votes if cohort_name == "all" else None)
+        elo_matchups = _derive_elo_matchups(ref_map, pairwise_votes) if cohort_name == "all" else []
         elo_table = bradley_terry_elo(elo_matchups, anchor_id="REAL", anchor_rating=1500.0) if elo_matchups else {}
 
         cohort_summaries[cohort_name] = {
@@ -375,13 +319,19 @@ def score_track2_synth(
         }
 
         for gen_id, g_recs in sorted(by_gen.items()):
-            pt = _compute_generator_point_metrics(g_recs, real_recs)
+            real_ids, synth_ids = matched_ids(
+                [r.item_id for r in real_recs], [r.item_id for r in g_recs], ref_map
+            )
+            real_set, synth_set = set(real_ids), set(synth_ids)
+            matched_real = [r for r in real_recs if r.item_id in real_set]
+            g_recs = [r for r in g_recs if r.item_id in synth_set]
+            pt = _compute_generator_point_metrics(g_recs, matched_real)
             if pt is None:
                 continue
-            cis = _crossed_cluster_bootstrap_ci(g_recs, real_recs, n_bootstrap=n_bootstrap, seed=seed)
+            cis = _crossed_cluster_bootstrap_ci(g_recs, matched_real, n_bootstrap=n_bootstrap, seed=seed)
 
             units_g: dict[str, list[int]] = defaultdict(list)
-            for r in g_recs + real_recs:
+            for r in g_recs + matched_real:
                 units_g[r.item_id].append(r.authenticity_rating)
             g_alpha = krippendorff_alpha(units_g, level="interval")
 

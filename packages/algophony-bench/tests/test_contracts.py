@@ -66,7 +66,7 @@ def test_submission_and_human_schema_validation() -> None:
     good_human = {
         "response_id": "r1",
         "session_id": "s1",
-        "rater_id_hash": "h1",
+        "rater_id_hash": "hashed-01",
         "item_id": "alg_v1_eval_0001",
         "submitted_at": "2026-12-27T00:00:00Z",
         "cohort": "field_recordist",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from typing import Any
 
 import numpy as np
@@ -45,6 +46,8 @@ class AudioProbeRunner(BaseAudioRunner):
         local_files_only: bool = False,
         local_model_path: str | None = None,
         temperature: float = 1.0,
+        token: str | None = None,
+        revision: str | None = None,
     ) -> None:
         spec = resolve_model_spec(model)
         if spec.backend != "probes":
@@ -57,6 +60,8 @@ class AudioProbeRunner(BaseAudioRunner):
         self.linear_weights = linear_weights
         self.linear_bias = linear_bias
         self.local_files_only = local_files_only
+        self._token = token or os.environ.get("HF_TOKEN")
+        self.revision = revision or spec.revision
         self.local_model_path = local_model_path
         self.temperature = max(1e-4, float(temperature))
         self._clap_model: Any = None
@@ -67,6 +72,7 @@ class AudioProbeRunner(BaseAudioRunner):
 
     def akouo_apparatus(self) -> dict[str, Any]:
         app = self.spec.akouo_apparatus()
+        app["revision"] = self.revision
         app["probe_mode"] = "dev_linear_probe" if self.linear_weights is not None else "zero_shot"
         return app
 
@@ -151,8 +157,12 @@ class AudioProbeRunner(BaseAudioRunner):
                 "CLAP/BioLingual probe requires `transformers` (`pip install \"algophony-bench[hf,probes]\"`)."
             ) from exc
         src = self.local_model_path or self.spec.hf_or_api_id
-        self._clap_processor = ClapProcessor.from_pretrained(src, local_files_only=self.local_files_only)
-        self._clap_model = ClapModel.from_pretrained(src, local_files_only=self.local_files_only)
+        self._clap_processor = ClapProcessor.from_pretrained(
+            src, local_files_only=self.local_files_only, token=self._token, revision=self.revision
+        )
+        self._clap_model = ClapModel.from_pretrained(
+            src, local_files_only=self.local_files_only, token=self._token, revision=self.revision
+        )
         self._clap_model.eval()
         return self._clap_model, self._clap_processor
 
@@ -217,6 +227,8 @@ class AudioProbeRunner(BaseAudioRunner):
 
                 onnx_path = hf_hub_download(
                     repo_id=self.spec.hf_or_api_id,
+                    token=self._token,
+                    revision=self.revision,
                     filename="birdnet.onnx",
                     local_files_only=self.local_files_only,
                 )
@@ -282,6 +294,8 @@ class AudioProbeRunner(BaseAudioRunner):
 
                 onnx_path = hf_hub_download(
                     repo_id=self.spec.hf_or_api_id,
+                    token=self._token,
+                    revision=self.revision,
                     filename="model.onnx",
                     local_files_only=self.local_files_only,
                 )
@@ -335,9 +349,6 @@ class AudioProbeRunner(BaseAudioRunner):
 
         p_syn, sources, note = cached
 
-        # Avoid exact 0.50 tie
-        if math.isclose(p_syn, 0.5, abs_tol=1e-6):
-            p_syn = 0.501
         verdict = "SYNTHETIC_SOUNDSCAPE" if p_syn > 0.5 else "REAL_FIELD_RECORDING"
 
         phase_a = {
@@ -350,7 +361,7 @@ class AudioProbeRunner(BaseAudioRunner):
 
         phase_b = {
             "verdict": verdict,
-            "p_synthetic": round(p_syn, 6),
+            "p_synthetic": p_syn,
             "supporting_cues": [
                 {
                     "cue": f"Embedding probe similarity score ({p_syn:.3f}) for {self.model_name}: {note}",

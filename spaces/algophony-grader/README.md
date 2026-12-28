@@ -1,15 +1,15 @@
 ---
 title: The Algophony Test — Sealed Grader & Leaderboard
 emoji: 🎧
-colorFrom: slate
-colorTo: emerald
+colorFrom: blue
+colorTo: indigo
 sdk: gradio
-sdk_version: 5.9.0
+sdk_version: 5.50.0
 python_version: "3.12"
 app_file: app.py
 pinned: false
 license: mit
-short_description: Dual-track Acousmatic Turing Test leaderboard and sealed Track 1 submission grader.
+short_description: Dual-track leaderboard and sealed Track 1 grader.
 ---
 
 # The Algophony Test — Sealed Submission Grader & Leaderboard Space
@@ -25,9 +25,24 @@ Official Hugging Face Space (`sonicfieldlabs/algophony-grader`) hosting:
 
 | Variable | Required | Description |
 |---|---|---|
-| `SEALED_KEY_PATH` | Yes (for grading) | Server-side path to sealed `key_eval_public.jsonl` (never exposed to users). |
-| `EXPECTED_MANIFEST_SHA256` | Recommended | Expected SHA-256 of the official split `manifest.json` to bind submissions to an immutable audio snapshot. |
+| `SEALED_KEY_HF_REPO` and `SEALED_KEY_HF_FILENAME` | Hub option | Private dataset repository and JSONL filename. |
+| `HF_TOKEN` and `SEALED_KEY_SHA256` | Required for Hub | Store a fine-grained read-only token and the independently verified 64-hex file digest as Space secrets. |
+| `SEALED_KEY_JSON` | Inline option | Small JSON array or JSONL key held in a Space secret. |
+| `SEALED_KEY_PATH` | Local option | Private path to the JSONL key outside all public and upload directories. |
+| `EXPECTED_MANIFEST_SHA256` | Recommended | Expected SHA-256 of the official split `manifest.jsonl` to bind submissions to an immutable audio snapshot. |
 | `LEADERBOARD_JSON_PATH` | Optional | Path to published `algophony-test-leaderboard.json` (falls back to built-in illustrative schema preview banner if unset). |
 | `GRADER_AUDIT_LOG_PATH` | Optional | Path to append-only JSONL audit log (default: `./audit_logs/grader_audit.jsonl`). |
-| `GRADER_RATE_LIMIT_PER_HOUR` | Optional | Max grading submissions per submitter per hour (default: `5`). |
+| `GRADER_RATE_LIMIT_PER_HOUR` | Optional | Max grading submissions per server-observed client host per hour (default: `5`). |
 | `GRADER_MAX_SUBMISSION_MB` | Optional | Maximum upload size in MB (default: `25`). |
+
+Configure exactly one key source. A missing, malformed or unverifiable key keeps
+`/api/health` and grading at HTTP 503. Restart the Space after changing secrets.
+The optional digest also checks local and inline keys against their exact bytes.
+
+Use a single worker for in-memory rate limits. The server uses the client host
+provided by ASGI. Configure trusted proxy addresses at deployment if needed.
+The grader rejects repeated submission SHA-256 values with HTTP 409. A SQLite
+index beside the audit log preserves uniqueness across workers and restarts
+on persistent storage. Disabling the log makes the index process-local.
+Keep this directory private. Grading reports aggregate, provisional offline
+grounding and pair concordance. No public response includes the key.

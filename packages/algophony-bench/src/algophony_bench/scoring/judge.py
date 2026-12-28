@@ -159,7 +159,7 @@ class OfflineDeterministicJudge:
 
             for cue in cues:
                 cue_lower = cue.cue.lower()
-                cue_tokens = tokenize_acoustic(cue_lower)
+                cue_tokens = set(tokenize_acoustic(cue_lower))
 
                 # Hard fail: acoustic contradiction guardrail or forbidden distractor
                 if check_acoustic_contradictions(cue_lower, ref_card.acoustic_guardrails):
@@ -175,7 +175,7 @@ class OfflineDeterministicJudge:
                     rc_tokens = tokenize_acoustic(
                         " ".join([ref_cue.cue, *ref_cue.keywords])
                     )
-                    overlap = len(cue_tokens & rc_tokens)
+                    overlap = len(cue_tokens.intersection(rc_tokens))
                     if overlap >= 2:
                         best_cue_score = 1.0
                         break
@@ -198,7 +198,7 @@ class OfflineDeterministicJudge:
                     )
                     if invents_synth_tell and not has_verified_tell:
                         best_cue_score = 0.0
-                    elif ref_source_tokens and (cue_tokens & ref_source_tokens):
+                    elif ref_source_tokens and (cue_tokens.intersection(ref_source_tokens)):
                         best_cue_score = 0.85
                     elif not ref_card.verified_cues and not ref_card.verified_sources:
                         # Minimal reference card with no scene card populated
@@ -479,9 +479,11 @@ def verify_judge_calibration(
     kappa_threshold: float = 0.70,
 ) -> dict[str, Any]:
     """Verify Stage 2 LLM judge calibration against expert human annotations."""
-    if len(judge_binary_decisions) != len(human_binary_decisions) or not judge_binary_decisions:
+    if len(judge_binary_decisions) != len(human_binary_decisions) or len(judge_binary_decisions) == 0:
         raise ValueError("judge_binary_decisions and human_binary_decisions must be non-empty and equal length")
 
+    if any(v not in (0, 1) for seq in (judge_binary_decisions, human_binary_decisions) for v in seq):
+        raise ValueError("Calibration requires binary decisions (0 or 1).")
     kappa = cohens_kappa(judge_binary_decisions, human_binary_decisions)
     units = {
         idx: [int(j), int(h)]
@@ -493,7 +495,10 @@ def verify_judge_calibration(
     ) / float(len(judge_binary_decisions))
 
     passes = (
-        (alpha is not None and alpha >= alpha_threshold)
+        len(judge_binary_decisions) >= 10
+        and len(set(judge_binary_decisions)) >= 2
+        and len(set(human_binary_decisions)) >= 2
+        and (alpha is not None and alpha >= alpha_threshold)
         and (kappa is not None and kappa >= kappa_threshold)
     )
     return {
@@ -504,4 +509,5 @@ def verify_judge_calibration(
         "alpha_threshold": alpha_threshold,
         "kappa_threshold": kappa_threshold,
         "passes_calibration": passes,
+        "passed": passes,
     }

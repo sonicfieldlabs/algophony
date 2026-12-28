@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from algophony_bench.contracts import (
-    PhaseAResponse,
-    PhaseBResponse,
     SubmissionMeta,
     SubmissionRecord,
     read_jsonl,
@@ -20,7 +18,6 @@ from algophony_bench.contracts import (
 )
 from algophony_bench.dataset import EvaluationClip, sha256_file
 from algophony_bench.prompts import (
-    PHASE_A_SYSTEM_PROMPT,
     PHASE_A_USER_PROMPT,
     PHASE_B_SYSTEM_PROMPT,
     build_compact_single_pass_prompt,
@@ -28,6 +25,7 @@ from algophony_bench.prompts import (
     extract_json_object,
     normalize_phase_a,
     normalize_phase_b,
+    phase_a_system_prompt,
     prompt_template_sha256,
 )
 
@@ -65,16 +63,18 @@ class BaseAudioRunner(abc.ABC):
         clip: EvaluationClip,
         *,
         compact: bool = False,
+        variant: str = "v0_canonical",
         order_flipped: bool = False,
     ) -> SubmissionRecord:
         """Run canonical two-phase anti-priming listening (or compact single-pass) on one clip."""
         t0 = time.perf_counter()
+        system = phase_a_system_prompt(variant)
 
         if compact:
-            variant = "compact_flipped_v1" if order_flipped else "compact_single_pass_v1"
+            variant = f"compact_{variant}"
             raw = self.generate_text(
                 clip,
-                system_prompt=PHASE_A_SYSTEM_PROMPT + " " + PHASE_B_SYSTEM_PROMPT,
+                system_prompt=system + " " + PHASE_B_SYSTEM_PROMPT,
                 user_prompt=build_compact_single_pass_prompt(order_flipped=order_flipped),
                 phase="compact",
                 order_flipped=order_flipped,
@@ -102,10 +102,9 @@ class BaseAudioRunner(abc.ABC):
             )
 
         # Canonical two-phase anti-priming protocol
-        variant = "two_phase_flipped_v1" if order_flipped else "two_phase_standard_v1"
         raw_a = self.generate_text(
             clip,
-            system_prompt=PHASE_A_SYSTEM_PROMPT,
+            system_prompt=system,
             user_prompt=PHASE_A_USER_PROMPT,
             phase="phase_a",
             order_flipped=False,
@@ -162,12 +161,15 @@ def run_evaluation(
     out_path: str | Path,
     *,
     compact: bool = False,
+    variant: str = "v0_canonical",
     resume: bool = True,
     flip_fraction: float = 0.20,
     dataset_manifest_meta: dict[str, Any] | None = None,
     manifest_out_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run evaluation over clips with append-only JSONL --resume and 20% order-flip bias audit."""
+    variant_name = f"compact_{variant}" if compact else variant
+    template_sha = prompt_template_sha256(variant, compact=compact)
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     started_at = datetime.now(timezone.utc).isoformat()
@@ -177,6 +179,13 @@ def run_evaluation(
     if resume and out_file.exists():
         existing_records = read_jsonl(out_file)
         for row in existing_records:
+            existing_variant = row.get("meta", {}).get("prompt_variant")
+            if existing_variant in {"two_phase_standard_v1", "two_phase_flipped_v1"}:
+                existing_variant = "v0_canonical"
+            elif existing_variant in {"compact_single_pass_v1", "compact_flipped_v1"}:
+                existing_variant = "compact_v0_canonical"
+            if existing_variant != variant_name:
+                raise ValueError("Cannot resume with a different prompt variant.")
             cid = str(row.get("item_id", ""))
             flipped = bool((row.get("meta") or {}).get("order_flipped", False))
             if cid:
@@ -190,14 +199,14 @@ def run_evaluation(
     for clip in clips:
         # Primary standard pass
         if (clip.item_id, False) not in completed:
-            rec = runner.evaluate_clip(clip, compact=compact, order_flipped=False)
+            rec = runner.evaluate_clip(clip, compact=compact, variant=variant, order_flipped=False)
             write_jsonl(out_file, [rec.to_dict()], append=True)
             completed.add((clip.item_id, False))
             newly_written += 1
 
         # Optional 20% order/framing flip probe
         if clip.item_id in flip_ids and (clip.item_id, True) not in completed:
-            frec = runner.evaluate_clip(clip, compact=compact, order_flipped=True)
+            frec = runner.evaluate_clip(clip, compact=compact, variant=variant, order_flipped=True)
             write_jsonl(out_file, [frec.to_dict()], append=True)
             completed.add((clip.item_id, True))
             newly_written += 1
@@ -239,7 +248,6 @@ def run_evaluation(
             if pv != fv:
                 flip_changes += 1
 
-    variant_name = "compact_single_pass_v1" if compact else "two_phase_standard_v1"
     run_manifest = {
         "schema_version": "1.0.0",
         "model_id": runner.model_id,
@@ -248,7 +256,7 @@ def run_evaluation(
         "provider_openness": runner.provider_openness,
         "akouo_apparatus": runner.akouo_apparatus(),
         "prompt_variant": variant_name,
-        "prompt_template_sha256": prompt_template_sha256(variant_name),
+        "prompt_template_sha256": template_sha,
         "dataset_manifest_sha256": (dataset_manifest_meta or {}).get("manifest_sha256"),
         "dataset_split": (dataset_manifest_meta or {}).get("split"),
         "submission_path": str(out_file),

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +13,12 @@ _SPACE_DIR = Path(__file__).resolve().parent
 if str(_SPACE_DIR) not in sys.path:
     sys.path.insert(0, str(_SPACE_DIR))
 
-from grader import ALLOWED_PUBLIC_RESULT_KEYS, GraderError, SealedGrader, SealedGraderConfig  # noqa: E402
+from grader import (  # noqa: E402
+    ALLOWED_PUBLIC_RESULT_KEYS,
+    GraderError,
+    SealedGrader,
+    SealedGraderConfig,
+)
 
 
 def _write_sealed_key(path: Path) -> list[dict]:
@@ -192,19 +197,20 @@ def test_sealed_grader_enforces_rate_limit(tmp_path: Path) -> None:
     payload = _make_submission_bytes(items)
 
     grader.grade_bytes(payload, submitter_id="prober")
-    grader.grade_bytes(payload, submitter_id="prober")
+    with pytest.raises(GraderError, match="already graded"):
+        grader.grade_bytes(payload, submitter_id="prober")
     with pytest.raises(GraderError) as exc_info:
         grader.grade_bytes(payload, submitter_id="prober")
     assert exc_info.value.code == "rate_limited"
     assert exc_info.value.status_code == 429
 
     # Different submitter is not blocked
-    res_other = grader.grade_bytes(payload, submitter_id="honest-lab")
+    res_other = grader.grade_bytes(payload + b"\n", submitter_id="honest-lab")
     assert res_other["status"] == "graded"
 
     # Advancing clock past window resets rate limit
     now[0] += 3601.0
-    res_again = grader.grade_bytes(payload, submitter_id="prober")
+    res_again = grader.grade_bytes(payload + b"\n\n", submitter_id="prober")
     assert res_again["status"] == "graded"
 
 
@@ -244,3 +250,137 @@ def test_sealed_grader_rejects_unknown_duplicate_schema_and_oversized(tmp_path: 
         grader.grade_bytes(b"x" * 60_000)
     assert e4.value.code == "submission_too_large"
     assert e4.value.status_code == 413
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in ("SEALED_KEY_HF_REPO", "SEALED_KEY_HF_FILENAME", "SEALED_KEY_SHA256",
+                 "SEALED_KEY_PATH", "SEALED_KEY_JSON", "EXPECTED_MANIFEST_SHA256", "HF_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GRADER_AUDIT_LOG_PATH", "")
+    monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "False")
+
+
+def test_hub_key_requires_sha_and_token_and_checks_exact_bytes(tmp_path, monkeypatch, clean_env):
+    import hashlib
+
+    import huggingface_hub
+
+    path = tmp_path / "key.jsonl"
+    _write_sealed_key(path)
+    monkeypatch.setenv("SEALED_KEY_HF_REPO", "lab/keys")
+    monkeypatch.setenv("SEALED_KEY_HF_FILENAME", "key.jsonl")
+    monkeypatch.setenv("HF_TOKEN", "read-only")
+    calls = []
+
+    def download(**kwargs):
+        calls.append(kwargs)
+        return str(path)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    with pytest.raises(GraderError):
+        SealedGraderConfig.from_env()
+    assert not calls
+    monkeypatch.setenv("SEALED_KEY_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
+    config = SealedGraderConfig.from_env()
+    assert calls == [dict(repo_id="lab/keys", filename="key.jsonl", repo_type="dataset", token="read-only")]
+    assert SealedGrader(config).expected_primary_count == 10
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(GraderError, match="integrity"):
+        SealedGrader(config)
+
+
+def test_local_and_inline_key_sources(tmp_path, monkeypatch, clean_env):
+    path = tmp_path / "key.jsonl"
+    items = _write_sealed_key(path)
+    monkeypatch.setenv("SEALED_KEY_PATH", str(path))
+    assert SealedGrader(SealedGraderConfig.from_env()).expected_primary_count == 10
+    monkeypatch.delenv("SEALED_KEY_PATH")
+    for secret in (json.dumps(items), path.read_text()):
+        monkeypatch.setenv("SEALED_KEY_JSON", secret)
+        config = SealedGraderConfig.from_env()
+        assert items[0]["item_id"] not in repr(config)
+        assert SealedGrader(config).expected_primary_count == 10
+
+
+def test_unique_submission_across_clients_and_grader_restarts(tmp_path):
+    path = tmp_path / "key.jsonl"
+    data = _make_submission_bytes(_write_sealed_key(path))
+    config = SealedGraderConfig(path, audit_log_path=tmp_path / "log.jsonl")
+    result = SealedGrader(config).grade_bytes(data, submitter_id="one")
+    assert result["C_pair"] == 1 and result["provisional_grounding"]
+    with pytest.raises(GraderError) as rejected:
+        SealedGrader(config).grade_bytes(data, submitter_id="two")
+    assert rejected.value.status_code == 409
+
+
+def test_health_unready_and_bounded_server_identity(tmp_path, monkeypatch, clean_env):
+    import app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(app, "_GRADER", None)
+    client = TestClient(app.app)
+    health = client.get("/api/health")
+    assert health.status_code == 503
+    assert health.json()["status"] == "unready" and not health.json()["sealed_grader_configured"]
+    assert client.post("/api/grade").status_code == 503
+
+    path = tmp_path / "key.jsonl"
+    data = _make_submission_bytes(_write_sealed_key(path))
+    grader = SealedGrader(SealedGraderConfig(path, rate_limit_max_requests=1, max_submission_bytes=len(data)))
+    monkeypatch.setattr(app, "_GRADER", grader)
+    assert client.get("/api/health").status_code == 200
+
+    def send(payload, identity):
+        return client.post(
+            "/api/grade", files={"submission": ("submission.jsonl", payload)},
+            headers={"x-forwarded-for": identity}, data={"submitter_id": identity},
+        )
+
+    assert send(data + b"x", "one").status_code == 413
+    assert send(data, "one").status_code == 200
+    assert send(data, "two").status_code == 429
+
+
+def test_stream_limit_stops_consuming_early():
+    import asyncio
+
+    import app
+    from starlette.requests import Request
+
+    chunks = iter([
+        b'--bound\r\nContent-Disposition: form-data; name="submission"; filename="s"\r\n\r\n',
+        b"x" * 100, b"not reached",
+    ])
+
+    async def receive():
+        return {"type": "http.request", "body": next(chunks), "more_body": True}
+
+    request = Request({"type": "http", "headers": [(b"content-type", b"multipart/form-data; boundary=bound")]}, receive)
+    with pytest.raises(app._UploadTooLarge):
+        asyncio.run(app._SubmissionParser(request, 20).parse())
+    assert next(chunks) == b"not reached"
+
+
+def test_gradio_uses_same_limit_identity_and_submission_hash(tmp_path, monkeypatch, clean_env):
+    from types import SimpleNamespace
+
+    import app
+
+    key = tmp_path / "key.jsonl"
+    data = _make_submission_bytes(_write_sealed_key(key))
+    manifest = tmp_path / "run.json"
+    path = tmp_path / "submission.jsonl"
+    grader = SealedGrader(SealedGraderConfig(key, max_submission_bytes=len(data), rate_limit_max_requests=1))
+    monkeypatch.setattr(app, "_GRADER", grader)
+    request = SimpleNamespace(client=SimpleNamespace(host="observer"))
+    path.write_bytes(data + b"x")
+    assert app._grade_upload_ui(str(path), None, "test", "", request)[1]["status"] == "rejected"
+    path.write_bytes(data)
+    manifest.write_text(json.dumps({"submission_sha256": "0" * 64}))
+    assert app._grade_upload_ui(str(path), str(manifest), "test", "", request)[1]["status"] == "rejected"
+    summary, result = app._grade_upload_ui(str(path), None, "test", "", request)
+    assert result["status"] == "graded" and "provisional" in summary
+    assert app._grade_upload_ui(str(path), None, "other", "", request)[1]["error_code"] == "rate_limited"
+    request.client.host = "different-observer"
+    assert app._grade_upload_ui(str(path), None, "other", "", request)[1]["error_code"] == "duplicate_submission"

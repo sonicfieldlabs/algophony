@@ -1,4 +1,4 @@
-"""Google Gemini 2.5 Flash / Pro audio evaluation backend (google-genai SDK)."""
+"""Google Gemini audio evaluation backend (google-genai SDK)."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from algophony_bench.runners.base import BaseAudioRunner
 
 
 class GeminiAudioRunner(BaseAudioRunner):
-    """Native WAV audio evaluation runner via Google GenAI (`gemini-2.5-flash`, `gemini-2.5-pro`)."""
+    """Native WAV audio evaluation runner via Google GenAI (`gemini-3.8-flash`, `gemini-3.5-flash-lite`)."""
 
     def __init__(
         self,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.8-flash",
         *,
         api_key: str | None = None,
         max_retries: int = 4,

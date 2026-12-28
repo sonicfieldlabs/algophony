@@ -283,6 +283,38 @@ Matched synthetic prompts are compiled from Foundry's dual captions + DSP summar
 
 ---
 
+### 5.1 Pilot v0.1 calibration amendment
+
+Pilot results are for calibration only. Keep each combination of audio condition and prompt variant separate. The following comparisons leave the ALI, EAI and LGI weights unchanged.
+
+**Audio conditions.** Algophony-Native retains the within-clip dynamics of the standardized mono channel in §4.1. Algophony-Hard is a dynamics-matched ablation on the same ecological twins. Match short-term level variation and crest factor within each pair, keeping clip identity, split, bandwidth, duration and integrated loudness fixed. Record the processing settings and residual differences, then rerun Gates 0–2 separately for each condition. Compare the same model on the same pairs. A score drop on Hard measures sensitivity to the changed dynamics. It cannot establish which acoustic cue the listener used.
+
+Report `gate2_max_cross_class_sim` and `gate2_max_cross_split_sim` independently. The legacy `gate2_max_cross_sim` preserves the cross-class measure. Keep `gate2_passed` explicit, including `null` for an unevaluated gate. Any `allow_audit_fail_override` must remain visible and disqualifies the run from release.
+
+**Prompt comparison.** V0 (`v0_canonical`) assigns the Phase A role of acoustic ecologist and field-recording listener. V1 (`v1_neutral_analyst`) removes that documentary prior and asks an audio analyst to report audible evidence without assuming a production process. Keep the Phase A response schema, Phase B instructions, clip order and choice-order audit fixed. Save separate checkpoints and compare changes in verdict bias, coverage and pair concordance. The run manifest records `prompt_variant` and `prompt_template_sha256`. Both orders of the Phase B user template enter the hash with a fixed placeholder for each clip's transcript.
+
+**Matched-pair concordance.** For every primary real–synthetic comparison $(r,s)$ with the same nonempty `matched_pair_id`, let $v_{rs}=1$ when both primary predictions are valid and zero otherwise. For $N$ such comparisons report
+
+$$C_{\text{pair}} = \frac{1}{N}\sum_{(r,s)} v_{rs}
+\left(\mathbf{1}[p_s>p_r] + \tfrac12\mathbf{1}[p_s=p_r]\right).$$
+
+An invalid or missing prediction gives its comparison zero credit. Equal valid probabilities receive half credit for ranking. An exact $p_i=0.50$ still loses the individual binary decision. Report `C_pair` and `n_matched_pairs`, using `null` for concordance when $N=0$. Diagnostic controls and flipped probes never enter this denominator.
+
+For generator comparisons use real clips belonging to that generator's complete pairs in the cohort, including for bootstrap intervals and coupled gaps. Use the pooled real clips only if the slice has no matched counterparts. The human-rated primary pool defines the gap denominator. Missing, invalid and tied model decisions count as misses on synthetic clips and false alarms on real clips. Only observed pairwise votes support Elo. Leave `elo_rating` and `delta_elo` null without them.
+
+**Grounding disclosure.** The offline judge compares text to reference cards. It cannot independently verify the sound. A card shared between twins may describe an intended scene without confirming each audible event. Mark either case `provisional_grounding: true` on the model row and in the dataset summary. Report this limitation alongside LGI and the composites. For independent qualification, review each clip's card against the audio and calibrate the blinded judge panel against experts. Calibration requires at least ten paired binary decisions, both classes from each side, $\kappa\ge0.70$ and $\alpha\ge0.75$. Undefined agreement cannot pass.
+
+### 5.2 Roadmap for Phases 5–8
+
+| Phase | Planned work | Evidence for completion |
+| --- | --- | --- |
+| 5 | Freeze the pilot pairs and render Native and Hard. | Versioned manifests, SHA-256 checksums and separate shortcut audits. |
+| 6 | Run V0 and V1 on both conditions and review the reference cards. | Reproducible scorecards, pair counts, coverage and judge calibration. |
+| 7 | Collect blinded human ratings and optional pairwise votes. | Cohort counts, reliability, crossed intervals and matched human–machine gaps. |
+| 8 | Qualify the release candidate on the held-out split. | Passing gates without override, reviewed provenance, sealed grading and an explicit release decision. |
+
+---
+
 ## 6. External Researcher Quickstart
 
 ### 6.1 Install `algophony-bench`
@@ -292,7 +324,7 @@ Matched synthetic prompts are compiled from Foundry's dual captions + DSP summar
 pip install -e "packages/algophony-bench"
 
 # Optional extras by backend
-pip install -e "packages/algophony-bench[api]"     # Gemini 2.5 Flash/Pro, OpenAI gpt-audio-1.5
+pip install -e "packages/algophony-bench[api]"     # Gemini 3.8 Flash and 3.5 Flash-Lite, OpenAI gpt-audio-1.5
 pip install -e "packages/algophony-bench[hf]"      # Open-weights HF Audio LLMs (Qwen, Audio Flamingo, Gemma-3n, etc.)
 pip install -e "packages/algophony-bench[probes]"  # CLAP, BioLingual, Perch probes
 pip install -e "packages/algophony-bench[judge]"   # Cross-family grounded reasoning judge
@@ -303,22 +335,24 @@ pip install -e "packages/algophony-bench[judge]"   # Cross-family grounded reaso
 ### 6.2 Evaluate & Score Locally (`dev` or Offline Mock)
 
 ```bash
-# Download public blind split (or point --manifest at a local bundle)
-algophony-bench download --split dev --out-dir ./algophony-dev
+# Set HF_TOKEN for the gated dataset. Set ALGOPHONY_HF_REVISION to replay a commit.
+# The dev split's original JSONL contains both the manifest and the reference key.
+dev_manifest=$(algophony-bench download --split dev --out-dir ./algophony-dev | \
+  python -c 'import json,sys; print(json.load(sys.stdin)["manifest"])')
 
 # Run a model backend with append-only JSONL resume checkpointing
 algophony-bench run \
-  --manifest ./algophony-dev/v0.1/dev/manifest.json \
-  --backend gemini --model gemini-2.5-pro \
-  --out ./runs/gemini-2.5-pro.jsonl --resume
+  --manifest "$dev_manifest" \
+  --backend gemini --model gemini-3.8-flash --prompt-variant v0_canonical \
+  --out ./runs/gemini-3.8-flash.jsonl --resume
 
 # Validate strict schema compliance before scoring or submitting
-algophony-bench validate-submission ./runs/gemini-2.5-pro.jsonl
+algophony-bench validate-submission ./runs/gemini-3.8-flash.jsonl
 
 # Score locally on open dev split (emits ALI, EAI, LGI, pillars, failure modes, strata)
-algophony-bench score ./runs/gemini-2.5-pro.jsonl \
-  --key ./algophony-dev/key_dev.jsonl \
-  --out ./runs/gemini-2.5-pro.score.json
+algophony-bench score ./runs/gemini-3.8-flash.jsonl \
+  --key "$dev_manifest" \
+  --out ./runs/gemini-3.8-flash.score.json
 
 # Export dashboard-ready leaderboard JSON (loads directly in apps/web/app/algophony-test)
 algophony-bench export-leaderboard \
@@ -328,11 +362,13 @@ algophony-bench export-leaderboard \
   --out benchmark/exports/algophony-test-leaderboard.json
 ```
 
+The Hub downloader requires the `hf` extra or `huggingface-hub`. It resolves the requested revision to a commit, fetches `SHA256SUMS`, the selected JSONL manifest and original WAVs, then verifies them before evaluation. For an OpenAI-compatible provider use `--backend openai --model <provider-model> --base-url <api-root> --api-key-env <variable-name>`. The environment variable holds the key.
+
 ### 6.3 Turnkey Google Colab Notebooks
 
-- [`notebooks/01_run_api_benchmarks.ipynb`](../notebooks/01_run_api_benchmarks.ipynb) — CPU-only Gemini 2.5 Flash/Pro & `gpt-audio-1.5` runner with instant `dev` scorecard and sealed submission export.
-- [`notebooks/02_run_open_audio_llms.ipynb`](../notebooks/02_run_open_audio_llms.ipynb) — Auto-detects Colab GPU VRAM (T4 15 GB / L4 22.5 GB / A100 40 GB), selects compatible quantization / Thinker-only flags across open-weights Audio LLMs (`Qwen2.5-Omni-3B/7B`, `Qwen2-Audio-7B`, `google/gemma-3n-E4B-it`, `nvidia/audio-flamingo-3`, `mispeech/MiDashengLM-7B`, `DeSTA2.5-Audio`, `mistralai/Voxtral-Mini-3B-2507`, `moonshotai/Kimi-Audio-7B-Instruct`, `Qwen3-Omni-30B-A3B-Instruct`), and checkpoints to Google Drive.
-- [`notebooks/03_probes_and_shortcut_audit.ipynb`](../notebooks/03_probes_and_shortcut_audit.ipynb) — Runs CLAP / BioLingual / Perch probes and verifies Gate 0/1 DSP shortcut immunity on any downloaded split.
+- [`notebooks/01_run_api_benchmarks.ipynb`](../notebooks/01_run_api_benchmarks.ipynb) — CPU-only Gemini 3.8 Flash and 3.5 Flash-Lite & `gpt-audio-1.5` runner with instant `dev` scorecard and sealed submission export.
+- [`notebooks/02_run_open_audio_llms.ipynb`](../notebooks/02_run_open_audio_llms.ipynb) — Auto-detects Colab GPU VRAM (T4 15 GB / L4 22.5 GB / A100 40 GB), selects compatible quantization / Thinker-only flags across open-weights Audio LLMs (`Qwen2.5-Omni-3B/7B`, `Qwen2-Audio-7B`, `google/gemma-3n-E4B-it`, `nvidia/audio-flamingo-3`, `mispeech/midashenglm-7b-0804-bf16`, `DeSTA2.5-Audio`, `mistralai/Voxtral-Mini-3B-2507`, `moonshotai/Kimi-Audio-7B-Instruct`, `Qwen3-Omni-30B-A3B-Instruct`), and checkpoints to Google Drive.
+- [`notebooks/03_probes_and_shortcut_audit.ipynb`](../notebooks/03_probes_and_shortcut_audit.ipynb) — Runs CLAP / BioLingual / Perch probes and inspects the container and pooled DSP probe on labeled dev clips.
 
 ### 6.4 Sealed `eval_public` Submission (HF Space Grader)
 

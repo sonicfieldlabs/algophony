@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from algophony_bench.contracts import read_jsonl
@@ -34,6 +36,21 @@ def compute_manifest_sha256(manifest_path: str | Path) -> str:
     return sha256_file(manifest_path)
 
 
+def _relative_path(value: Any) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Missing relative audio or manifest path")
+    path = Path(value)
+    if PureWindowsPath(value).anchor or "\\" in value or ".." in path.parts or path.is_absolute():
+        raise ValueError(f"Unsafe relative path: {value!r}")
+    return path
+
+
+def _inside(root: Path, path: Path) -> Path:
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Path escapes split directory: {path}")
+    return path
+
+
 def load_evaluation_split(
     manifest_or_dir: str | Path,
     *,
@@ -41,6 +58,8 @@ def load_evaluation_split(
     verify_checksums: bool = False,
 ) -> tuple[list[EvaluationClip], dict[str, Any]]:
     """Load blinded evaluation clips from a local manifest JSON, JSONL, or split directory."""
+    if split is not None and len(_relative_path(split).parts) != 1:
+        raise ValueError("Invalid split")
     source = Path(manifest_or_dir)
     manifest_meta: dict[str, Any] = {}
 
@@ -63,7 +82,9 @@ def load_evaluation_split(
             wav_candidates.append(source / "audio")
             wav_candidates.append(source)
             wav_dir = next((d for d in wav_candidates if d.is_dir() and any(d.glob("*.wav"))), wav_candidates[-1])
-            wavs = sorted(wav_dir.glob("*.wav"))
+            wavs = [_inside(source, w) for w in sorted(wav_dir.glob("*.wav")) if w.is_file()]
+            if not wavs:
+                raise FileNotFoundError(f"No manifest or WAV files in {source}")
             clips = [
                 EvaluationClip(
                     item_id=w.stem,
@@ -73,7 +94,7 @@ def load_evaluation_split(
                 for w in wavs
             ]
             return clips, {"source": str(wav_dir), "manifest_sha256": None, "split": split or "local"}
-        source = manifest_file
+        source = _inside(source, manifest_file)
 
     base_dir = source.parent
     manifest_meta["manifest_path"] = str(source)
@@ -85,7 +106,8 @@ def load_evaluation_split(
         manifest_meta["split"] = split or inferred_split
     else:
         raw = json.loads(source.read_text(encoding="utf-8"))
-        manifest_meta.update({k: v for k, v in raw.items() if k != "items"})
+        if isinstance(raw, dict):
+            manifest_meta.update({k: v for k, v in raw.items() if k != "items" and k not in manifest_meta})
         if isinstance(raw, dict) and "items" in raw:
             rows = list(raw["items"])
         elif isinstance(raw, dict) and split and split in raw and isinstance(raw[split], list):
@@ -95,34 +117,31 @@ def load_evaluation_split(
         else:
             raise ValueError(f"Unrecognized manifest structure in {source}")
 
+    seen: set[str] = set()
     clips: list[EvaluationClip] = []
     for row in rows:
         if split and row.get("split") and row.get("split") != split:
             continue
-        item_id = str(row["item_id"])
+        item_id = row.get("item_id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise ValueError("Missing item_id")
+        if item_id in seen:
+            raise ValueError(f"Duplicate item_id: {item_id}")
+        seen.add(item_id)
         audio_rel = (
             row.get("audio_relpath")
             or row.get("audio_path")
             or row.get("audio")
             or row.get("file")
         )
-        audio_path: Path | None = None
-        if audio_rel:
-            p = Path(str(audio_rel))
-            if p.is_absolute():
-                audio_path = p
-            else:
-                direct = base_dir / p
-                if direct.exists():
-                    audio_path = direct
-                elif (base_dir.parent / p).exists():
-                    audio_path = base_dir.parent / p
-                elif split and (base_dir / split / p).exists():
-                    audio_path = base_dir / split / p
-                else:
-                    audio_path = direct
+        p = _relative_path(audio_rel)
+        audio_path = _inside(base_dir, base_dir / p)
+        if not audio_path.is_file() and split:
+            audio_path = _inside(base_dir, base_dir / split / p)
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"Missing audio for {item_id}: {p}")
         expected_sha = row.get("sha256")
-        if verify_checksums and expected_sha and audio_path is not None and audio_path.exists():
+        if verify_checksums and expected_sha:
             actual = sha256_file(audio_path)
             if actual != expected_sha:
                 raise ValueError(
@@ -147,55 +166,76 @@ def load_evaluation_split(
     return clips, manifest_meta
 
 
-def download_hf_dataset(
+PUBLIC_SPLITS = ("dev", "eval_public", "diagnostic")
+
+
+def _verify_snapshot(root: Path, split: str) -> Path:
+    """Check the selected split against the release-wide checksum index."""
+    manifest = _inside(root, root / split / "manifest.jsonl")
+    sums = _inside(root, root / "SHA256SUMS")
+    checksums: dict[Path, str] = {}
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line)
+        if not match:
+            raise ValueError("Malformed SHA256SUMS entry")
+        relative = _relative_path(match[2])
+        if relative.parts[:1] != (split,):
+            continue
+        path = _inside(root, root / relative)
+        if path in checksums:
+            raise ValueError(f"Duplicate SHA256SUMS entry for {relative}")
+        checksums[path] = match[1].lower()
+
+    if manifest not in checksums:
+        raise ValueError("Split manifest missing from SHA256SUMS")
+    for path, digest in checksums.items():
+        if (path == manifest or path.suffix == ".wav") and sha256_file(path) != digest:
+            raise ValueError(f"SHA256SUMS mismatch for {path.name}")
+
+    clips, _ = load_evaluation_split(manifest, verify_checksums=True)
+    if not clips:
+        raise ValueError("Empty split manifest")
+    for clip in clips:
+        if (clip.audio_path not in checksums or clip.audio_path.suffix != ".wav"
+                or (clip.metadata or {}).get("split", split) != split):
+            raise ValueError(f"Missing or invalid split WAV in SHA256SUMS for {clip.item_id}")
+    return manifest
+
+
+def download_from_hf(
     repo_id: str = "sonicfieldlabs/algophony-bench",
     *,
-    config_name: str = "v0.1",
+    revision: str | None = None,
     split: str = "eval_public",
     out_dir: str | Path = "./algophony_data",
     token: str | None = None,
 ) -> Path:
-    """Download a split from Hugging Face Datasets (Parquet) and export local WAVs + manifest.json."""
+    """Fetch original public WAVs and JSONL at a single immutable Hub commit."""
+    if split not in PUBLIC_SPLITS:
+        raise ValueError(f"Expected a public split in {PUBLIC_SPLITS}")
     try:
-        from datasets import load_dataset  # type: ignore[import-not-found]
-        import soundfile as sf  # type: ignore[import-not-found]
+        from huggingface_hub import HfApi, snapshot_download
     except ImportError as exc:
-        raise RuntimeError(
-            "Downloading from Hugging Face requires the `[hf]` extra: "
-            "`pip install \"algophony-bench[hf]\"`"
-        ) from exc
+        raise RuntimeError("Downloading requires huggingface-hub or algophony-bench[hf]") from exc
 
-    ds = load_dataset(repo_id, name=config_name, split=split, token=token)
-    target_dir = Path(out_dir) / config_name / split
-    audio_dir = target_dir / "audio"
-    audio_dir.mkdir(parents=True, exist_ok=True)
+    token = token or os.environ.get("HF_TOKEN")
+    revision = revision or os.environ.get("ALGOPHONY_HF_REVISION") or "main"
+    if not re.fullmatch(r"[a-fA-F0-9]{40}", revision):
+        revision = HfApi().dataset_info(repo_id, revision=revision, token=token).sha
+    if not revision or not re.fullmatch(r"[a-fA-F0-9]{40}", revision):
+        raise ValueError("Hub did not resolve the dataset revision to a commit SHA")
+    root = snapshot_download(
+        repo_id=repo_id,
+        repo_type="dataset",
+        token=token,
+        revision=revision,
+        allow_patterns=["SHA256SUMS", f"{split}/manifest.jsonl", f"{split}/audio/*.wav"],
+        local_dir=Path(out_dir) / revision,
+    )
+    return _verify_snapshot(Path(root), split)
 
-    items: list[dict[str, Any]] = []
-    for row in ds:
-        item_id = str(row["item_id"])
-        audio_info = row["audio"]
-        wav_path = audio_dir / f"{item_id}.wav"
-        sf.write(wav_path, audio_info["array"], int(audio_info["sampling_rate"]), subtype="PCM_16")
-        file_sha = sha256_file(wav_path)
-        items.append(
-            {
-                "item_id": item_id,
-                "split": split,
-                "audio_path": str(wav_path.relative_to(target_dir)),
-                "sample_rate_hz": int(audio_info["sampling_rate"]),
-                "duration_s": round(len(audio_info["array"]) / float(audio_info["sampling_rate"]), 3),
-                "channels": 1 if audio_info["array"].ndim == 1 else int(audio_info["array"].shape[1]),
-                "sha256": file_sha,
-            }
-        )
 
-    manifest = {
-        "repo_id": repo_id,
-        "benchmark_version": config_name,
-        "split": split,
-        "count": len(items),
-        "items": items,
-    }
-    manifest_path = target_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return manifest_path
+# Keep the original SDK entry point for existing callers.
+download_hf_dataset = download_from_hf

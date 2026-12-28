@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from algophony_bench.dataset import EvaluationClip
-from algophony_bench.registry import ModelSpec, recommend_models_for_vram, resolve_model_spec
+from algophony_bench.registry import (
+    ModelSpec,
+    recommend_models_for_vram,
+    resolve_model_spec,
+)
 from algophony_bench.runners.base import BaseAudioRunner
 
 
@@ -50,7 +55,7 @@ class HFAudioLLMRunner(BaseAudioRunner):
       - Qwen/Qwen2-Audio-7B-Instruct
       - google/gemma-3n-E4B-it
       - nvidia/audio-flamingo-3 & nvidia/audio-flamingo-3-hf
-      - mispeech/MiDashengLM-7B
+      - mispeech/midashenglm-7b-0804-bf16
       - DeSTA-ntu/DeSTA2.5-Audio-Llama-3.1-8B
       - microsoft/Phi-4-multimodal-instruct
       - mistralai/Voxtral-Mini-3B-2507
@@ -68,6 +73,8 @@ class HFAudioLLMRunner(BaseAudioRunner):
         device_map: str | dict[str, str] = "auto",
         local_model_path: str | None = None,
         local_files_only: bool = False,
+        token: str | None = None,
+        revision: str | None = None,
     ) -> None:
         spec = resolve_model_spec(model)
         if spec.backend != "hf_audio_llm":
@@ -83,6 +90,9 @@ class HFAudioLLMRunner(BaseAudioRunner):
         self.device_map = device_map
         self.local_model_path = local_model_path
         self.local_files_only = local_files_only
+        self._token = token or os.environ.get("HF_TOKEN")
+        self.revision = revision or spec.revision
+        self._tokenizer: Any = None
         self._model: Any = None
         self._processor: Any = None
         self._gpu_info = detect_gpu_tier()
@@ -92,6 +102,7 @@ class HFAudioLLMRunner(BaseAudioRunner):
         app.update(
             {
                 "quantization": self._resolved_quantization(),
+                "revision": self.revision,
                 "thinker_only": self.thinker_only,
                 "gpu_tier": self._gpu_info.get("tier"),
                 "gpu_name": self._gpu_info.get("gpu_name"),
@@ -117,6 +128,8 @@ class HFAudioLLMRunner(BaseAudioRunner):
             "device_map": self.device_map,
             "trust_remote_code": self.spec.trust_remote_code,
             "quantization": quant,
+            "revision": self.revision,
+            "requires_hf_auth": self.spec.requires_hf_auth,
             "thinker_only": self.thinker_only,
             "target_sample_rate_hz": self.spec.sample_rate_hz,
         }
@@ -145,6 +158,7 @@ class HFAudioLLMRunner(BaseAudioRunner):
             "device_map": self._resolved_device_map(),
             "trust_remote_code": self.spec.trust_remote_code,
             "local_files_only": self.local_files_only,
+            "revision": self.revision,
         }
         if quant == "4bit":
             from transformers import BitsAndBytesConfig  # type: ignore[import-not-found]
@@ -165,32 +179,42 @@ class HFAudioLLMRunner(BaseAudioRunner):
 
         hf_id = self.spec.hf_or_api_id
         source_path = self.local_model_path or hf_id
-        self._processor = AutoProcessor.from_pretrained(
-            source_path,
-            trust_remote_code=self.spec.trust_remote_code,
-            local_files_only=self.local_files_only,
-        )
+        hub_kwargs = {
+            "trust_remote_code": self.spec.trust_remote_code,
+            "local_files_only": self.local_files_only,
+            "revision": self.revision,
+        }
+        self._processor = AutoProcessor.from_pretrained(source_path, token=self._token, **hub_kwargs)
+        if self.model_id == "midashenglm-7b":
+            self._tokenizer = transformers.AutoTokenizer.from_pretrained(
+                source_path, token=self._token, **hub_kwargs
+            )
 
-        # Model-family specific loaders (Thinker-only saves ~2-4 GB VRAM on Omni models)
-        if "Qwen2.5-Omni" in hf_id and self.thinker_only and hasattr(transformers, "Qwen2_5OmniThinkerForConditionalGeneration"):
-            cls = getattr(transformers, "Qwen2_5OmniThinkerForConditionalGeneration")
-            self._model = cls.from_pretrained(source_path, **load_kwargs)
+        cls = AutoModelForCausalLM
+        if "Qwen3-Omni" in hf_id:
+            name = ("Qwen3OmniMoeThinkerForConditionalGeneration" if self.thinker_only
+                    else "Qwen3OmniMoeForConditionalGeneration")
+            cls = getattr(transformers, name, None)
+            if cls is None:
+                raise RuntimeError(f"Upgrade transformers for Qwen3-Omni support ({name}).")
+        elif "Qwen2.5-Omni" in hf_id and self.thinker_only:
+            cls = transformers.Qwen2_5OmniThinkerForConditionalGeneration
         elif "audio-flamingo-3" in hf_id.lower() and hasattr(transformers, "AudioFlamingo3ForConditionalGeneration"):
-            cls = getattr(transformers, "AudioFlamingo3ForConditionalGeneration")
-            self._model = cls.from_pretrained(source_path, **load_kwargs)
-        elif "Qwen2-Audio" in hf_id and hasattr(transformers, "Qwen2AudioForConditionalGeneration"):
-            cls = getattr(transformers, "Qwen2AudioForConditionalGeneration")
-            self._model = cls.from_pretrained(source_path, **load_kwargs)
-        elif "gemma-3n" in hf_id.lower() and hasattr(transformers, "AutoModelForImageTextToText"):
-            cls = getattr(transformers, "AutoModelForImageTextToText")
-            self._model = cls.from_pretrained(source_path, **load_kwargs)
-        else:
-            try:
-                self._model = AutoModelForCausalLM.from_pretrained(source_path, **load_kwargs)
-            except ValueError:
-                from transformers import AutoModelForSeq2SeqLM  # type: ignore[import-not-found]
-
-                self._model = AutoModelForSeq2SeqLM.from_pretrained(source_path, **load_kwargs)
+            cls = transformers.AudioFlamingo3ForConditionalGeneration
+        elif "Qwen2-Audio" in hf_id:
+            cls = transformers.Qwen2AudioForConditionalGeneration
+        elif "gemma-3n" in hf_id.lower():
+            cls = transformers.AutoModelForImageTextToText
+        elif "Voxtral" in hf_id:
+            cls = transformers.VoxtralForConditionalGeneration
+        try:
+            self._model = cls.from_pretrained(source_path, token=self._token, **load_kwargs)
+        except ValueError:
+            if cls is not AutoModelForCausalLM:
+                raise
+            self._model = transformers.AutoModelForSeq2SeqLM.from_pretrained(
+                source_path, token=self._token, **load_kwargs
+            )
 
         if hasattr(self._model, "disable_talker") and self.thinker_only:
             self._model.disable_talker()
@@ -242,7 +266,17 @@ class HFAudioLLMRunner(BaseAudioRunner):
         model, processor = self._ensure_loaded()
         hf_id = self.spec.hf_or_api_id
 
-        if "audio-flamingo-3" in hf_id.lower():
+        if self.model_id == "midashenglm-7b":
+            if clip.audio_path is None or not clip.audio_path.is_file():
+                raise FileNotFoundError(f"Missing audio for {clip.item_id}")
+            inputs = processor.apply_chat_template(
+                [{"role": "user", "content": [
+                    {"type": "text", "text": f"{system_prompt}\n\n{user_prompt}"},
+                    {"type": "audio", "path": str(clip.audio_path)},
+                ]}],
+                tokenize=True, add_generation_prompt=True, add_special_tokens=True, return_dict=True,
+            )
+        elif "audio-flamingo-3" in hf_id.lower() or "Voxtral" in hf_id:
             if clip.audio_path is None or not clip.audio_path.exists():
                 raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
             conversation = [
@@ -261,7 +295,7 @@ class HFAudioLLMRunner(BaseAudioRunner):
                 return_dict=True,
                 return_tensors="pt",
             )
-        elif "Qwen2.5-Omni" in hf_id:
+        elif "Qwen2.5-Omni" in hf_id or "Qwen3-Omni" in hf_id:
             if clip.audio_path is None or not clip.audio_path.exists():
                 raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
             conversation = [
@@ -360,11 +394,23 @@ class HFAudioLLMRunner(BaseAudioRunner):
         if eos_ids:
             gen_kwargs["eos_token_id"] = eos_ids
 
+        if "Qwen3-Omni" in hf_id and not self.thinker_only:
+            gen_kwargs = {
+                "return_audio": False, "thinker_max_new_tokens": self.max_new_tokens,
+                "thinker_do_sample": False,
+            }
         with torch.inference_mode():
             gen_ids = model.generate(**moved_inputs, **gen_kwargs)
         if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache") and str(model.device).startswith("mps"):
             torch.mps.empty_cache()
 
+        if isinstance(gen_ids, tuple):
+            gen_ids = gen_ids[0]
+        if hasattr(gen_ids, "sequences"):
+            gen_ids = gen_ids.sequences
+        if self._tokenizer is not None:
+            # MiDashengLM's custom generate returns only the completion.
+            return self._tokenizer.batch_decode(gen_ids, skip_special_tokens=True)[0].strip()
         input_len = moved_inputs["input_ids"].shape[-1] if "input_ids" in moved_inputs else 0
         out_tokens = gen_ids[:, input_len:] if input_len else gen_ids
         return processor.batch_decode(out_tokens, skip_special_tokens=True)[0].strip()

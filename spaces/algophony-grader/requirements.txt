@@ -1,12 +1,12 @@
-gradio>=5.0,<6.0
+gradio>=5.50,<6.0
 fastapi>=0.115.0
+starlette>=0.40.0
 uvicorn>=0.30.0
 python-multipart>=0.0.9
 numpy>=1.26.0
 scipy>=1.11.0
 jsonschema>=4.20.0
 pandas>=2.2.0
-# Until algophony-bench is published to PyPI, install directly from git or local monorepo:
-# git+https://github.com/sonicfieldlabs/algophony.git#subdirectory=packages/algophony-bench
-# -e ../../packages/algophony-bench
-algophony-bench>=0.1.0
+huggingface-hub>=0.30,<1
+# For local tests replace the following line with -e ../../packages/algophony-bench
+algophony-bench @ git+https://github.com/sonicfieldlabs/algophony.git@main#subdirectory=packages/algophony-bench

@@ -37,6 +37,9 @@ DEFAULT_UNEVALUATED_SHORTCUT_AUDIT: dict[str, Any] = {
     "gate1_pooled_ba": None,
     "gate2_passed": None,
     "gate2_max_cross_sim": None,
+    "gate2_max_cross_class_sim": None,
+    "gate2_max_cross_split_sim": None,
+    "allow_audit_fail_override": False,
 }
 
 
@@ -56,25 +59,19 @@ def _normalize_shortcut_audit(summary: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raw = summary.get("shortcut_audit_summary")
     if not isinstance(raw, Mapping):
-        return dict(DEFAULT_UNEVALUATED_SHORTCUT_AUDIT)
+        raw = {}
 
-    gate1_passed = raw.get("gate1_passed")
-    if gate1_passed is None and raw.get("gate1_status") is not None:
-        gate1_passed = str(raw["gate1_status"]).strip().upper() == "PASS"
-
-    gate2_sim = raw.get("gate2_max_cross_sim")
-    if gate2_sim is None:
-        gate2_sim = raw.get("gate2_max_cross_class_similarity")
-
-    out = dict(raw)
-    out.setdefault("gate0_passed", raw.get("gate0_passed"))
-    out["gate1_passed"] = gate1_passed
-    out.setdefault("gate1_pooled_auroc", raw.get("gate1_pooled_auroc"))
-    out.setdefault("gate1_worst_generator_auroc", raw.get("gate1_worst_generator_auroc"))
-    out.setdefault("gate1_worst_generator", raw.get("gate1_worst_generator"))
-    out.setdefault("gate1_pooled_ba", raw.get("gate1_pooled_ba"))
-    out.setdefault("gate2_passed", raw.get("gate2_passed"))
-    out["gate2_max_cross_sim"] = gate2_sim
+    out = {**DEFAULT_UNEVALUATED_SHORTCUT_AUDIT, **raw}
+    if out["gate1_passed"] is None and raw.get("gate1_status") is not None:
+        out["gate1_passed"] = str(raw["gate1_status"]).strip().upper() == "PASS"
+    if out["gate2_max_cross_class_sim"] is None:
+        out["gate2_max_cross_class_sim"] = raw.get("gate2_max_cross_class_similarity")
+    if out["gate2_max_cross_split_sim"] is None:
+        out["gate2_max_cross_split_sim"] = raw.get("gate2_max_cross_split_similarity")
+    if out["gate2_max_cross_sim"] is None:
+        out["gate2_max_cross_sim"] = out["gate2_max_cross_class_sim"]
+    if summary.get("allow_audit_fail_override"):
+        out["allow_audit_fail_override"] = True
     return out
 
 
@@ -86,6 +83,11 @@ def _project_track1_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "model_name": row.get("model_name", model_id),
         "provider_openness": _resolve_openness(row.get("provider_openness"), model_id),
         "akouo_apparatus": row.get("akouo_apparatus", {}),
+        "C_pair": row.get("C_pair"),
+        "n_matched_pairs": row.get("n_matched_pairs"),
+        "provisional_grounding": bool(
+            row.get("provisional_grounding", True) or row.get("shared_reference_cards")
+        ),
         "ALI": row["ALI"],
         "EAI": row["EAI"],
         "LGI": row["LGI"],
@@ -198,6 +200,12 @@ def build_leaderboard_export(
         summary["signal_channel"] = merged_sc
 
     summary["shortcut_audit"] = _normalize_shortcut_audit(summary)
+    if summary.get("shared_reference_cards") or summary.get("provisional_grounding"):
+        for row in t1_rows:
+            row["provisional_grounding"] = True
+    summary["provisional_grounding"] = bool(
+        summary.get("provisional_grounding") or any(r["provisional_grounding"] for r in t1_rows)
+    )
 
     if "total_clips" not in summary:
         if track1_reports:

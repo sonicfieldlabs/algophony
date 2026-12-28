@@ -168,7 +168,7 @@ def cohens_kappa(
         p2 = sum(1 for b in y2 if b == cat) / n
         p_e += p1 * p2
     if math.isclose(1.0 - p_e, 0.0, abs_tol=1e-12):
-        return 1.0 if math.isclose(p_o, 1.0, abs_tol=1e-12) else 0.0
+        return None
     return float((p_o - p_e) / (1.0 - p_e))
 
 
@@ -245,7 +245,7 @@ def krippendorff_alpha(
     d_e = d_e_num / (n_total * (n_total - 1.0))
 
     if math.isclose(d_e, 0.0, abs_tol=1e-12):
-        return 1.0 if math.isclose(d_o, 0.0, abs_tol=1e-12) else 0.0
+        return None
     return float(1.0 - (d_o / d_e))
 
 
@@ -295,7 +295,7 @@ def bradley_terry_elo(
         pi_old = pi.copy()
         denom = np.sum(n_ij / (pi[:, None] + pi[None, :]), axis=1)
         # Avoid zero division if a player has zero games
-        pi_new = np.where(denom > 0.0, total_wins / denom, pi)
+        pi_new = np.divide(total_wins, denom, out=pi.copy(), where=denom > 0.0)
         # Normalize geometric mean = 1
         log_mean = float(np.mean(np.log(np.maximum(pi_new, 1e-12))))
         pi = pi_new / math.exp(log_mean)
