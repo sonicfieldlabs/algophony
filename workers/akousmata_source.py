@@ -382,7 +382,33 @@ def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[
             store.close()
 
 
-def related(akousma_id: str, rel_type: str | None = None, *, store=None) -> list[dict[str, str]]:
+def _coerce_valid_time_range_ms(value: Any) -> list[float] | None:
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or any(
+            isinstance(v, bool)
+            or not isinstance(v, (int, float))
+            or not math.isfinite(v)
+            or v < 0
+            for v in value
+        )
+        or float(value[0]) > float(value[1])
+    ):
+        return None
+    return [float(value[0]), float(value[1])]
+
+
+def _validate_time_range_ms(name: str, value: list[float] | tuple[float, float] | None) -> list[float] | None:
+    if value is None:
+        return None
+    parsed = _coerce_valid_time_range_ms(value)
+    if parsed is None:
+        raise ValueError(f"{name} must be a [start_ms, end_ms] pair of non-negative finite numbers with start <= end")
+    return parsed
+
+
+def related(akousma_id: str, rel_type: str | None = None, *, store=None) -> list[dict[str, Any]]:
     """Typed kinship links (spec v1.1 relations + append-only relation overlays)
     around a record, both directions. Empty on pre-v0.2 stores."""
     owns = store is None
@@ -414,35 +440,19 @@ def related(akousma_id: str, rel_type: str | None = None, *, store=None) -> list
                     continue
                 if source == akousma_id:
                     edge: dict[str, Any] = {"type": kind, "akousma_id": target, "direction": "outgoing"}
-                    if "source_time_range_ms" in rel:
-                        edge["source_time_range_ms"] = list(rel["source_time_range_ms"])
-                    if "target_time_range_ms" in rel:
-                        edge["target_time_range_ms"] = list(rel["target_time_range_ms"])
-                    edges.append(edge)
                 elif target == akousma_id:
                     edge = {"type": kind, "akousma_id": source, "direction": "incoming"}
-                    if "source_time_range_ms" in rel:
-                        edge["source_time_range_ms"] = list(rel["source_time_range_ms"])
-                    if "target_time_range_ms" in rel:
-                        edge["target_time_range_ms"] = list(rel["target_time_range_ms"])
-                    edges.append(edge)
+                else:
+                    continue
+                for rng_key in ("source_time_range_ms", "target_time_range_ms"):
+                    valid_range = _coerce_valid_time_range_ms(rel.get(rng_key))
+                    if valid_range is not None:
+                        edge[rng_key] = valid_range
+                edges.append(edge)
         return edges
     finally:
         if owns:
             store.close()
-
-
-def _validate_time_range_ms(name: str, value: list[float] | tuple[float, float] | None) -> list[float] | None:
-    if value is None:
-        return None
-    if (
-        not isinstance(value, (list, tuple))
-        or len(value) != 2
-        or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in value)
-        or float(value[0]) > float(value[1])
-    ):
-        raise ValueError(f"{name} must be a [start_ms, end_ms] pair of non-negative finite numbers with start <= end")
-    return [float(value[0]), float(value[1])]
 
 
 def add_relation(
@@ -487,8 +497,8 @@ def add_relation(
         if not any(
             rel.get("target_akousma_id") == target_akousma_id
             and rel.get("type") == rel_type
-            and rel.get("source_time_range_ms") == src_range
-            and rel.get("target_time_range_ms") == tgt_range
+            and _coerce_valid_time_range_ms(rel.get("source_time_range_ms")) == src_range
+            and _coerce_valid_time_range_ms(rel.get("target_time_range_ms")) == tgt_range
             for rel in relations
         ):
             rel_obj = lib.relation(rel_type, target_akousma_id, note)

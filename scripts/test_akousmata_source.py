@@ -628,6 +628,131 @@ class AkousmataSourceTests(unittest.TestCase):
         self.assertNotIn(b"private-studio", app_container.manifest_raw + b"".join(app_container.payloads.values()))
         self.assertEqual(self.store.record_sha256(rid), sha_before)
 
+    def test_related_omits_malformed_and_null_time_ranges_and_add_relation_rejects_them(self):
+        cid, pid = self.child["akousma_id"], self.parent["akousma_id"]
+        for bad_range in (
+            [-1.0, 100.0],
+            [500.0, 100.0],
+            [True, 100.0],
+            [0.0, False],
+            [float("nan"), 100.0],
+            [0.0, float("inf")],
+            [100.0],
+            [100.0, 200.0, 300.0],
+            "100-200",
+        ):
+            with self.assertRaises(ValueError):
+                akousmata_source.add_relation(
+                    cid, "compares_with", pid, source_time_range_ms=bad_range, store=self.store,
+                )
+            with self.assertRaises(ValueError):
+                akousmata_source.add_relation(
+                    cid, "compares_with", pid, target_time_range_ms=bad_range, store=self.store,
+                )
+        self.assertFalse(self.store.list_overlays(cid))
+
+        # Simulate malformed/null ranges already present in a stored record or overlay read path.
+        malformed_relations = [
+            {
+                "type": "compares_with",
+                "target_akousma_id": pid,
+                "source_time_range_ms": None,
+                "target_time_range_ms": None,
+            },
+            {
+                "type": "series_with",
+                "target_akousma_id": pid,
+                "source_time_range_ms": [-10.0, 50.0],
+                "target_time_range_ms": [500.0, 100.0],
+            },
+            {
+                "type": "variant_of",
+                "target_akousma_id": pid,
+                "source_time_range_ms": [True, 200.0],
+                "target_time_range_ms": [50.0, 250.0],
+            },
+        ]
+        orig_effective = self.store.effective_record
+
+        def fake_effective(akousma_id):
+            rec = orig_effective(akousma_id)
+            if rec is not None and akousma_id == cid:
+                rec = copy.deepcopy(rec)
+                rec.setdefault("lineage", {"parent_akousma_ids": []})["relations"] = copy.deepcopy(malformed_relations)
+            return rec
+
+        # Ensure the incoming scan considers cid as an overlay-modified source too.
+        self.store.append_overlay(cid, kind="annotation", payload={"note": "trigger-overlay-scan"}, actor="algophony")
+        with patch.object(self.store, "effective_record", side_effect=fake_effective):
+            outgoing = akousmata_source.related(cid, store=self.store)
+            incoming = akousmata_source.related(pid, store=self.store)
+        self.assertEqual(
+            outgoing,
+            [
+                {"type": "compares_with", "akousma_id": pid, "direction": "outgoing"},
+                {"type": "series_with", "akousma_id": pid, "direction": "outgoing"},
+                {
+                    "type": "variant_of",
+                    "akousma_id": pid,
+                    "direction": "outgoing",
+                    "target_time_range_ms": [50.0, 250.0],
+                },
+            ],
+        )
+        self.assertEqual(
+            incoming,
+            [
+                {"type": "compares_with", "akousma_id": cid, "direction": "incoming"},
+                {"type": "series_with", "akousma_id": cid, "direction": "incoming"},
+                {
+                    "type": "variant_of",
+                    "akousma_id": cid,
+                    "direction": "incoming",
+                    "target_time_range_ms": [50.0, 250.0],
+                },
+            ],
+        )
+
+    @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_export_eval_auditum_strips_inline_wav_when_include_audio_false(self):
+        import io
+        import wave
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(bytes((i % 251) for i in range(640)))
+        wav_bytes = buf.getvalue()
+        wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+        rec = akousma.new_akousma(
+            audio={
+                "asset_id": "inline_wav_clip",
+                "uri": self.store.put_audio(wav_bytes, ext="wav"),
+                "content_hash": "sha256:" + hashlib.sha256(wav_bytes).hexdigest(),
+            },
+            originating_app="oida",
+            summary="inline wav guard",
+            extensions={"capture": {"wav_base64": wav_b64, "inline_blob": "data:audio/wav;base64," + wav_b64}},
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        akousmata_source.write_eval(rid, {"suite": "audio_hygiene", "score": 1.0}, store=self.store)
+
+        out = Path(self.tmp.name) / "no-inline-wav.auditum"
+        akousmata_source.export_eval_auditum(
+            rid, output_path=out, store=self.store, target_projection="redacted", include_audio=False,
+        )
+        self.assertTrue(auditum.verify(out, verify_signatures=False).ok)
+        container = auditum.load_container(out)
+        self.assertFalse(any(m["status"] == "embedded" for m in container.manifest["media"]))
+        all_bytes = container.manifest_raw + b"".join(container.payloads.values())
+        self.assertNotIn(b"RIFF", all_bytes)
+        self.assertNotIn(wav_bytes, all_bytes)
+        self.assertNotIn(wav_b64.encode("ascii"), all_bytes)
+
     def test_find_by_hash_and_verify(self):
         first = akousma.new_akousma(
             audio={"asset_id": "h1", "content_hash": "sha256:dupe"}, originating_app="oida",
