@@ -144,9 +144,9 @@ jobs:
 
           with TestClient(app) as client:
               response = client.get("/api/health")
-              assert response.status_code == 200, response.text
+              assert response.status_code == 503, response.text
               health = response.json()
-              assert health["status"] == "ok", health
+              assert health["status"] == "unready", health
               assert health["sealed_grader_configured"] is False, health
               assert health["expected_primary_items"] is None, health
               print(health)
