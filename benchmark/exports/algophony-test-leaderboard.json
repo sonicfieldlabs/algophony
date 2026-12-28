@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "benchmark_version": "0.1.0",
   "is_illustrative_preview": false,
-  "generated_at": "2026-12-28T02:22:18.438773+00:00",
+  "generated_at": "2026-12-28T22:45:00Z",
   "dataset_summary": {
     "split": "eval_public",
     "preset": "pilot_v0.1",
@@ -80,18 +80,81 @@
   },
   "track1_models": [
     {
+      "model_id": "larger-clap-general-dev-probe",
+      "model_name": "LAION Larger CLAP General (Dev-20 Linear Probe)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "probes",
+        "hardware": "colab_a100_80gb",
+        "probe_fit_split": "dev_20",
+        "audio_transform": null
+      },
+      "C_pair": 0.9,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 33.5499,
+      "EAI": 34.0243,
+      "LGI": 28.8625,
+      "ba": 0.76,
+      "auroc": 0.8928,
+      "s_disc": 0.6528,
+      "bs": 0.198078,
+      "s_prob": 0.207688,
+      "ece_10": 0.184978,
+      "s_rel": 0.260088,
+      "s_cal": 0.232416,
+      "oce": 0.062525,
+      "fa_bal": 0.0,
+      "s_faith": 0.0,
+      "s_listen": 0.288625,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": null,
+      "c_pair": 0.9,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.8928,
+      "d_prime": 1.379994,
+      "criterion_c": -0.0,
+      "ci95_auroc": [
+        0.828342,
+        0.940045
+      ],
+      "ci95_ba": [
+        0.674419,
+        0.826923
+      ],
+      "ci95_c_pair": [
+        0.808511,
+        0.966694
+      ],
+      "delta_dynamics": -0.016,
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.0,
+        "lucky_confabulation": 0.76,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.0,
+        "hallucinated_miss": 0.24,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.945,
+        "public_bioacoustic_archive": 0.9875,
+        "freesound_public": 0.71,
+        "unseen_private_owned": null
+      }
+    },
+    {
       "model_id": "clap-htsat-dev-probe",
       "model_name": "LAION CLAP HTSAT (Dev-20 Linear Probe)",
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "probes",
-        "hf_or_api_id": "laion/clap-htsat-unfused",
-        "input_sample_rate_hz": 48000,
-        "channels": 1,
-        "context_window_s": 10.0,
-        "precision": "fp32_or_fp16",
-        "thinker_only": false,
-        "probe_mode": "dev_linear_probe"
+        "hardware": "colab_a100_80gb",
+        "probe_fit_split": "dev_20",
+        "audio_transform": null
       },
       "C_pair": 0.94,
       "n_matched_pairs": 50,
@@ -107,13 +170,34 @@
       "ece_10": 0.177486,
       "s_rel": 0.290055,
       "s_cal": 0.236299,
-      "oce": 0.066838,
+      "oce": 0.066837,
       "fa_bal": 0.0,
       "s_faith": 0.0,
       "s_listen": 0.2839,
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": null,
+      "c_pair": 0.94,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.8796,
+      "d_prime": 1.371338,
+      "criterion_c": -0.281753,
+      "ci95_auroc": [
+        0.820231,
+        0.93918
+      ],
+      "ci95_ba": [
+        0.662967,
+        0.838724
+      ],
+      "ci95_c_pair": [
+        0.860453,
+        1.0
+      ],
+      "delta_dynamics": -0.0344,
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.0,
         "lucky_confabulation": 0.75,
@@ -130,18 +214,150 @@
       }
     },
     {
+      "model_id": "perch-v2-cuda-dev-probe",
+      "model_name": "Perch v2 CUDA (Dev-20 Linear Probe)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "probes",
+        "hardware": "colab_a100_80gb",
+        "embedding_dim": 1536,
+        "probe_fit_split": "dev_20",
+        "audio_transform": null
+      },
+      "C_pair": 0.98,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 31.9602,
+      "EAI": 40.631,
+      "LGI": 1.92,
+      "ba": 0.84,
+      "auroc": 0.9656,
+      "s_disc": 0.8056,
+      "bs": 0.130023,
+      "s_prob": 0.479907,
+      "ece_10": 0.225027,
+      "s_rel": 0.099892,
+      "s_cal": 0.218949,
+      "oce": 0.148724,
+      "fa_bal": 0.0,
+      "s_faith": 0.0,
+      "s_listen": 0.0192,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": null,
+      "c_pair": 0.98,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.9656,
+      "d_prime": 2.224509,
+      "criterion_c": -0.54218,
+      "ci95_auroc": [
+        0.930034,
+        0.990238
+      ],
+      "ci95_ba": [
+        0.777721,
+        0.9
+      ],
+      "ci95_c_pair": [
+        0.936136,
+        1.0
+      ],
+      "delta_dynamics": -0.006,
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.0,
+        "lucky_confabulation": 0.84,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.0,
+        "hallucinated_miss": 0.16,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.965,
+        "public_bioacoustic_archive": 0.9925,
+        "freesound_public": 0.92,
+        "unseen_private_owned": null
+      }
+    },
+    {
+      "model_id": "ast-audioset-dev-probe",
+      "model_name": "MIT AST AudioSet (Dev-20 Linear Probe)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "probes",
+        "hardware": "colab_a100_80gb",
+        "native_input_hz": 16000,
+        "probe_fit_split": "dev_20",
+        "audio_transform": null
+      },
+      "C_pair": 0.96,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 28.1339,
+      "EAI": 35.8033,
+      "LGI": 1.92,
+      "ba": 0.77,
+      "auroc": 0.8712,
+      "s_disc": 0.6412,
+      "bs": 0.169674,
+      "s_prob": 0.321304,
+      "ece_10": 0.156062,
+      "s_rel": 0.375751,
+      "s_cal": 0.347463,
+      "oce": 0.507101,
+      "fa_bal": 0.0,
+      "s_faith": 0.0,
+      "s_listen": 0.0192,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": null,
+      "c_pair": 0.96,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.8712,
+      "d_prime": 1.651009,
+      "criterion_c": -0.526198,
+      "ci95_auroc": [
+        0.816591,
+        0.927517
+      ],
+      "ci95_ba": [
+        0.704072,
+        0.830083
+      ],
+      "ci95_c_pair": [
+        0.897946,
+        1.0
+      ],
+      "delta_dynamics": -0.026,
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.0,
+        "lucky_confabulation": 0.77,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.0,
+        "hallucinated_miss": 0.23,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.9875,
+        "public_bioacoustic_archive": 0.895,
+        "freesound_public": 0.72,
+        "unseen_private_owned": null
+      }
+    },
+    {
       "model_id": "biolingual-dev-probe",
       "model_name": "BioLingual Bioacoustic CLAP (Dev-20 Linear Probe)",
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "probes",
-        "hf_or_api_id": "davidrrobinson/BioLingual",
-        "input_sample_rate_hz": 48000,
-        "channels": 1,
-        "context_window_s": 10.0,
-        "precision": "fp32_or_fp16",
-        "thinker_only": false,
-        "probe_mode": "dev_linear_probe"
+        "hardware": "colab_a100_80gb",
+        "probe_fit_split": "dev_20",
+        "audio_transform": null
       },
       "C_pair": 0.88,
       "n_matched_pairs": 50,
@@ -164,6 +380,26 @@
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": null,
+      "c_pair": 0.88,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.776,
+      "d_prime": 1.387634,
+      "criterion_c": -0.792275,
+      "ci95_auroc": [
+        0.693882,
+        0.863953
+      ],
+      "ci95_ba": [
+        0.619026,
+        0.78729
+      ],
+      "ci95_c_pair": [
+        0.782609,
+        0.961557
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.0,
         "lucky_confabulation": 0.7,
@@ -181,17 +417,12 @@
     },
     {
       "model_id": "clap-htsat",
-      "model_name": "LAION CLAP HTSAT (Zero-Shot / Probe)",
+      "model_name": "LAION CLAP HTSAT (Zero-Shot)",
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "probes",
-        "hf_or_api_id": "laion/clap-htsat-unfused",
-        "input_sample_rate_hz": 48000,
-        "channels": 1,
-        "context_window_s": 10.0,
-        "precision": "fp32_or_fp16",
-        "thinker_only": false,
-        "probe_mode": "zero_shot"
+        "hardware": "colab_a100_80gb",
+        "mode": "zeroshot"
       },
       "C_pair": 0.76,
       "n_matched_pairs": 50,
@@ -203,17 +434,37 @@
       "auroc": 0.766,
       "s_disc": 0.416,
       "bs": 0.214865,
-      "s_prob": 0.140539,
+      "s_prob": 0.140538,
       "ece_10": 0.150585,
-      "s_rel": 0.397662,
-      "s_cal": 0.236404,
-      "oce": 0.418586,
+      "s_rel": 0.397661,
+      "s_cal": 0.236403,
+      "oce": 0.418587,
       "fa_bal": 0.0,
       "s_faith": 0.0,
       "s_listen": 0.2839,
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": null,
+      "c_pair": 0.76,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.766,
+      "d_prime": 0.788455,
+      "criterion_c": 0.29577,
+      "ci95_auroc": [
+        0.6563,
+        0.857251
+      ],
+      "ci95_ba": [
+        0.554291,
+        0.744898
+      ],
+      "ci95_c_pair": [
+        0.63608,
+        0.87234
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.0,
         "lucky_confabulation": 0.65,
@@ -235,13 +486,8 @@
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "probes",
-        "hf_or_api_id": "justinchuby/BirdNET-onnx",
-        "input_sample_rate_hz": 48000,
-        "channels": 1,
-        "context_window_s": 3.0,
-        "precision": "onnx_fp32",
-        "thinker_only": false,
-        "probe_mode": "zero_shot"
+        "hardware": "colab_a100_80gb",
+        "mode": "zeroshot"
       },
       "C_pair": 0.64,
       "n_matched_pairs": 50,
@@ -255,15 +501,35 @@
       "bs": 0.225137,
       "s_prob": 0.099451,
       "ece_10": 0.122013,
-      "s_rel": 0.511949,
+      "s_rel": 0.511948,
       "s_cal": 0.225641,
-      "oce": 0.414792,
+      "oce": 0.414791,
       "fa_bal": 0.0,
       "s_faith": 0.0,
       "s_listen": 0.133175,
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": null,
+      "c_pair": 0.64,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.6564,
+      "d_prime": 1.15382,
+      "criterion_c": -0.774792,
+      "ci95_auroc": [
+        0.52025,
+        0.791861
+      ],
+      "ci95_ba": [
+        0.572695,
+        0.768
+      ],
+      "ci95_c_pair": [
+        0.465507,
+        0.818316
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.0,
         "lucky_confabulation": 0.67,
@@ -281,17 +547,12 @@
     },
     {
       "model_id": "larger-clap-general",
-      "model_name": "LAION Larger CLAP General (Zero-Shot / Probe)",
+      "model_name": "LAION Larger CLAP General (Zero-Shot)",
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "probes",
-        "hf_or_api_id": "laion/larger_clap_general",
-        "input_sample_rate_hz": 48000,
-        "channels": 1,
-        "context_window_s": 10.0,
-        "precision": "fp32_or_fp16",
-        "thinker_only": false,
-        "probe_mode": "zero_shot"
+        "hardware": "colab_a100_80gb",
+        "mode": "zeroshot"
       },
       "C_pair": 0.72,
       "n_matched_pairs": 50,
@@ -307,13 +568,33 @@
       "ece_10": 0.318519,
       "s_rel": 0.0,
       "s_cal": 0.0,
-      "oce": 0.82344,
+      "oce": 0.823441,
       "fa_bal": 0.0,
       "s_faith": 0.0,
       "s_listen": 0.288625,
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": null,
+      "c_pair": 0.72,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.672,
+      "d_prime": 0.800856,
+      "criterion_c": 0.648703,
+      "ci95_auroc": [
+        0.564564,
+        0.778295
+      ],
+      "ci95_ba": [
+        0.535674,
+        0.706913
+      ],
+      "ci95_c_pair": [
+        0.591837,
+        0.843213
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.0,
         "lucky_confabulation": 0.63,
@@ -330,21 +611,297 @@
       }
     },
     {
+      "model_id": "gemini-4-neon-acp",
+      "model_name": "Gemini 4 Neon (Antigravity ACP)",
+      "provider_openness": "closed_api",
+      "akouo_apparatus": {
+        "transport": "antigravity_acp_read_file",
+        "thought_level": "low",
+        "batch_size": 10
+      },
+      "C_pair": 0.6,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 16.8658,
+      "EAI": 8.235,
+      "LGI": 41.8433,
+      "ba": 0.56,
+      "auroc": 0.623,
+      "s_disc": 0.183,
+      "bs": 0.276816,
+      "s_prob": 0.0,
+      "ece_10": 0.2012,
+      "s_rel": 0.1952,
+      "s_cal": 0.0,
+      "oce": 0.477273,
+      "fa_bal": 0.27625,
+      "s_faith": 0.0,
+      "s_listen": 0.418433,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": 0.15,
+      "c_pair": 0.6,
+      "a_joint_2afc": 0.58,
+      "g_pair_gain": -0.02,
+      "position_bias": 0.02,
+      "reversal_consistency": 0.72,
+      "mean_abs_prob_shift": 0.1155,
+      "signed_prob_shift": -0.0035,
+      "prob_change_rate": 0.75,
+      "valid_only_auroc": 0.623,
+      "d_prime": 0.301961,
+      "criterion_c": 0.20015,
+      "ci95_auroc": [
+        0.472186,
+        0.751201
+      ],
+      "ci95_ba": [
+        0.45098,
+        0.6604
+      ],
+      "ci95_c_pair": [
+        0.418325,
+        0.76
+      ],
+      "ci95_a_joint": [
+        0.444413,
+        0.718893
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.15,
+        "lucky_confabulation": 0.41,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.13,
+        "hallucinated_miss": 0.31,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.5125,
+        "public_bioacoustic_archive": 0.76375,
+        "freesound_public": 0.575,
+        "unseen_private_owned": null
+      }
+    },
+    {
+      "model_id": "gemini-helium-acp",
+      "model_name": "Gemini Helium (Antigravity ACP)",
+      "provider_openness": "closed_api",
+      "akouo_apparatus": {
+        "transport": "antigravity_acp_read_file",
+        "thought_level": "low",
+        "batch_size": 10
+      },
+      "C_pair": 0.59,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 16.7461,
+      "EAI": 9.711,
+      "LGI": 36.7725,
+      "ba": 0.61,
+      "auroc": 0.6058,
+      "s_disc": 0.2158,
+      "bs": 0.259812,
+      "s_prob": 0.0,
+      "ece_10": 0.1528,
+      "s_rel": 0.3888,
+      "s_cal": 0.0,
+      "oce": 0.446667,
+      "fa_bal": 0.287583,
+      "s_faith": 0.0,
+      "s_listen": 0.367725,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": 0.3,
+      "c_pair": 0.59,
+      "a_joint_2afc": 0.6,
+      "g_pair_gain": 0.01,
+      "position_bias": 0.06,
+      "reversal_consistency": 0.8,
+      "mean_abs_prob_shift": 0.1695,
+      "signed_prob_shift": 0.0585,
+      "prob_change_rate": 1.0,
+      "valid_only_auroc": 0.6058,
+      "d_prime": 0.643434,
+      "criterion_c": 0.569992,
+      "ci95_auroc": [
+        0.51492,
+        0.702012
+      ],
+      "ci95_ba": [
+        0.53998,
+        0.687526
+      ],
+      "ci95_c_pair": [
+        0.464253,
+        0.731881
+      ],
+      "ci95_a_joint": [
+        0.45614,
+        0.745098
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.16,
+        "lucky_confabulation": 0.45,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.18,
+        "hallucinated_miss": 0.21,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.62625,
+        "public_bioacoustic_archive": 0.6625,
+        "freesound_public": 0.48,
+        "unseen_private_owned": null
+      }
+    },
+    {
+      "model_id": "gpt-6.3-astra-codex",
+      "model_name": "GPT-6.3 Astra (Codex App-Server)",
+      "provider_openness": "closed_api",
+      "akouo_apparatus": {
+        "transport": "codex_app_server_stdio",
+        "reasoning_effort": "low",
+        "ephemeral": true
+      },
+      "C_pair": 0.65,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 14.7005,
+      "EAI": 5.679,
+      "LGI": 41.1342,
+      "ba": 0.51,
+      "auroc": 0.6162,
+      "s_disc": 0.1262,
+      "bs": 0.268319,
+      "s_prob": 0.0,
+      "ece_10": 0.1657,
+      "s_rel": 0.3372,
+      "s_cal": 0.0,
+      "oce": 0.324082,
+      "fa_bal": 0.256275,
+      "s_faith": 0.0,
+      "s_listen": 0.411342,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": 0.0,
+      "c_pair": 0.65,
+      "a_joint_2afc": 0.73,
+      "g_pair_gain": 0.08,
+      "position_bias": 0.05,
+      "reversal_consistency": 0.9,
+      "mean_abs_prob_shift": 0.026,
+      "signed_prob_shift": -0.022,
+      "prob_change_rate": 0.9,
+      "valid_only_auroc": 0.6162,
+      "d_prime": 0.168343,
+      "criterion_c": 1.570263,
+      "ci95_auroc": [
+        0.507982,
+        0.734894
+      ],
+      "ci95_ba": [
+        0.47726,
+        0.54717
+      ],
+      "ci95_c_pair": [
+        0.536252,
+        0.790042
+      ],
+      "ci95_a_joint": [
+        0.583291,
+        0.851892
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.07,
+        "lucky_confabulation": 0.43,
+        "self_contradiction": 0.01,
+        "coherent_miss": 0.04,
+        "hallucinated_miss": 0.45,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.5475,
+        "public_bioacoustic_archive": 0.64375,
+        "freesound_public": 0.665,
+        "unseen_private_owned": null
+      }
+    },
+    {
+      "model_id": "perch-v2-cuda",
+      "model_name": "Perch v2 CUDA (Zero-Shot Bioacoustic)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "probes",
+        "hardware": "colab_a100_80gb",
+        "mode": "zeroshot"
+      },
+      "C_pair": 0.66,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 11.5846,
+      "EAI": 14.3455,
+      "LGI": 1.92,
+      "ba": 0.63,
+      "auroc": 0.6464,
+      "s_disc": 0.2764,
+      "bs": 0.245252,
+      "s_prob": 0.01899,
+      "ece_10": 0.130251,
+      "s_rel": 0.478995,
+      "s_cal": 0.095374,
+      "oce": 0.32283,
+      "fa_bal": 0.0,
+      "s_faith": 0.0,
+      "s_listen": 0.0192,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": null,
+      "c_pair": 0.66,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.6464,
+      "d_prime": 1.14128,
+      "criterion_c": -1.083795,
+      "ci95_auroc": [
+        0.551977,
+        0.740225
+      ],
+      "ci95_ba": [
+        0.569739,
+        0.693182
+      ],
+      "ci95_c_pair": [
+        0.533265,
+        0.777833
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.0,
+        "lucky_confabulation": 0.63,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.0,
+        "hallucinated_miss": 0.37,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.7725,
+        "public_bioacoustic_archive": 0.63,
+        "freesound_public": 0.47,
+        "unseen_private_owned": null
+      }
+    },
+    {
       "model_id": "minicpm-o-4.5-mlx",
       "model_name": "MiniCPM-o 4.5 (MLX 4-bit)",
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "mlx_audio_llm",
-        "hf_or_api_id": "mlx-community/MiniCPM-o-4_5-4bit",
-        "input_sample_rate_hz": 16000,
-        "channels": 1,
-        "context_window_s": 30.0,
-        "precision": "mlx_4bit",
-        "thinker_only": false,
-        "runtime": "mlx_vlm",
-        "quantization": "mlx_4bit",
-        "temperature": 0.0,
-        "max_new_tokens": 512
+        "quantization": "4bit",
+        "hardware": "apple_m1_max"
       },
       "C_pair": 0.55,
       "n_matched_pairs": 50,
@@ -367,6 +924,26 @@
       "coverage": 0.99,
       "refusal_rate": 0.01,
       "order_flip_rate": 0.0,
+      "c_pair": 0.55,
+      "mean_abs_prob_shift": 0.045,
+      "signed_prob_shift": 0.04,
+      "prob_change_rate": 0.9,
+      "valid_only_auroc": 0.556531,
+      "d_prime": 0.235075,
+      "criterion_c": 1.771972,
+      "ci95_auroc": [
+        0.480895,
+        0.616755
+      ],
+      "ci95_ba": [
+        0.480382,
+        0.548177
+      ],
+      "ci95_c_pair": [
+        0.479156,
+        0.630435
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.07,
         "lucky_confabulation": 0.44,
@@ -383,21 +960,87 @@
       }
     },
     {
+      "model_id": "qwen2.5-omni-7b",
+      "model_name": "Qwen2.5-Omni-7B (A100 BF16)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "hf_audio_llm",
+        "quantization": "bf16",
+        "hardware": "colab_a100_80gb",
+        "thinker_only": true
+      },
+      "C_pair": 0.51,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 8.8369,
+      "EAI": 0.9,
+      "LGI": 32.5475,
+      "ba": 0.51,
+      "auroc": 0.51,
+      "s_disc": 0.02,
+      "bs": 0.490025,
+      "s_prob": 0.0,
+      "ece_10": 0.4905,
+      "s_rel": 0.0,
+      "s_cal": 0.0,
+      "oce": 1.0,
+      "fa_bal": 0.3145,
+      "s_faith": 0.0,
+      "s_listen": 0.325475,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": 0.0,
+      "c_pair": 0.51,
+      "a_joint_2afc": 0.51,
+      "g_pair_gain": 0.0,
+      "position_bias": -0.49,
+      "reversal_consistency": 0.02,
+      "mean_abs_prob_shift": 0.0665,
+      "signed_prob_shift": 0.0665,
+      "prob_change_rate": 0.75,
+      "valid_only_auroc": 0.51,
+      "d_prime": 0.444259,
+      "criterion_c": 2.111639,
+      "ci95_auroc": [
+        0.5,
+        0.534111
+      ],
+      "ci95_ba": [
+        0.5,
+        0.534111
+      ],
+      "ci95_c_pair": [
+        0.5,
+        0.534111
+      ],
+      "ci95_a_joint": [
+        0.5,
+        0.534153
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.36,
+        "lucky_confabulation": 0.15,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.27,
+        "hallucinated_miss": 0.22,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.5,
+        "public_bioacoustic_archive": 0.5,
+        "freesound_public": 0.55,
+        "unseen_private_owned": null
+      }
+    },
+    {
       "model_id": "gemma-4-e4b-mlx",
       "model_name": "Gemma 4 E4B-it (MLX 4-bit)",
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "mlx_audio_llm",
-        "hf_or_api_id": "mlx-community/gemma-4-e4b-it-4bit",
-        "input_sample_rate_hz": 16000,
-        "channels": 1,
-        "context_window_s": 30.0,
-        "precision": "mlx_4bit",
-        "thinker_only": false,
-        "runtime": "mlx_vlm",
-        "quantization": "mlx_4bit",
-        "temperature": 0.0,
-        "max_new_tokens": 512
+        "quantization": "4bit",
+        "hardware": "apple_m1_max"
       },
       "C_pair": 0.51,
       "n_matched_pairs": 50,
@@ -420,6 +1063,26 @@
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": 0.0,
+      "c_pair": 0.51,
+      "mean_abs_prob_shift": 0.025,
+      "signed_prob_shift": 0.025,
+      "prob_change_rate": 0.25,
+      "valid_only_auroc": 0.51,
+      "d_prime": 0.0,
+      "criterion_c": 2.333769,
+      "ci95_auroc": [
+        0.5,
+        0.534153
+      ],
+      "ci95_ba": [
+        0.5,
+        0.5
+      ],
+      "ci95_c_pair": [
+        0.5,
+        0.534153
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.38,
         "lucky_confabulation": 0.12,
@@ -441,16 +1104,8 @@
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "mlx_audio_llm",
-        "hf_or_api_id": "mlx-community/gemma-4-e2b-it-4bit",
-        "input_sample_rate_hz": 16000,
-        "channels": 1,
-        "context_window_s": 30.0,
-        "precision": "mlx_4bit",
-        "thinker_only": false,
-        "runtime": "mlx_vlm",
-        "quantization": "mlx_4bit",
-        "temperature": 0.0,
-        "max_new_tokens": 512
+        "quantization": "4bit",
+        "hardware": "apple_m1_max"
       },
       "C_pair": 0.5,
       "n_matched_pairs": 50,
@@ -473,6 +1128,26 @@
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": 0.0,
+      "c_pair": 0.5,
+      "mean_abs_prob_shift": 0.0,
+      "signed_prob_shift": 0.0,
+      "prob_change_rate": 0.0,
+      "valid_only_auroc": 0.5,
+      "d_prime": 0.0,
+      "criterion_c": 2.333769,
+      "ci95_auroc": [
+        0.5,
+        0.5
+      ],
+      "ci95_ba": [
+        0.5,
+        0.5
+      ],
+      "ci95_c_pair": [
+        0.5,
+        0.5
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.13,
         "lucky_confabulation": 0.37,
@@ -494,15 +1169,9 @@
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "hf_audio_llm",
-        "hf_or_api_id": "Qwen/Qwen2.5-Omni-3B",
-        "input_sample_rate_hz": 16000,
-        "channels": 1,
-        "context_window_s": 30.0,
-        "precision": "fp16_or_bf16",
-        "thinker_only": true,
         "quantization": "bf16",
-        "gpu_tier": "MPS",
-        "gpu_name": "Apple Silicon MPS"
+        "hardware": "apple_m1_max",
+        "thinker_only": true
       },
       "C_pair": 0.5,
       "n_matched_pairs": 50,
@@ -525,6 +1194,26 @@
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": 0.0,
+      "c_pair": 0.5,
+      "mean_abs_prob_shift": 0.0,
+      "signed_prob_shift": 0.0,
+      "prob_change_rate": 0.0,
+      "valid_only_auroc": 0.5,
+      "d_prime": 0.0,
+      "criterion_c": 2.333769,
+      "ci95_auroc": [
+        0.5,
+        0.5
+      ],
+      "ci95_ba": [
+        0.5,
+        0.5
+      ],
+      "ci95_c_pair": [
+        0.5,
+        0.5
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.36,
         "lucky_confabulation": 0.14,
@@ -541,18 +1230,86 @@
       }
     },
     {
+      "model_id": "voxtral-mini-3b",
+      "model_name": "Mistral Voxtral-Mini-3B (A100 BF16)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "hf_audio_llm",
+        "quantization": "bf16",
+        "hardware": "colab_a100_80gb"
+      },
+      "C_pair": 0.54,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 7.5678,
+      "EAI": 3.096,
+      "LGI": 20.6392,
+      "ba": 0.53,
+      "auroc": 0.5388,
+      "s_disc": 0.0688,
+      "bs": 0.42025,
+      "s_prob": 0.0,
+      "ece_10": 0.407,
+      "s_rel": 0.0,
+      "s_cal": 0.0,
+      "oce": 0.880851,
+      "fa_bal": 0.12325,
+      "s_faith": 0.0,
+      "s_listen": 0.206392,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": 0.05,
+      "c_pair": 0.54,
+      "a_joint_2afc": 0.49,
+      "g_pair_gain": -0.05,
+      "position_bias": -0.49,
+      "reversal_consistency": 0.02,
+      "mean_abs_prob_shift": 0.035,
+      "signed_prob_shift": -0.035,
+      "prob_change_rate": 0.05,
+      "valid_only_auroc": 0.5388,
+      "d_prime": 0.347568,
+      "criterion_c": 1.312308,
+      "ci95_auroc": [
+        0.481157,
+        0.604642
+      ],
+      "ci95_ba": [
+        0.482448,
+        0.583333
+      ],
+      "ci95_c_pair": [
+        0.47999,
+        0.610004
+      ],
+      "ci95_a_joint": [
+        0.464241,
+        0.5
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.12,
+        "lucky_confabulation": 0.41,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.05,
+        "hallucinated_miss": 0.42,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.50125,
+        "public_bioacoustic_archive": 0.56875,
+        "freesound_public": 0.55,
+        "unseen_private_owned": null
+      }
+    },
+    {
       "model_id": "biolingual",
-      "model_name": "BioLingual Bioacoustic CLAP",
+      "model_name": "BioLingual Bioacoustic CLAP (Zero-Shot)",
       "provider_openness": "open_weights_local",
       "akouo_apparatus": {
         "backend": "probes",
-        "hf_or_api_id": "davidrrobinson/BioLingual",
-        "input_sample_rate_hz": 48000,
-        "channels": 1,
-        "context_window_s": 10.0,
-        "precision": "fp32_or_fp16",
-        "thinker_only": false,
-        "probe_mode": "zero_shot"
+        "hardware": "colab_a100_80gb",
+        "mode": "zeroshot"
       },
       "C_pair": 0.34,
       "n_matched_pairs": 50,
@@ -565,16 +1322,36 @@
       "s_disc": 0.0,
       "bs": 0.501067,
       "s_prob": 0.0,
-      "ece_10": 0.496648,
+      "ece_10": 0.496649,
       "s_rel": 0.0,
       "s_cal": 0.0,
-      "oce": 0.828789,
+      "oce": 0.82879,
       "fa_bal": 0.0,
       "s_faith": 0.0,
       "s_listen": 0.28445,
       "coverage": 1.0,
       "refusal_rate": 0.0,
       "order_flip_rate": null,
+      "c_pair": 0.34,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.3384,
+      "d_prime": -0.50957,
+      "criterion_c": -0.712637,
+      "ci95_auroc": [
+        0.230077,
+        0.477348
+      ],
+      "ci95_ba": [
+        0.345449,
+        0.510638
+      ],
+      "ci95_c_pair": [
+        0.211492,
+        0.488901
+      ],
+      "prompt_variant": "v0_canonical",
       "failure_modes": {
         "faithful_hit": 0.0,
         "lucky_confabulation": 0.42,
@@ -587,6 +1364,209 @@
         "low_exposure_public": 0.525,
         "public_bioacoustic_archive": 0.1675,
         "freesound_public": 0.37,
+        "unseen_private_owned": null
+      }
+    },
+    {
+      "model_id": "ast-audioset",
+      "model_name": "MIT AST AudioSet (Zero-Shot)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "probes",
+        "hardware": "colab_a100_80gb",
+        "mode": "zeroshot"
+      },
+      "C_pair": 0.64,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 3.426,
+      "EAI": 3.222,
+      "LGI": 3.68,
+      "ba": 0.5,
+      "auroc": 0.5716,
+      "s_disc": 0.0716,
+      "bs": 0.39812,
+      "s_prob": 0.0,
+      "ece_10": 0.399523,
+      "s_rel": 0.0,
+      "s_cal": 0.0,
+      "oce": 0.729055,
+      "fa_bal": 0.221,
+      "s_faith": 0.0,
+      "s_listen": 0.0368,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": null,
+      "c_pair": 0.64,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": 0.5716,
+      "d_prime": 0.0,
+      "criterion_c": 1.049131,
+      "ci95_auroc": [
+        0.463122,
+        0.665449
+      ],
+      "ci95_ba": [
+        0.444413,
+        0.555609
+      ],
+      "ci95_c_pair": [
+        0.458185,
+        0.800098
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.26,
+        "lucky_confabulation": 0.24,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.28,
+        "hallucinated_miss": 0.22,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.6525,
+        "public_bioacoustic_archive": 0.5475,
+        "freesound_public": 0.52,
+        "unseen_private_owned": null
+      }
+    },
+    {
+      "model_id": "gemma-3n-e4b",
+      "model_name": "Google Gemma 3n E4B-it (A100 BF16)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "hf_audio_llm",
+        "quantization": "bf16",
+        "hardware": "colab_a100_80gb"
+      },
+      "C_pair": 0.47,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 1.9629,
+      "EAI": 1.35,
+      "LGI": 3.6517,
+      "ba": 0.53,
+      "auroc": 0.4882,
+      "s_disc": 0.03,
+      "bs": 0.313525,
+      "s_prob": 0.0,
+      "ece_10": 0.2345,
+      "s_rel": 0.062,
+      "s_cal": 0.0,
+      "oce": 0.53617,
+      "fa_bal": 0.240833,
+      "s_faith": 0.0,
+      "s_listen": 0.036517,
+      "coverage": 1.0,
+      "refusal_rate": 0.0,
+      "order_flip_rate": 0.35,
+      "c_pair": 0.47,
+      "mean_abs_prob_shift": 0.2175,
+      "signed_prob_shift": 0.2175,
+      "prob_change_rate": 0.55,
+      "valid_only_auroc": 0.4882,
+      "d_prime": 0.21364,
+      "criterion_c": 0.860602,
+      "ci95_auroc": [
+        0.380974,
+        0.596159
+      ],
+      "ci95_ba": [
+        0.452346,
+        0.608706
+      ],
+      "ci95_c_pair": [
+        0.345144,
+        0.592778
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.19,
+        "lucky_confabulation": 0.34,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.11,
+        "hallucinated_miss": 0.36,
+        "refusal_or_parse_fail": 0.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.48375,
+        "public_bioacoustic_archive": 0.5425,
+        "freesound_public": 0.325,
+        "unseen_private_owned": null
+      }
+    },
+    {
+      "model_id": "audio-flamingo-3",
+      "model_name": "NVIDIA Audio Flamingo 3 (A100 BF16)",
+      "provider_openness": "open_weights_local",
+      "akouo_apparatus": {
+        "backend": "hf_audio_llm",
+        "quantization": "bf16",
+        "hardware": "colab_a100_80gb"
+      },
+      "C_pair": 0.0,
+      "n_matched_pairs": 50,
+      "provisional_grounding": true,
+      "ALI": 0.0,
+      "EAI": 0.0,
+      "LGI": 0.0,
+      "ba": 0.0,
+      "auroc": 0.0,
+      "s_disc": 0.0,
+      "bs": 1.0,
+      "s_prob": 0.0,
+      "ece_10": 1.0,
+      "s_rel": 0.0,
+      "s_cal": 0.0,
+      "oce": 0.0,
+      "fa_bal": 0.0,
+      "s_faith": 0.0,
+      "s_listen": 0.0,
+      "coverage": 0.0,
+      "refusal_rate": 1.0,
+      "order_flip_rate": null,
+      "c_pair": 0.0,
+      "a_joint_2afc": 0.04,
+      "g_pair_gain": 0.04,
+      "position_bias": -0.5,
+      "reversal_consistency": 0.0,
+      "mean_abs_prob_shift": null,
+      "signed_prob_shift": null,
+      "prob_change_rate": null,
+      "valid_only_auroc": null,
+      "d_prime": -4.667537,
+      "criterion_c": -0.0,
+      "ci95_auroc": [
+        0.0,
+        0.0
+      ],
+      "ci95_ba": [
+        0.0,
+        0.0
+      ],
+      "ci95_c_pair": [
+        0.0,
+        0.0
+      ],
+      "ci95_a_joint": [
+        0.0,
+        0.095269
+      ],
+      "prompt_variant": "v0_canonical",
+      "failure_modes": {
+        "faithful_hit": 0.0,
+        "lucky_confabulation": 0.0,
+        "self_contradiction": 0.0,
+        "coherent_miss": 0.0,
+        "hallucinated_miss": 0.0,
+        "refusal_or_parse_fail": 1.0
+      },
+      "strata_auroc": {
+        "low_exposure_public": 0.0,
+        "public_bioacoustic_archive": 0.0,
+        "freesound_public": 0.0,
         "unseen_private_owned": null
       }
     }

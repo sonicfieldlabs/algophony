@@ -1,0 +1,507 @@
+{
+  "schema_version": "0.1.0",
+  "benchmark_version": "0.1.0",
+  "release_tag": "v0.1.0-pilot-calibration",
+  "calibration_only": true,
+  "generated_at": "2026-12-28T22:45:00Z",
+  "v3_first_token_logprobs": {
+    "qwen3-omni-30b-a3b": {
+      "n_passes": 200,
+      "auroc_normal": 0.738,
+      "auroc_reversed": 0.758,
+      "auroc_debiased": 0.7488,
+      "c_pair_debiased": 0.77,
+      "mean_p_normal": 0.013247,
+      "mean_p_reversed": 0.011137,
+      "mean_p_real": 0.000505,
+      "mean_p_synthetic": 0.023878,
+      "per_generator_auroc": {
+        "el_sfx": 0.90375,
+        "stable_audio_3_medium": 0.492353,
+        "stable_audio_3_small_sfx": 0.859412
+      }
+    },
+    "qwen2.5-omni-7b": {
+      "n_passes": 200,
+      "auroc_normal": 0.701,
+      "auroc_reversed": 0.7256,
+      "auroc_debiased": 0.7112,
+      "c_pair_debiased": 0.67,
+      "mean_p_normal": 0.192086,
+      "mean_p_reversed": 0.191688,
+      "mean_p_real": 0.136864,
+      "mean_p_synthetic": 0.24691,
+      "per_generator_auroc": {
+        "el_sfx": 0.930625,
+        "stable_audio_3_medium": 0.448824,
+        "stable_audio_3_small_sfx": 0.767059
+      }
+    },
+    "audio-flamingo-3": {
+      "n_passes": 200,
+      "auroc_normal": 0.7052,
+      "auroc_reversed": 0.665,
+      "auroc_debiased": 0.6662,
+      "c_pair_debiased": 0.64,
+      "mean_p_normal": 0.050456,
+      "mean_p_reversed": 0.504786,
+      "mean_p_real": 0.22779,
+      "mean_p_synthetic": 0.327452,
+      "per_generator_auroc": {
+        "el_sfx": 0.784375,
+        "stable_audio_3_medium": 0.482353,
+        "stable_audio_3_small_sfx": 0.738824
+      }
+    },
+    "gemma-3n-e4b": {
+      "n_passes": 200,
+      "auroc_normal": 0.6006,
+      "auroc_reversed": 0.6174,
+      "auroc_debiased": 0.5976,
+      "c_pair_debiased": 0.56,
+      "mean_p_normal": 0.255332,
+      "mean_p_reversed": 0.842314,
+      "mean_p_real": 0.513644,
+      "mean_p_synthetic": 0.584002,
+      "per_generator_auroc": {
+        "el_sfx": 0.76625,
+        "stable_audio_3_medium": 0.280588,
+        "stable_audio_3_small_sfx": 0.755882
+      }
+    },
+    "voxtral-mini-3b": {
+      "n_passes": 200,
+      "auroc_normal": 0.5696,
+      "auroc_reversed": 0.559,
+      "auroc_debiased": 0.563,
+      "c_pair_debiased": 0.63,
+      "mean_p_normal": 0.427578,
+      "mean_p_reversed": 0.475111,
+      "mean_p_real": 0.435122,
+      "mean_p_synthetic": 0.467568,
+      "per_generator_auroc": {
+        "el_sfx": 0.699375,
+        "stable_audio_3_medium": 0.507647,
+        "stable_audio_3_small_sfx": 0.49
+      }
+    }
+  },
+  "v4_joint_machine_2afc": {
+    "gpt-6.3-astra-codex-hard": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 100,
+      "n_refused": 0,
+      "n_parse_error": 0,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.75,
+      "c_pair": null,
+      "g_pair_gain": null,
+      "position_bias": 0.13,
+      "reversal_consistency": 0.74,
+      "ci95_a_joint": [
+        0.634583,
+        0.843213
+      ],
+      "per_generator_accuracy": {
+        "el_sfx": 0.9375,
+        "stable_audio_3_medium": 0.617647,
+        "stable_audio_3_small_sfx": 0.705882
+      }
+    },
+    "gpt-6.3-astra-codex": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 100,
+      "n_refused": 0,
+      "n_parse_error": 0,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.73,
+      "c_pair": 0.65,
+      "g_pair_gain": 0.08,
+      "position_bias": 0.05,
+      "reversal_consistency": 0.9,
+      "ci95_a_joint": [
+        0.583291,
+        0.851892
+      ],
+      "per_generator_accuracy": {
+        "el_sfx": 0.9375,
+        "stable_audio_3_medium": 0.647059,
+        "stable_audio_3_small_sfx": 0.617647
+      }
+    },
+    "gemini-helium-acp": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 100,
+      "n_refused": 0,
+      "n_parse_error": 0,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.6,
+      "c_pair": 0.59,
+      "g_pair_gain": 0.01,
+      "position_bias": 0.06,
+      "reversal_consistency": 0.8,
+      "ci95_a_joint": [
+        0.45614,
+        0.745098
+      ],
+      "per_generator_accuracy": {
+        "el_sfx": 0.9375,
+        "stable_audio_3_medium": 0.323529,
+        "stable_audio_3_small_sfx": 0.558824
+      }
+    },
+    "gemini-4-neon-acp": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 100,
+      "n_refused": 0,
+      "n_parse_error": 0,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.58,
+      "c_pair": 0.6,
+      "g_pair_gain": -0.02,
+      "position_bias": 0.02,
+      "reversal_consistency": 0.72,
+      "ci95_a_joint": [
+        0.444413,
+        0.718893
+      ],
+      "per_generator_accuracy": {
+        "el_sfx": 0.8125,
+        "stable_audio_3_medium": 0.411765,
+        "stable_audio_3_small_sfx": 0.529412
+      }
+    },
+    "qwen3-omni-30b-a3b": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 100,
+      "n_refused": 0,
+      "n_parse_error": 0,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.56,
+      "c_pair": null,
+      "g_pair_gain": null,
+      "position_bias": 0.12,
+      "reversal_consistency": 0.68,
+      "ci95_a_joint": [
+        0.45614,
+        0.663054
+      ],
+      "per_generator_accuracy": {
+        "el_sfx": 0.9375,
+        "stable_audio_3_medium": 0.235294,
+        "stable_audio_3_small_sfx": 0.529412
+      }
+    },
+    "qwen2.5-omni-7b": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 100,
+      "n_refused": 0,
+      "n_parse_error": 0,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.51,
+      "c_pair": 0.51,
+      "g_pair_gain": 0.0,
+      "position_bias": -0.49,
+      "reversal_consistency": 0.02,
+      "ci95_a_joint": [
+        0.5,
+        0.534153
+      ],
+      "per_generator_accuracy": {
+        "el_sfx": 0.53125,
+        "stable_audio_3_medium": 0.5,
+        "stable_audio_3_small_sfx": 0.5
+      }
+    },
+    "voxtral-mini-3b": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 100,
+      "n_refused": 0,
+      "n_parse_error": 0,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.49,
+      "c_pair": 0.54,
+      "g_pair_gain": -0.05,
+      "position_bias": -0.49,
+      "reversal_consistency": 0.02,
+      "ci95_a_joint": [
+        0.464241,
+        0.5
+      ],
+      "per_generator_accuracy": {
+        "el_sfx": 0.5,
+        "stable_audio_3_medium": 0.5,
+        "stable_audio_3_small_sfx": 0.470588
+      }
+    },
+    "audio-flamingo-3": {
+      "n_pairs": 50,
+      "n_presentations": 100,
+      "n_valid": 7,
+      "n_refused": 0,
+      "n_parse_error": 93,
+      "n_reversals": 50,
+      "a_joint_2afc": 0.04,
+      "c_pair": 0.0,
+      "g_pair_gain": 0.04,
+      "position_bias": -0.5,
+      "reversal_consistency": 0.0,
+      "ci95_a_joint": [
+        0.0,
+        0.095269
+      ],
+      "per_generator_accuracy": {
+        "stable_audio_3_small_sfx": 0.571429
+      }
+    }
+  },
+  "v1_neutral_analyst": {
+    "gpt-6.3-astra-codex": {
+      "ALI": 16.0917,
+      "EAI": 8.415,
+      "LGI": 38.1867,
+      "ba": 0.52,
+      "auroc": 0.667,
+      "c_pair": 0.69,
+      "d_prime": 0.403418,
+      "criterion_c": 1.687801,
+      "per_generator_auroc": {
+        "el_sfx": 0.884766,
+        "stable_audio_3_medium": 0.444637,
+        "stable_audio_3_small_sfx": 0.653979
+      }
+    },
+    "qwen2.5-omni-7b": {
+      "ALI": 7.219,
+      "EAI": 0.9,
+      "LGI": 26.0758,
+      "ba": 0.51,
+      "auroc": 0.51,
+      "c_pair": 0.51,
+      "d_prime": 0.444259,
+      "criterion_c": 2.111639,
+      "per_generator_auroc": {
+        "el_sfx": 0.5,
+        "stable_audio_3_medium": 0.5,
+        "stable_audio_3_small_sfx": 0.529412
+      }
+    }
+  },
+  "bandwidth_16khz_ablation": {
+    "biolingual_16k_dev_probe": {
+      "ALI": 20.6266,
+      "EAI": 17.2881,
+      "ba": 0.69,
+      "auroc": 0.6632,
+      "c_pair": 0.7,
+      "d_prime": 1.253244,
+      "strata_auroc": {
+        "low_exposure_public": 0.5525,
+        "public_bioacoustic_archive": 0.9075,
+        "freesound_public": 0.49,
+        "unseen_private_owned": null
+      }
+    },
+    "biolingual_16k_zeroshot": {
+      "ALI": 7.219,
+      "EAI": 0.0,
+      "ba": 0.43,
+      "auroc": 0.424,
+      "c_pair": 0.42,
+      "d_prime": -0.348476,
+      "strata_auroc": {
+        "low_exposure_public": 0.6725,
+        "public_bioacoustic_archive": 0.22,
+        "freesound_public": 0.3,
+        "unseen_private_owned": null
+      }
+    },
+    "birdnet-onnx_16k_zeroshot": {
+      "ALI": 11.3781,
+      "EAI": 10.71,
+      "ba": 0.64,
+      "auroc": 0.598,
+      "c_pair": 0.56,
+      "d_prime": 1.763694,
+      "strata_auroc": {
+        "low_exposure_public": 0.4525,
+        "public_bioacoustic_archive": 0.725,
+        "freesound_public": 0.54,
+        "unseen_private_owned": null
+      }
+    },
+    "clap-htsat_16k_dev_probe": {
+      "ALI": 27.0917,
+      "EAI": 25.8917,
+      "ba": 0.68,
+      "auroc": 0.7848,
+      "c_pair": 0.9,
+      "d_prime": 0.938272,
+      "strata_auroc": {
+        "low_exposure_public": 0.8825,
+        "public_bioacoustic_archive": 0.8275,
+        "freesound_public": 0.8,
+        "unseen_private_owned": null
+      }
+    },
+    "clap-htsat_16k_zeroshot": {
+      "ALI": 17.9419,
+      "EAI": 13.95,
+      "ba": 0.59,
+      "auroc": 0.72,
+      "c_pair": 0.7,
+      "d_prime": 0.625369,
+      "strata_auroc": {
+        "low_exposure_public": 0.6875,
+        "public_bioacoustic_archive": 0.76,
+        "freesound_public": 0.71,
+        "unseen_private_owned": null
+      }
+    },
+    "larger-clap-general_16k_dev_probe": {
+      "ALI": 28.9927,
+      "EAI": 28.1237,
+      "ba": 0.73,
+      "auroc": 0.8108,
+      "c_pair": 0.9,
+      "d_prime": 1.211634,
+      "strata_auroc": {
+        "low_exposure_public": 0.925,
+        "public_bioacoustic_archive": 0.9075,
+        "freesound_public": 0.7,
+        "unseen_private_owned": null
+      }
+    },
+    "larger-clap-general_16k_zeroshot": {
+      "ALI": 18.354,
+      "EAI": 14.31,
+      "ba": 0.6,
+      "auroc": 0.718,
+      "c_pair": 0.72,
+      "d_prime": 0.680672,
+      "strata_auroc": {
+        "low_exposure_public": 0.7275,
+        "public_bioacoustic_archive": 0.815,
+        "freesound_public": 0.69,
+        "unseen_private_owned": null
+      }
+    },
+    "perch-v2-cuda_16k_dev_probe": {
+      "ALI": 31.4509,
+      "EAI": 40.0345,
+      "ba": 0.81,
+      "auroc": 0.946,
+      "c_pair": 1.0,
+      "d_prime": 1.943944,
+      "strata_auroc": {
+        "low_exposure_public": 0.97,
+        "public_bioacoustic_archive": 0.9925,
+        "freesound_public": 0.81,
+        "unseen_private_owned": null
+      }
+    },
+    "perch-v2-cuda_16k_zeroshot": {
+      "ALI": 10.0169,
+      "EAI": 12.3225,
+      "ba": 0.59,
+      "auroc": 0.646,
+      "c_pair": 0.7,
+      "d_prime": 0.900653,
+      "strata_auroc": {
+        "low_exposure_public": 0.755,
+        "public_bioacoustic_archive": 0.585,
+        "freesound_public": 0.54,
+        "unseen_private_owned": null
+      }
+    }
+  },
+  "algophony_hard_encoder_ablation": {
+    "ast-audioset_hard_fit_hard_dev_probe": {
+      "ba": 0.76,
+      "auroc": 0.8732,
+      "c_pair": 0.94,
+      "per_generator_auroc": {
+        "el_sfx": 1.0,
+        "stable_audio_3_medium": 0.743945,
+        "stable_audio_3_small_sfx": 0.802768
+      }
+    },
+    "ast-audioset_hard_fit_native_dev_probe": {
+      "ba": 0.71,
+      "auroc": 0.8452,
+      "c_pair": 0.92,
+      "per_generator_auroc": {
+        "el_sfx": 0.980469,
+        "stable_audio_3_medium": 0.747405,
+        "stable_audio_3_small_sfx": 0.778547
+      }
+    },
+    "clap-htsat_hard_fit_hard_dev_probe": {
+      "ba": 0.71,
+      "auroc": 0.8384,
+      "c_pair": 0.92,
+      "per_generator_auroc": {
+        "el_sfx": 0.96875,
+        "stable_audio_3_medium": 0.66436,
+        "stable_audio_3_small_sfx": 0.865052
+      }
+    },
+    "clap-htsat_hard_fit_native_dev_probe": {
+      "ba": 0.73,
+      "auroc": 0.8452,
+      "c_pair": 0.92,
+      "per_generator_auroc": {
+        "el_sfx": 0.914062,
+        "stable_audio_3_medium": 0.747405,
+        "stable_audio_3_small_sfx": 0.889273
+      }
+    },
+    "larger-clap-general_hard_fit_hard_dev_probe": {
+      "ba": 0.78,
+      "auroc": 0.8756,
+      "c_pair": 0.88,
+      "per_generator_auroc": {
+        "el_sfx": 0.976562,
+        "stable_audio_3_medium": 0.757785,
+        "stable_audio_3_small_sfx": 0.885813
+      }
+    },
+    "larger-clap-general_hard_fit_native_dev_probe": {
+      "ba": 0.78,
+      "auroc": 0.8768,
+      "c_pair": 0.9,
+      "per_generator_auroc": {
+        "el_sfx": 0.933594,
+        "stable_audio_3_medium": 0.802768,
+        "stable_audio_3_small_sfx": 0.885813
+      }
+    },
+    "perch-v2-cuda_hard_fit_hard_dev_probe": {
+      "ba": 0.88,
+      "auroc": 0.9584,
+      "c_pair": 0.94,
+      "per_generator_auroc": {
+        "el_sfx": 0.984375,
+        "stable_audio_3_medium": 0.913495,
+        "stable_audio_3_small_sfx": 0.972318
+      }
+    },
+    "perch-v2-cuda_hard_fit_native_dev_probe": {
+      "ba": 0.84,
+      "auroc": 0.9596,
+      "c_pair": 0.96,
+      "per_generator_auroc": {
+        "el_sfx": 0.984375,
+        "stable_audio_3_medium": 0.927336,
+        "stable_audio_3_small_sfx": 0.968858
+      }
+    }
+  }
+}
