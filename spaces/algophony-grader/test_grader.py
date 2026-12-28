@@ -268,7 +268,7 @@ def test_hub_key_requires_sha_and_token_and_checks_exact_bytes(tmp_path, monkeyp
 
     path = tmp_path / "key.jsonl"
     _write_sealed_key(path)
-    monkeypatch.setenv("SEALED_KEY_HF_REPO", "lab/keys")
+    monkeypatch.setenv("SEALED_KEY_HF_REPO", "sonicfield/algophony-bench-sealed")
     monkeypatch.setenv("SEALED_KEY_HF_FILENAME", "key.jsonl")
     monkeypatch.setenv("HF_TOKEN", "read-only")
     calls = []
@@ -283,7 +283,7 @@ def test_hub_key_requires_sha_and_token_and_checks_exact_bytes(tmp_path, monkeyp
     assert not calls
     monkeypatch.setenv("SEALED_KEY_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
     config = SealedGraderConfig.from_env()
-    assert calls == [dict(repo_id="lab/keys", filename="key.jsonl", repo_type="dataset", token="read-only")]
+    assert calls == [dict(repo_id="sonicfield/algophony-bench-sealed", filename="key.jsonl", repo_type="dataset", token="read-only")]
     assert SealedGrader(config).expected_primary_count == 10
     path.write_bytes(path.read_bytes() + b"\n")
     with pytest.raises(GraderError, match="integrity"):

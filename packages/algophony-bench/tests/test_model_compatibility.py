@@ -153,6 +153,9 @@ def test_notebooks_resolve_hub_secret_before_load(monkeypatch, capsys):
             "git+https://github.com/sonicfieldlabs/algophony.git@main#subdirectory=packages/algophony-bench"
             in source[0]
         )
+        notebook = path.read_text()
+        assert "sonicfield/algophony-bench" in notebook and "sonicfield/algophony-grader" in notebook
+        assert "sonicfieldlabs/algophony-" not in notebook and "sonicfieldlabs-algophony-" not in notebook
         scope = {}
         exec(source[0], scope)
         assert scope["hf_token"] == "test-secret"

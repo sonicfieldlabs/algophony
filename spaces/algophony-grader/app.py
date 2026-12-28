@@ -304,6 +304,10 @@ def build_gradio_blocks() -> gr.Blocks:
 
     with gr.Blocks(title="The Algophony Test — Sealed Grader & Leaderboard", analytics_enabled=False) as demo:
         gr.Markdown("# The Algophony Test — Acousmatic Turing Test & Epistemic Listening Benchmark")
+        gr.Markdown(
+            "[Benchmark dataset](https://huggingface.co/datasets/sonicfield/algophony-bench) · "
+            "[Grader Space](https://huggingface.co/spaces/sonicfield/algophony-grader)"
+        )
         if is_preview:
             gr.Markdown(
                 "> **ILLUSTRATIVE SCHEMA PREVIEW — NOT LIVE BENCHMARK DATA.** "

@@ -50,9 +50,36 @@ standardized, shortcut-audited acoustic channel (`32 kHz` mono, `10.000 s` exact
 
 Read the full specification in [`docs/algophony-test-protocol.md`](docs/algophony-test-protocol.md)
 and the split-licensed Hugging Face dataset card in [`benchmark/DATASET_CARD.md`](benchmark/DATASET_CARD.md).
-The `/algophony-test` view in `apps/web/` ships with an explicitly labeled
-`ILLUSTRATIVE SCHEMA PREVIEW` (`benchmark/exports/algophony-test-leaderboard.preview.json`)
-until a live `algophony-test-leaderboard.json` export is mounted.
+The [Pilot v0.1 leaderboard](benchmark/exports/algophony-test-leaderboard.json)
+is for calibration only. Gate 1 and the Gate 2 bandwidth probe remain blocked.
+The [schema preview](benchmark/exports/algophony-test-leaderboard.preview.json)
+contains illustrative profiles.
+
+### Phase 5 machine listening
+
+Download [`sonicfield/algophony-bench`](https://huggingface.co/datasets/sonicfield/algophony-bench)
+and submit blind predictions to [`sonicfield/algophony-grader`](https://huggingface.co/spaces/sonicfield/algophony-grader).
+Keep `sonicfield/algophony-bench-sealed` on the grading side. Model runs need only
+the labeled `dev` split and blind `eval_public` files.
+
+V0 uses the original listener role. V1 removes the field-recording prior.
+V2 adds labeled dev anchors. V3 compares first-token A/B log probabilities.
+V4 presents both twins together in both orders. Compare joint machine 2AFC
+accuracy $A_{\text{joint}}$ with independent ranking $C_{\text{pair}}$ on the
+same pairs and report $G_{\text{pair}}=A_{\text{joint}}-C_{\text{pair}}$.
+
+Run the same item IDs on Algophony-Native and Algophony-Hard to measure
+$\Delta_{\text{dynamics}}$ (Native minus Hard AUROC). Repeat with `--resample-16k`
+to control bandwidth. Estimate $\Delta_{\text{codec}}$ from the change in
+synthetic probability on sample-aligned real recordings and their codec
+round trips. The [calibration protocol](docs/algophony-test-protocol.md#51-pilot-v01-calibration-amendment)
+includes the local Hard build and shortcut audits.
+
+On Colab, use [01](notebooks/01_run_api_benchmarks.ipynb) for API runs,
+an A100 with [02](notebooks/02_run_open_audio_llms.ipynb) for open models,
+and [03](notebooks/03_probes_and_shortcut_audit.ipynb) for probes.
+For a sweep, start with `python scripts/colab_bench_runner.py --help`, verify
+the dev run, then checkpoint each model, prompt and audio condition separately.
 
 ## Current capabilities
 

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 from algophony_bench.contracts import (
     BENCHMARK_SCHEMA_VERSION,
@@ -83,7 +84,7 @@ def _project_track1_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "model_name": row.get("model_name", model_id),
         "provider_openness": _resolve_openness(row.get("provider_openness"), model_id),
         "akouo_apparatus": row.get("akouo_apparatus", {}),
-        "C_pair": row.get("C_pair"),
+        "C_pair": row.get("C_pair", row.get("c_pair")),
         "n_matched_pairs": row.get("n_matched_pairs"),
         "provisional_grounding": bool(
             row.get("provisional_grounding", True) or row.get("shared_reference_cards")
@@ -106,6 +107,12 @@ def _project_track1_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "coverage": row["coverage"],
         "refusal_rate": row["refusal_rate"],
         "order_flip_rate": row.get("order_flip_rate"),
+        **{k: row[k] for k in (
+            "c_pair", "a_joint_2afc", "g_pair_gain", "position_bias", "reversal_consistency",
+            "mean_abs_prob_shift", "signed_prob_shift", "prob_change_rate", "valid_only_auroc",
+            "d_prime", "criterion_c", "ci95_auroc", "ci95_ba", "ci95_c_pair", "ci95_a_joint",
+            "delta_codec", "delta_residual", "delta_dynamics", "prompt_variant", "audio_transform",
+        ) if k in row},
         "failure_modes": row["failure_modes"],
         "strata_auroc": row.get("strata_auroc", {s: None for s in CONTAMINATION_STRATA}),
     }
@@ -241,7 +248,7 @@ def build_leaderboard_export(
         schema_version=BENCHMARK_SCHEMA_VERSION,
         benchmark_version=benchmark_version,
         is_illustrative_preview=bool(is_illustrative_preview),
-        generated_at=datetime.now(timezone.utc).isoformat(),
+        generated_at=datetime.now(UTC).isoformat(),
         dataset_summary=summary,
         track1_models=t1_rows,
         track2_generators=t2_rows,

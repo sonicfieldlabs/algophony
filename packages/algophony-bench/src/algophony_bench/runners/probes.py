@@ -1,17 +1,18 @@
-"""Embedding & bioacoustic probe backend (CLAP, BioLingual, Perch / BirdNET)."""
+"""Audio-text, AudioSet, bioacoustic and self-supervised encoder probes."""
 
 from __future__ import annotations
 
 import json
 import math
 import os
-from typing import Any
+import sys
+from typing import Any, ClassVar, Self
 
 import numpy as np
 
 from algophony_bench.dataset import EvaluationClip
 from algophony_bench.registry import resolve_model_spec
-from algophony_bench.runners.base import BaseAudioRunner
+from algophony_bench.runners.base import BaseAudioRunner, load_audio_for_runner
 
 # Contrastive zero-shot prompts for CLAP / BioLingual
 REAL_ZERO_SHOT_PROMPTS: tuple[str, ...] = (
@@ -35,7 +36,19 @@ LAYER_PROMPTS: dict[str, tuple[str, str]] = {
 
 
 class AudioProbeRunner(BaseAudioRunner):
-    """Zero-shot & embedding-probe runner for CLAP, BioLingual, and Perch/BirdNET."""
+    """Common scoring, dev fitting and result cache for all encoder backends."""
+
+    def __new__(cls, model: str = "clap-htsat", **kwargs: Any) -> Self:
+        # Preserve direct AudioProbeRunner(model=...) construction as well as create_runner.
+        target = cls
+        if cls is AudioProbeRunner:
+            target = {
+                "perch_saved_model": PerchSavedModelProbe,
+                "ast": ASTAudioProbe,
+                "beats": SSLProbe,
+                "eat": SSLProbe,
+            }.get(resolve_model_spec(model).loader_kind, cls)
+        return super().__new__(target)
 
     def __init__(
         self,
@@ -48,7 +61,9 @@ class AudioProbeRunner(BaseAudioRunner):
         temperature: float = 1.0,
         token: str | None = None,
         revision: str | None = None,
+        audio_transform: str | None = None,
     ) -> None:
+        super().__init__(audio_transform=audio_transform)
         spec = resolve_model_spec(model)
         if spec.backend != "probes":
             raise ValueError(f"Model {model!r} belongs to backend {spec.backend!r}, not 'probes'.")
@@ -64,6 +79,7 @@ class AudioProbeRunner(BaseAudioRunner):
         self.revision = revision or spec.revision
         self.local_model_path = local_model_path
         self.temperature = max(1e-4, float(temperature))
+        self._encoder: Any = None
         self._clap_model: Any = None
         self._clap_processor: Any = None
         self._perch_session: Any = None
@@ -74,11 +90,15 @@ class AudioProbeRunner(BaseAudioRunner):
         app = self.spec.akouo_apparatus()
         app["revision"] = self.revision
         app["probe_mode"] = "dev_linear_probe" if self.linear_weights is not None else "zero_shot"
+        if self.linear_weights is None and self.spec.loader_kind in {"beats", "eat"}:
+            app["probe_mode"] = "embedding_only"
         return app
 
     def extract_embedding(self, clip: EvaluationClip) -> np.ndarray:
         """Extract a fixed-dimensional audio embedding for zero-leakage dev-split linear probing."""
         wav, sr = self._load_waveform(clip)
+        if self.spec.loader_kind in {"perch_saved_model", "ast", "beats", "eat"}:
+            return self._infer_encoder(wav)[0]
         if self.model_id == "birdnet-onnx":
             logits, _ = self._run_birdnet_windows(wav, sr)
             # Summary features from 6,522-species BirdNET logits (mean/max/std/entropy)
@@ -104,6 +124,8 @@ class AudioProbeRunner(BaseAudioRunner):
         """Fit an L2-regularized logistic probe STRICTLY on dev clips (zero eval leakage)."""
         if len(dev_clips) != len(dev_labels) or len(dev_clips) < 4:
             raise ValueError("fit_linear_probe requires >=4 paired (dev_clips, dev_labels).")
+        if any((clip.metadata or {}).get("split", "dev") != "dev" for clip in dev_clips):
+            raise ValueError("fit_linear_probe only accepts dev clips")
         from sklearn.linear_model import LogisticRegression  # type: ignore[import-not-found]
 
         feats = np.stack([self.extract_embedding(c) for c in dev_clips], axis=0)
@@ -131,21 +153,25 @@ class AudioProbeRunner(BaseAudioRunner):
     def _load_waveform(self, clip: EvaluationClip) -> tuple[np.ndarray, int]:
         if clip.audio_path is None or not clip.audio_path.exists():
             raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
-        try:
-            import soundfile as sf  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError("AudioProbeRunner requires `soundfile` (`algophony-bench[probes]`).") from exc
+        return load_audio_for_runner(clip.audio_path, self.spec.sample_rate_hz, self.audio_transform)
 
-        wav, sr = sf.read(str(clip.audio_path), dtype="float32", always_2d=False)
-        if wav.ndim > 1:
-            wav = np.mean(wav, axis=1)
-        if int(sr) != self.spec.sample_rate_hz:
-            from scipy.signal import resample_poly
+    def _hub_kwargs(self) -> dict[str, Any]:
+        return {"token": self._token, "revision": self.revision, "local_files_only": self.local_files_only}
 
-            g = math.gcd(int(sr), self.spec.sample_rate_hz)
-            wav = resample_poly(wav, self.spec.sample_rate_hz // g, int(sr) // g).astype(np.float32)
-            sr = self.spec.sample_rate_hz
-        return wav, int(sr)
+    def _infer_encoder(self, wav: np.ndarray) -> tuple[np.ndarray, float | None, str]:
+        raise NotImplementedError
+
+    def _score_encoder(self, wav: np.ndarray) -> tuple[float, list[dict[str, str]], str]:
+        if self.linear_weights is None and self.spec.loader_kind in {"beats", "eat"}:
+            raise ValueError(f"{self.model_id} is embedding-only. Call fit_linear_probe on labeled dev clips first.")
+        emb, score, note = self._infer_encoder(wav)
+        if self.linear_weights is not None:
+            logit = float(np.dot(emb, self.linear_weights) + self.linear_bias)
+            score = 1 / (1 + math.exp(-np.clip(logit, -30, 30)))
+            note = f"Dev linear probe on {len(emb)}-dimensional embeddings (logit={logit:.3f})."
+        if score is None or not np.isfinite(score):
+            raise ValueError(f"Invalid {self.model_id} score")
+        return float(score), [], note
 
     def _ensure_clap(self) -> tuple[Any, Any]:
         if self._clap_model is not None:
@@ -336,23 +362,29 @@ class AudioProbeRunner(BaseAudioRunner):
         phase: str,
         order_flipped: bool = False,
     ) -> str:
-        cached = self._clip_cache.get(clip.item_id)
+        key = f"{self.audio_transform}:{clip.item_id}" if self.audio_transform else clip.item_id
+        cached = self._clip_cache.get(key)
         if cached is None:
             wav, sr = self._load_waveform(clip)
-            if self.model_id == "perch-bioacoustic":
+            if self.spec.loader_kind in {"perch_saved_model", "ast", "beats", "eat"}:
+                cached = self._score_encoder(wav)
+            elif self.model_id == "perch-bioacoustic":
                 cached = self._score_perch_anomaly(wav, sr)
             elif self.model_id == "birdnet-onnx":
                 cached = self._score_birdnet_anomaly(wav, sr)
             else:
                 cached = self._score_clap_zero_shot(wav, sr)
-            self._clip_cache[clip.item_id] = cached
+            self._clip_cache[key] = cached
 
         p_syn, sources, note = cached
 
         verdict = "SYNTHETIC_SOUNDSCAPE" if p_syn > 0.5 else "REAL_FIELD_RECORDING"
 
+        summary = f"Embedding probe ({self.model_name}) acoustic profile."
+        if sources:
+            summary += " Top inferred layers: " + ", ".join(s["label"] for s in sources) + "."
         phase_a = {
-            "scene_summary": f"Embedding probe ({self.model_name}) acoustic profile with top inferred layers: {', '.join(s['label'] for s in sources)}.",
+            "scene_summary": summary,
             "source_inventory": sources,
             "acoustic_observations": [note],
         }
@@ -370,8 +402,169 @@ class AudioProbeRunner(BaseAudioRunner):
                 }
             ],
             "undetermined": ["fine-grained ecological causality (non-generative encoder probe)"],
-            "rationale": f"Encoder probe calibrated probability p_synthetic={p_syn:.4f}. {note}",
+            "rationale": f"Encoder probe score p_synthetic={p_syn:.4f}. {note}",
         }
         if phase == "compact":
             return json.dumps({"phase_a": phase_a, "phase_b": phase_b})
         return json.dumps(phase_b)
+
+
+class PerchSavedModelProbe(AudioProbeRunner):
+    """Perch v2 SavedModel with the same two non-overlapping windows in both bandwidth conditions."""
+
+    def __init__(self, model: str = "perch-v2-cuda", **kwargs: Any) -> None:
+        super().__init__(model, **kwargs)
+
+    def _ensure_perch(self) -> Any:
+        if self._encoder is not None:
+            return self._encoder
+        try:
+            import tensorflow as tf
+        except ImportError as exc:
+            raise RuntimeError("Install tensorflow[and-cuda]>=2.20 on a Linux GPU runtime for Perch v2.") from exc
+        if not sys.platform.startswith("linux") or not tf.config.list_physical_devices("GPU"):
+            raise RuntimeError("perch-v2-cuda requires Linux with a TensorFlow-visible CUDA GPU.")
+        source = self.local_model_path
+        if not source:
+            from huggingface_hub import snapshot_download
+
+            source = snapshot_download(
+                repo_id=self.spec.hf_or_api_id, **self._hub_kwargs(),
+                allow_patterns=["saved_model.pb", "variables/*", "assets/*", "fingerprint.pb"],
+            )
+        self._encoder = tf.saved_model.load(source)
+        return self._encoder
+
+    def _infer_encoder(self, wav: np.ndarray) -> tuple[np.ndarray, float, str]:
+        model = self._ensure_perch()
+        window = 5 * self.spec.sample_rate_hz
+        segment = wav[:2 * window]
+        batch = np.pad(segment, (0, 2 * window - len(segment))).reshape(2, window)
+        serve = model.signatures["serving_default"]
+        outputs = serve(inputs=batch)
+        emb = np.asarray(outputs["embedding"], dtype=np.float32)
+        logits = np.asarray(outputs.get("label", outputs.get("logits")), dtype=np.float64)
+        if (emb.ndim != 2 or emb.shape[0] != 2 or logits.ndim != 2 or logits.shape[0] != 2
+                or logits.shape[1] < 2 or not np.isfinite(emb).all() or not np.isfinite(logits).all()):
+            raise ValueError("Perch v2 requires a finite embedding and species logits for each 5s window")
+        probs = np.exp(logits - logits.max(axis=1, keepdims=True))
+        probs /= probs.sum(axis=1, keepdims=True)
+        entropy = -(probs * np.log(np.maximum(probs, 1e-30))).sum(axis=1) / math.log(logits.shape[1])
+        score = float(np.clip(entropy.mean(), 0, 1))
+        return emb.mean(axis=0), score, f"Perch v2 mean normalized species entropy (2 x 5s)={score:.4f}."
+
+
+class ASTAudioProbe(AudioProbeRunner):
+    """AST pooled class/distillation representation and a heuristic AudioSet class contrast."""
+
+    MUSIC: ClassVar[set[str]] = {"music", "musical instrument", "synthesizer", "electronic music", "synthetic singing"}
+    FIELD: ClassVar[set[str]] = {"animal", "wild animals", "bird", "insect", "wind", "rain", "water", "ocean",
+             "bird vocalization, bird call, bird song", "nature", "thunderstorm", "stream"}
+
+    def __init__(self, model: str = "ast-audioset", **kwargs: Any) -> None:
+        super().__init__(model, **kwargs)
+
+    def _ensure_ast(self) -> tuple[Any, Any]:
+        if self._encoder is None:
+            try:
+                import torch
+                from transformers import (
+                    AutoFeatureExtractor,
+                    AutoModelForAudioClassification,
+                )
+            except ImportError as exc:
+                raise RuntimeError("Install algophony-bench[hf] and torchaudio for AST.") from exc
+            source = self.local_model_path or self.spec.hf_or_api_id
+            processor = AutoFeatureExtractor.from_pretrained(source, **self._hub_kwargs())
+            model = AutoModelForAudioClassification.from_pretrained(source, **self._hub_kwargs())
+            self._encoder = (model.eval().to("cuda" if torch.cuda.is_available() else "cpu"), processor)
+        return self._encoder
+
+    def _infer_encoder(self, wav: np.ndarray) -> tuple[np.ndarray, float, str]:
+        model, processor = self._ensure_ast()
+        import torch
+
+        inputs = processor(wav, sampling_rate=self.spec.sample_rate_hz, return_tensors="pt")
+        with torch.inference_mode():
+            result = model(**inputs.to(model.device), output_hidden_states=True, return_dict=True)
+        emb = result.hidden_states[-1][0, :2].float().mean(dim=0).cpu().numpy()
+        logits = result.logits[0].float().cpu().numpy()
+        labels = {str(label).strip().lower(): int(i) for i, label in model.config.id2label.items()}
+
+        def group_peak(group: set[str]) -> float:
+            indices = [labels[name] for name in group if name in labels]
+            if not indices:
+                raise ValueError("AST checkpoint is missing required AudioSet labels")
+            return float(np.max(logits[indices]))
+
+        delta = group_peak(self.MUSIC) - group_peak(self.FIELD)
+        score = 1.0 / (1.0 + math.exp(-np.clip(delta / self.temperature, -30, 30)))
+        return emb, score, f"AudioSet music/synth vs nature-field peak-logit contrast={delta:+.3f}."
+
+
+class SSLProbe(AudioProbeRunner):
+    """BEATs and EAT embeddings. No synthetic-origin class is assumed for either encoder."""
+
+    def _ensure_ssl(self) -> Any:
+        if self._encoder is not None:
+            return self._encoder
+        try:
+            import torch
+            import torchaudio  # noqa: F401
+        except (ImportError, OSError) as exc:
+            raise RuntimeError("Install matching torch and torchaudio builds for BEATs/EAT.") from exc
+
+        if self.spec.loader_kind == "beats":
+            try:
+                from BEATs import BEATs, BEATsConfig
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Add the beats directory from https://github.com/microsoft/unilm to PYTHONPATH "
+                    "and install its requirements before loading BEATs."
+                ) from exc
+            path = self.local_model_path
+            if not path:
+                from huggingface_hub import hf_hub_download
+
+                path = hf_hub_download(
+                    repo_id=self.spec.hf_or_api_id, filename="BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt",
+                    **self._hub_kwargs(),
+                )
+            checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+            model = BEATs(BEATsConfig(checkpoint["cfg"]))
+            model.load_state_dict(checkpoint["model"])
+            model.predictor = None  # Return frame embeddings instead of AS2M class probabilities.
+        else:
+            try:
+                from transformers import AutoModel
+
+                model = AutoModel.from_pretrained(
+                    self.local_model_path or self.spec.hf_or_api_id,
+                    trust_remote_code=True, **self._hub_kwargs(),
+                )
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Install transformers and the EAT dependencies from https://github.com/cwx-worst-one/EAT."
+                ) from exc
+        self._encoder = model.eval().to("cuda" if torch.cuda.is_available() else "cpu")
+        return self._encoder
+
+    def _infer_encoder(self, wav: np.ndarray) -> tuple[np.ndarray, None, str]:
+        model = self._ensure_ssl()
+        import torch
+
+        audio = torch.from_numpy(wav).unsqueeze(0).to(next(model.parameters()).device)
+        with torch.inference_mode():
+            if self.spec.loader_kind == "beats":
+                frames, _ = model.extract_features(audio)
+            else:
+                from torchaudio.compliance.kaldi import fbank
+
+                mel = fbank(
+                    audio - audio.mean(), sample_frequency=16000, htk_compat=True, use_energy=False,
+                    window_type="hanning", num_mel_bins=128, dither=0.0, frame_shift=10,
+                )
+                mel = torch.nn.functional.pad(mel[:1024], (0, 0, 0, max(0, 1024 - len(mel))))
+                frames = model.extract_features(((mel + 4.268) / (2 * 4.569))[None, None])
+            emb = frames[0].float().cpu().numpy()
+        return emb.reshape(-1, emb.shape[-1]).mean(axis=0), None, ""

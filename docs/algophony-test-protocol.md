@@ -287,11 +287,113 @@ Matched synthetic prompts are compiled from Foundry's dual captions + DSP summar
 
 Pilot results are for calibration only. Keep each combination of audio condition and prompt variant separate. The following comparisons leave the ALI, EAI and LGI weights unchanged.
 
-**Audio conditions.** Algophony-Native retains the within-clip dynamics of the standardized mono channel in §4.1. Algophony-Hard is a dynamics-matched ablation on the same ecological twins. Match short-term level variation and crest factor within each pair, keeping clip identity, split, bandwidth, duration and integrated loudness fixed. Record the processing settings and residual differences, then rerun Gates 0–2 separately for each condition. Compare the same model on the same pairs. A score drop on Hard measures sensitivity to the changed dynamics. It cannot establish which acoustic cue the listener used.
+#### Algophony-Native and Algophony-Hard
+
+Algophony-Native is the frozen, standardized WAV from §4.1. In Pilot v0.1,
+ElevenLabs SFX used lossless `pcm_44100` and matched loudness, yet had a
+median crest factor of 13.09 dB against 16.96 dB for its real twins. The
+Gate 1a AUROC was 0.9867 for `el_sfx` and 0.6633 for `stable_audio_3_medium`.
+The engineering probe can use many cues besides crest. Hard tests the
+sensitivity of those results to a common mastering process.
+
+**Local calibration build.** The maintainer runs the following commands
+with Python 3.12 and `ffprobe` available. The Native directory contains
+`public/{dev,eval_public}/manifest.jsonl`, split-relative WAVs and
+`sealed/key_eval_public.jsonl`. A staged tree can instead contain labeled
+`dev` and `eval_public` manifests with assigned IDs and redistribution
+permissions. Package raw pairs first so the comparison has fixed IDs.
+
+```bash
+python -m pip install -r requirements.txt scipy pyloudnorm scikit-learn
+python scripts/build_hard_ablation.py \
+  --release-dir .algophony/release-v0.1 --out-dir .algophony/release-v0.1-hard \
+  --seed 42 --audit-permutations 40
+python scripts/build_hard_ablation.py \
+  --release-dir .algophony/release-v0.1 --out-dir .algophony/release-v0.1-hard-pink \
+  --seed 42 --audit-permutations 40 --pink-noise
+```
+
+The builder refuses existing or overlapping destinations, checks WAV hashes
+and key coverage, and retains every item in its original split and order.
+The companion carries fresh PCM hashes, manifest checksums and a separate
+sealed key. Keep `hard_ablation_report.json` and `sealed/` private.
+Only `public/eval_public/` goes to the evaluator for blind prediction.
+Diagnostics and hidden clips stay outside the comparison.
+
+- **Common support.** On Native `dev` only, intersect the real and synthetic
+  ranges of crest factor, true peak, 99% power rolloff, the Gate 1a LRA proxy
+  and fifth-percentile frame RMS. The default uses the observed extremes.
+  Freeze these five intervals before examining `eval_public`. Keep a pair
+  in the support analysis only if both members satisfy every interval.
+  Report retained and total pairs by generator and habitat, including zeros.
+  This marginal overlap check leaves both full audit populations intact.
+- **Symmetric mastering.** Both twins receive the same seed derived from
+  the global seed and `matched_pair_id`. A centered 40 ms broadband RMS
+  detector drives a 4:1 compressor with a 6 dB soft knee centered 3 dB
+  below clip RMS. The linked soft limiter uses the same seeded 8–10 dB
+  crest ceiling on each twin. Clips below the ceiling remain unexpanded.
+  The optional pink condition mixes the same noise realization at −54 dBFS
+  RMS into both level-matched twins. Compare Hard with and without this bed
+  at fixed seed. Both conditions end with two-pass EBU R128 normalization
+  to −23 LUFS, deterministic TPDF dither and a 44-byte-header PCM16 WAV.
+  Recheck the written audio within 0.1 LU of target and at or below −1.5 dBTP.
+- **Audit comparison.** Rerun Gates 0, 1a, 1b and 2 on both full conditions,
+  including the 16 kHz probe. For calibration, Gate 2 uses the within-clip
+  standardized temporal MFCC and mel-contrast descriptor. Its 0.92 threshold
+  is provisional. Report the descriptor alongside each cosine and keep
+  CLAP or Perch comparisons separate. Record median absolute within-pair gaps,
+  the dev bounds and mask, and `gate1a_auroc_drop` pooled and by generator.
+  Each drop subtracts the Hard maximum probe AUROC from the Native maximum
+  at the audit's four-decimal precision. A negative drop means separation
+  increased. A skipped fit yields `null`. As in the original Gate 1a audit,
+  each generator probe uses all primary real clips in the audit pool.
+  A completed calibration build may still have blocking gates.
+
+For a listener, hold model, prompt, order and item coverage fixed and report
+$\Delta_{\text{dynamics}}=\mathrm{AUROC}_{\text{Native}}-\mathrm{AUROC}_{\text{Hard}}$.
+Distinguish this model contrast from the engineering probe drop. A change
+shows sensitivity to the intervention. It cannot isolate a particular cue.
+
+**Common bandwidth.** Repeat each condition with `--resample-16k`. Convert
+to 16 kHz mono before any model-specific resampling, including for an encoder
+expecting a higher rate. Record `audio_transform`, input manifest digest
+and actual model rate. Keep this comparison separate from the Gate 2 probe.
+
+**Codec controls.** For each uniquely linked, sample-aligned SAME round trip
+$c$ of real crop $r$, compute $\Delta_{\text{codec}}=\operatorname{mean}(p_c-p_r)$
+using valid single-clip synthetic probabilities. For triples with synthetic
+twin $s$, report $\Delta_{\text{residual}}=\operatorname{mean}(p_s-p_c)$.
+Verify source, crop boundaries, rate and sample count. Exclude ambiguous
+links, misaligned controls and missing predictions. Report aligned control
+and triple counts, with `null` for an empty comparison. Keep these controls
+out of the primary score.
 
 Report `gate2_max_cross_class_sim` and `gate2_max_cross_split_sim` independently. The legacy `gate2_max_cross_sim` preserves the cross-class measure. Keep `gate2_passed` explicit, including `null` for an unevaluated gate. Any `allow_audit_fail_override` must remain visible and disqualifies the run from release.
 
-**Prompt comparison.** V0 (`v0_canonical`) assigns the Phase A role of acoustic ecologist and field-recording listener. V1 (`v1_neutral_analyst`) removes that documentary prior and asks an audio analyst to report audible evidence without assuming a production process. Keep the Phase A response schema, Phase B instructions, clip order and choice-order audit fixed. Save separate checkpoints and compare changes in verdict bias, coverage and pair concordance. The run manifest records `prompt_variant` and `prompt_template_sha256`. Both orders of the Phase B user template enter the hash with a fixed placeholder for each clip's transcript.
+#### Elicitation variants and machine 2AFC
+
+| Variant | Controlled change |
+| --- | --- |
+| V0 `v0_canonical` | Original acoustic ecologist and field-recording listener role. |
+| V1 `v1_neutral_analyst` | A neutral audio analyst reports audible evidence. Hold the Phase A schema and Phase B audit fixed. |
+| V2 `v2_anchored` | Introduce one real and one synthetic labeled dev anchor only in Phase B. Rotate generator and presentation order. Exclude the target family and draw the anchors from different families. |
+| V3 `v3_forced_ab_logprob` | Force an A/B origin choice. Map both first-token log probabilities back to classes after each option swap. |
+| V4 `v4_joint_2afc` | Present the two matched WAVs together, ask which is real, then swap the waveforms with identical blind instructions. |
+
+Record `prompt_variant`, template hash, model revision, anchor IDs where
+applicable and separate checkpoints. In V3 report
+$p_{\mathrm{synthetic}}=\exp(\ell_s)/(\exp(\ell_s)+\exp(\ell_r))$
+conditional on the two alternatives. Require both token scores. If the
+backend lacks them, mark V3 unavailable. Treat V3 and V4 as discrimination
+diagnostics and keep their outputs separate from grounded two-phase scores.
+
+On valid single-clip order repeats, let $d_i=p_i^{\text{flipped}}-p_i^{\text{primary}}$.
+Report the mean of $|d_i|$, the signed mean and the fraction with $d_i\ne0$
+alongside the verdict flip rate. Retain coverage and the primary failure
+policy when reporting signed Hautus $d'$ and criterion $c$ with synthetic
+as the positive class. Report `valid_only_auroc` separately. Bootstrap
+95% intervals for AUROC and balanced accuracy by recording family, keeping
+twins and repeated presentations together.
 
 **Matched-pair concordance.** For every primary real–synthetic comparison $(r,s)$ with the same nonempty `matched_pair_id`, let $v_{rs}=1$ when both primary predictions are valid and zero otherwise. For $N$ such comparisons report
 
@@ -300,7 +402,18 @@ $$C_{\text{pair}} = \frac{1}{N}\sum_{(r,s)} v_{rs}
 
 An invalid or missing prediction gives its comparison zero credit. Equal valid probabilities receive half credit for ranking. An exact $p_i=0.50$ still loses the individual binary decision. Report `C_pair` and `n_matched_pairs`, using `null` for concordance when $N=0$. Diagnostic controls and flipped probes never enter this denominator.
 
-For generator comparisons use real clips belonging to that generator's complete pairs in the cohort, including for bootstrap intervals and coupled gaps. Use the pooled real clips only if the slice has no matched counterparts. The human-rated primary pool defines the gap denominator. Missing, invalid and tied model decisions count as misses on synthetic clips and false alarms on real clips. Only observed pairwise votes support Elo. Leave `elo_rating` and `delta_elo` null without them.
+For V4, $A_{\text{joint}}$ is the fraction of all presentations that select
+the real recording. Refusals and parse failures receive zero credit.
+For the same physical pairs, compute $C_{\text{pair}}$ from independent
+single-clip predictions once per pair. Report
+$G_{\text{pair}}=A_{\text{joint}}-C_{\text{pair}}$ only when both estimates
+exist. Position bias is the fraction of valid choices selecting A minus
+0.5. Reversal consistency is the fraction of double presentations selecting
+the same recording in both orders. Include pair, presentation, valid-choice
+and reversal counts. Use `c_pair`, `a_joint_2afc` and `g_pair_gain` in the
+leaderboard. Legacy `C_pair` remains readable.
+
+For model and human comparisons by generator, use the real clips from that generator's complete pairs in the cohort, including for bootstrap intervals and coupled gaps. Use the pooled real clips only if the slice has no matched counterparts. The human-rated primary pool defines the gap denominator. Missing, invalid and tied model decisions count as misses on synthetic clips and false alarms on real clips. Only observed pairwise votes support Elo. Leave `elo_rating` and `delta_elo` null without them.
 
 **Grounding disclosure.** The offline judge compares text to reference cards. It cannot independently verify the sound. A card shared between twins may describe an intended scene without confirming each audible event. Mark either case `provisional_grounding: true` on the model row and in the dataset summary. Report this limitation alongside LGI and the composites. For independent qualification, review each clip's card against the audio and calibrate the blinded judge panel against experts. Calibration requires at least ten paired binary decisions, both classes from each side, $\kappa\ge0.70$ and $\alpha\ge0.75$. Undefined agreement cannot pass.
 
@@ -308,8 +421,8 @@ For generator comparisons use real clips belonging to that generator's complete 
 
 | Phase | Planned work | Evidence for completion |
 | --- | --- | --- |
-| 5 | Freeze the pilot pairs and render Native and Hard. | Versioned manifests, SHA-256 checksums and separate shortcut audits. |
-| 6 | Run V0 and V1 on both conditions and review the reference cards. | Reproducible scorecards, pair counts, coverage and judge calibration. |
+| 5 | Freeze pilot pairs, render Hard and prepare V0–V4 and the common-bandwidth controls. | Versioned manifests, SHA-256 checksums and separate shortcut audits. |
+| 6 | Run supported V0–V4 comparisons on both conditions and review the reference cards. | Reproducible scorecards, pair counts, coverage and judge calibration. |
 | 7 | Collect blinded human ratings and optional pairwise votes. | Cohort counts, reliability, crossed intervals and matched human–machine gaps. |
 | 8 | Qualify the release candidate on the held-out split. | Passing gates without override, reviewed provenance, sealed grading and an explicit release decision. |
 
@@ -364,12 +477,54 @@ algophony-bench export-leaderboard \
 
 The Hub downloader requires the `hf` extra or `huggingface-hub`. It resolves the requested revision to a commit, fetches `SHA256SUMS`, the selected JSONL manifest and original WAVs, then verifies them before evaluation. For an OpenAI-compatible provider use `--backend openai --model <provider-model> --base-url <api-root> --api-key-env <variable-name>`. The environment variable holds the key.
 
-### 6.3 Turnkey Google Colab Notebooks
+### 6.3 A100 Colab workflow
 
-- [`notebooks/01_run_api_benchmarks.ipynb`](../notebooks/01_run_api_benchmarks.ipynb) — CPU-only Gemini 3.8 Flash and 3.5 Flash-Lite & `gpt-audio-1.5` runner with instant `dev` scorecard and sealed submission export.
-- [`notebooks/02_run_open_audio_llms.ipynb`](../notebooks/02_run_open_audio_llms.ipynb) — Auto-detects Colab GPU VRAM (T4 15 GB / L4 22.5 GB / A100 40 GB), selects compatible quantization / Thinker-only flags across open-weights Audio LLMs (`Qwen2.5-Omni-3B/7B`, `Qwen2-Audio-7B`, `google/gemma-3n-E4B-it`, `nvidia/audio-flamingo-3`, `mispeech/midashenglm-7b-0804-bf16`, `DeSTA2.5-Audio`, `mistralai/Voxtral-Mini-3B-2507`, `moonshotai/Kimi-Audio-7B-Instruct`, `Qwen3-Omni-30B-A3B-Instruct`), and checkpoints to Google Drive.
-- [`notebooks/03_probes_and_shortcut_audit.ipynb`](../notebooks/03_probes_and_shortcut_audit.ipynb) — Runs CLAP / BioLingual / Perch probes and inspects the container and pooled DSP probe on labeled dev clips.
+Use a pinned checkout and a pinned [`sonicfield/algophony-bench`](https://huggingface.co/datasets/sonicfield/algophony-bench)
+revision. Store `HF_TOKEN` and any required provider keys in Colab secrets.
+The private `sonicfield/algophony-bench-sealed` key belongs on the grading
+side. Keep it out of model notebooks, shared Drive folders and checkpoints.
+
+1. Use [01](../notebooks/01_run_api_benchmarks.ipynb) for API models on CPU.
+   Verify download checksums and a small labeled dev run before submitting
+   a full split.
+2. Select an A100 GPU runtime for [02](../notebooks/02_run_open_audio_llms.ipynb).
+   Check `nvidia-smi`, available memory and model access. Record model revision,
+   precision and quantization. Start with a dev batch and save checkpoints to
+   persistent storage before moving to blind input.
+3. Use [03](../notebooks/03_probes_and_shortcut_audit.ipynb) for embedding
+   baselines and dev shortcut probes. Keep dev probe scores separate from
+   the full maintainer audit.
+4. For scripted runs, inspect `python scripts/colab_bench_runner.py --help`
+   from the checkout root. Use a separate output directory per model, split,
+   prompt and audio condition. Verify the manifest hash, continue only an
+   identical configuration after interruption, and validate every completed
+   submission before grading. Record unsupported variants as unavailable.
+
+From a Colab terminal in the checkout, preview the A100 plan, then run
+the 20-clip dev check. The second command loads models and uses GPU time.
+
+```bash
+python scripts/colab_bench_runner.py --wave audio-llms-a100 --smoke-dev \
+  --run-2afc --run-logprobs --dry-run
+python scripts/colab_bench_runner.py --wave audio-llms-a100 --smoke-dev \
+  --models voxtral-mini-3b --prompt-variants v0_canonical,v1_neutral_analyst \
+  --run-2afc --run-logprobs --checkpoint-dir ./runs/native
+```
+
+For the blind run, replace `--smoke-dev` with `--split eval_public`. With
+`--run-2afc`, pass `--pairs` a maintainer-prepared, label-free JSONL containing
+only `pair_id`, `clip_a_id` and `clip_b_id` in randomized order. Never infer
+twins from manifest position. For Hard, point `--manifest` to the companion's
+`public/eval_public/manifest.jsonl` and switch to `--checkpoint-dir ./runs/hard`.
+Repeat with `--resample-16k` for common bandwidth. For V2, use
+`algophony-bench run` with `--prompt-variant v2_anchored` and `--anchors`
+pointing to the corresponding labeled dev manifest.
 
 ### 6.4 Sealed `eval_public` Submission (HF Space Grader)
 
-Submit your validated `submission.jsonl` (with manifest SHA-256 binding) via `algophony-bench submit` or directly on the hosted Hugging Face Space (`spaces/algophony-grader` / `sonicfieldlabs/algophony-grader`). The sealed grader verifies exact `item_id` coverage and returns aggregate `ALI`, `EAI`, `LGI`, failure-mode rates, and stratum breakdowns **without ever disclosing per-item ground-truth labels**.
+Submit your validated `submission.jsonl` with its manifest SHA-256 via
+`algophony-bench submit` or the [`sonicfield/algophony-grader` Space](https://huggingface.co/spaces/sonicfield/algophony-grader).
+The grader verifies exact `item_id` coverage and returns aggregate `ALI`,
+`EAI`, `LGI`, failure-mode rates and stratum breakdowns. Use a grader bound
+to the matching manifest and key for each audio condition. Native and Hard
+share IDs but have different checksums. The response excludes per-item labels.
