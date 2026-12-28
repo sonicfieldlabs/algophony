@@ -7,6 +7,7 @@ without the earworm checkout); in the Sonic Field monorepo layout the sibling
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -243,7 +244,7 @@ class AkousmataSourceTests(unittest.TestCase):
         self.assertEqual(self.store.record_sha256(rid), initial)
 
     @unittest.skipUnless(HAVE_GOVERNED_IO, "governed Auditum IO not available")
-    def test_export_checks_current_release_for_the_requested_audience(self):
+    def test_metadata_excludes_inline_audio_before_and_after_audience_revocation(self):
         root = Path(self.tmp.name)
         audio = b"retained clip"
         digest = hashlib.sha256(audio).hexdigest()
@@ -253,11 +254,29 @@ class AkousmataSourceTests(unittest.TestCase):
         )
         rec["created_at"] = "2020-01-01T00:00:00Z"
         rec["provenance"]["consent_status"] = "owned"
+        capture = {
+            "wav_base64": base64.b64encode(audio).decode(),
+            "audio_base64": base64.b64encode(b"second private clip").decode(),
+        }
+        rec["extensions"]["capture"] = capture
         rid = self.store.put(rec)
         opts = {
             "store": self.store, "target_projection": "redacted", "include_audio": True,
             "media_release_audience": "research", "media_release_authority": "steward",
         }
+        def check_metadata():
+            path = root / "metadata.auditum"
+            path.write_bytes(akousmata_source.export_eval_auditum(rid, **{**opts, "include_audio": False}))
+            archive = auditum.load_container(path)
+            self.assertFalse(any(m["status"] == "embedded" for m in archive.manifest["media"]))
+            contents = archive.manifest_raw + b"".join(archive.payloads.values())
+            for key, encoded in capture.items():
+                self.assertNotIn(key.encode(), contents)
+                self.assertNotIn(encoded.encode(), contents)
+                self.assertNotIn(base64.b64decode(encoded), contents)
+            self.assertEqual(self.store.get(rid)["extensions"]["capture"], capture)
+
+        check_metadata()
         sent = akousmata_source.export_eval_auditum(rid, **opts)
         grant = root / "grant.auditum"
         grant.write_bytes(sent)
@@ -274,6 +293,7 @@ class AkousmataSourceTests(unittest.TestCase):
         }, created_at="2020-01-02T00:00:00Z")
         withdrawal = auditum.pack(bundle, root / "withdrawal.auditum").read_bytes()
         import_auditum(self.store, withdrawal)
+        check_metadata()
         with self.assertRaisesRegex(ValueError, "revoked"):
             akousmata_source.export_eval_auditum(rid, **opts)
         self.assertTrue(akousmata_source.export_eval_auditum(
