@@ -127,7 +127,10 @@ jobs:
               print(f"{path}: parsed {len(code)} code cells")
           PY
       - name: Install Space runtime alongside the checkout SDK
-        run: python3 -m pip install -r spaces/algophony-grader/requirements.txt "httpx>=0.27,<1"
+        run: |
+          grep -Ev '^\s*algophony-bench(\s|@|[<>=!~]|$)' spaces/algophony-grader/requirements.txt > /tmp/space-runtime-requirements.txt
+          python3 -m pip install -r /tmp/space-runtime-requirements.txt "httpx>=0.27,<1"
+          python3 -m pip install --no-deps -e packages/algophony-bench
       - run: python3 -m pytest spaces/algophony-grader/test_grader.py
       - name: Import the Space and check unconfigured grader readiness
         working-directory: spaces/algophony-grader
