@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 from scripts.export_release import check_public_export_data_policy
-from scripts.prepare_public_export import excluded, export_paths
+from scripts.prepare_public_export import excluded, export_paths, sanitize_text_files
 
 
 PRIVATE_FILES = (
@@ -51,3 +51,14 @@ def test_archive_requires_inventory_and_reapplies_denylist(tmp_path: Path):
     (tmp_path / ".env.production.local").touch()
     (tmp_path / ".algophony-export-files").write_text("README.md\n.env.production.local\n")
     assert export_paths(tmp_path) == ["README.md"]
+
+
+def test_home_path_sanitization_preserves_item_schema(tmp_path: Path):
+    schema = Path(__file__).resolve().parents[1] / "schemas/algophony-test-item.schema.json"
+    exported = tmp_path / schema.name
+    exported.write_bytes(schema.read_bytes())
+    readme = tmp_path / "README.md"
+    readme.write_text("/" + "Users/example-user/sample.wav")
+    assert sanitize_text_files(tmp_path, dry_run=False) == ["README.md"]
+    assert readme.read_text() == "$HOME/sample.wav"
+    assert exported.read_bytes() == schema.read_bytes()

@@ -179,7 +179,8 @@ def sanitize_text_files(out_dir: Path, dry_run: bool) -> list[str]:
         except Exception:
             continue
         updated = text
-        updated = re.sub(r"/U[s]ers/[^/\s]+/", "$HOME/", updated)
+        # A regex alternation between home-directory prefixes is not a username.
+        updated = re.sub(r"/U[s]ers/(?!\|/)[^/\s]+/", "$HOME/", updated)
         if updated != text:
             changed.append(path.relative_to(out_dir).as_posix())
             if not dry_run:

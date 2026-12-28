@@ -16,6 +16,8 @@
     "coupled_gaps"
   ],
   "properties": {
+    "release_tier": { "type": ["string", "null"], "minLength": 1 },
+    "provisional_grounding": { "type": ["boolean", "null"] },
     "schema_version": {
       "type": "string",
       "minLength": 1
@@ -50,6 +52,8 @@
         "contamination_strata"
       ],
       "properties": {
+        "release_tier": { "type": ["string", "null"], "minLength": 1 },
+        "provisional_grounding": { "type": ["boolean", "null"] },
         "split": { "type": "string" },
         "total_clips": { "type": "integer", "minimum": 0 },
         "real_clips": { "type": "integer", "minimum": 0 },
@@ -94,8 +98,7 @@
             "gate1_pooled_auroc",
             "gate1_worst_generator_auroc",
             "gate1_worst_generator",
-            "gate1_pooled_ba",
-            "gate2_max_cross_sim"
+            "gate1_pooled_ba"
           ],
           "properties": {
             "gate0_passed": { "type": ["boolean", "null"] },
@@ -105,7 +108,10 @@
             "gate1_worst_generator": { "type": ["string", "null"] },
             "gate1_pooled_ba": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
             "gate2_passed": { "type": ["boolean", "null"] },
-            "gate2_max_cross_sim": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 }
+            "allow_audit_fail_override": { "type": ["boolean", "null"] },
+            "gate2_max_cross_sim": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0, "description": "Legacy cross-class cosine maximum." },
+            "gate2_max_cross_class_sim": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 },
+            "gate2_max_cross_split_sim": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 }
           }
         },
         "contamination_strata": {
@@ -159,6 +165,7 @@
         ],
         "properties": {
           "model_id": { "type": "string", "minLength": 1 },
+          "provisional_grounding": { "type": ["boolean", "null"] },
           "model_name": { "type": "string", "minLength": 1 },
           "provider_openness": {
             "type": "string",

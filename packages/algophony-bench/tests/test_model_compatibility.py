@@ -69,7 +69,8 @@ def test_probe_does_not_manipulate_half_tie(value):
 
 
 def test_gateway_cli_and_neutral_prompt(tmp_path, temp_dataset_bundle, monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "gateway-secret")
+    gateway_token = "gateway-secret"
+    monkeypatch.setenv("OPENROUTER_API_KEY", gateway_token)
     monkeypatch.setenv("OPENAI_API_KEY", "other-secret")
     client = Mock()
     client.return_value.chat.completions.create.return_value = SimpleNamespace(
@@ -105,7 +106,7 @@ def test_gateway_cli_and_neutral_prompt(tmp_path, temp_dataset_bundle, monkeypat
         )
         == 0
     )
-    client.assert_called_once_with(api_key="gateway-secret", base_url=endpoint)
+    client.assert_called_once_with(api_key=gateway_token, base_url=endpoint)
     calls = client.return_value.chat.completions.create.call_args_list
     assert len(calls) == 2
     assert calls[0].kwargs["model"] == model
@@ -114,7 +115,7 @@ def test_gateway_cli_and_neutral_prompt(tmp_path, temp_dataset_bundle, monkeypat
     assert "field-recording" not in messages[0]["content"]
     assert messages[1]["content"][1]["input_audio"]["format"] == "wav"
     sidecar = out.with_suffix(".run_manifest.json").read_text()
-    assert "gateway-secret" not in sidecar and "other-secret" not in sidecar
+    assert gateway_token not in sidecar and "other-secret" not in sidecar
     assert json.loads(sidecar)["prompt_template_sha256"] == prompts.prompt_template_sha256("v1_neutral_analyst")
     assert read_jsonl(out)[0]["meta"]["prompt_variant"] == "v1_neutral_analyst"
     with pytest.raises(ValueError, match="different prompt variant"):
