@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
-import struct
+import wave
 import sys
 import tempfile
 import types
@@ -73,7 +73,7 @@ class _Resp:
 
 class ElevenLabsHardeningTests(unittest.TestCase):
     def test_defaults_to_pcm_44100_and_wraps_clean_riff_wav(self):
-        raw_pcm = struct.pack("<256h", *[i % 100 for i in range(256)])
+        raw_pcm = b"\x00\x01" * (44100 * 10)
         seen = []
 
         def fake_post(url, params=None, json=None, headers=None, timeout=None):
@@ -93,7 +93,35 @@ class ElevenLabsHardeningTests(unittest.TestCase):
         self.assertTrue(riff["valid"])
         self.assertEqual(riff["sample_rate"], 44100)
         self.assertEqual(riff["channels"], 1)
-        self.assertEqual(riff["n_samples"], 256)
+        self.assertEqual(riff["n_samples"], 441000)
+
+    def test_pcm_exact_stereo_duration_and_misalignment_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("workers.adapters.elevenlabs_sfx.requests.post") as post:
+            adapter = ElevenLabsSFXAdapter(api_key="k", storage_dir=tmp)
+            for length in (0, 201, 44100 * 2 - 2, 44100 * 2 + 1, 44100 * 4 - 2, 44100 * 4 + 4):
+                post.return_value = _Resp(content=bytes(length))
+                with self.assertRaisesRegex(GenerationError, "PCM16"):
+                    adapter.generate(PROMPT, {"duration_seconds": 1})
+                self.assertFalse(list(Path(tmp).glob("*")))
+            post.return_value = _Resp(content=bytes(44100 * 4))
+            meta = adapter.generate(PROMPT, {"duration_seconds": 1})
+            riff = parse_riff_chunks(Path(tmp) / f"{meta['audio_id']}.wav")
+            self.assertEqual((riff["channels"], riff["n_samples"]), (2, 44100))
+            post.return_value = _Resp(content=bytes(44100 * 2), headers={"Content-Type": "audio/mpeg"})
+            with self.assertRaisesRegex(GenerationError, "PCM16"):
+                adapter.generate(PROMPT, {"duration_seconds": 1})
+
+    def test_strict_qualification_never_retries_as_mp3(self):
+        for env, kwargs, params in (({}, {"allow_mp3_fallback": False}, {}),
+                                    ({"ALGOPHONY_ELEVENLABS_ALLOW_MP3_FALLBACK": "false"}, {}, {}),
+                                    ({}, {}, {"allow_mp3_fallback": False})):
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env), patch(
+                "workers.adapters.elevenlabs_sfx.requests.post", return_value=_Resp(403)
+            ) as post:
+                adapter = ElevenLabsSFXAdapter(api_key="k", storage_dir=tmp, **kwargs)
+                with self.assertRaisesRegex(GenerationError, "HTTP 403"):
+                    adapter.generate(PROMPT, params)
+                self.assertEqual(post.call_count, 1)
 
     def test_falls_back_to_mp3_on_403_tier_error(self):
         calls = []
@@ -131,6 +159,34 @@ class ElevenLabsHardeningTests(unittest.TestCase):
 
 
 class StabilityAsyncAndFormatTests(unittest.TestCase):
+    def test_post_time_is_part_of_async_deadline(self):
+        target = "workers.adapters.stable_audio_25_stability."
+        adapter = StableAudio3StabilityAdapter(api_key="k")
+        with patch(target + "time.monotonic", side_effect=[0, 1.1]), patch(
+            target + "requests.post", return_value=_Resp(202, json_data={"id": "late"})
+        ) as post, patch(target + "requests.get") as get:
+            with self.assertRaisesRegex(GenerationError, "timeout"):
+                adapter.generate(PROMPT, {"timeout_seconds": 1})
+            self.assertEqual(post.call_args.kwargs["timeout"], 1.0)
+            get.assert_not_called()
+
+    def test_poll_deadline_caps_request_and_sleep_and_rejects_late_success(self):
+        target = "workers.adapters.stable_audio_25_stability."
+        adapter = StableAudio25StabilityAdapter(api_key="k")
+        with patch(target + "time.monotonic", side_effect=[0, 0.25, 0.5, 1]), patch(
+            target + "requests.get", return_value=_Resp(202)
+        ) as get, patch(target + "time.sleep") as sleep:
+            with self.assertRaisesRegex(GenerationError, "timeout"):
+                adapter._poll_async_result("id", {}, 10, 1)
+            self.assertEqual(get.call_count, 1)
+            self.assertEqual(get.call_args.kwargs["timeout"], 0.75)
+            sleep.assert_called_once_with(0.5)
+        with patch(target + "time.monotonic", side_effect=[0, 0, 2]), patch(
+            target + "requests.get", return_value=_Resp(200)
+        ):
+            with self.assertRaisesRegex(GenerationError, "timeout"):
+                adapter._poll_async_result("id", {}, 10, 1)
+
     def test_sa25_defaults_output_format_to_wav(self):
         captured = {}
 
@@ -198,6 +254,36 @@ class StabilityAsyncAndFormatTests(unittest.TestCase):
 
 
 class StableAudio3LocalTests(unittest.TestCase):
+    def test_python_backend_rejects_invalid_input_before_model_loading(self):
+        fake_audio = types.SimpleNamespace(load=MagicMock(side_effect=RuntimeError("bad audio")))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"torch": MagicMock(), "torchaudio": fake_audio}):
+            src = Path(tmp) / "broken.wav"
+            src.touch()
+            adapter = StableAudio3LocalAdapter(backend="python", storage_dir=tmp)
+            with patch.object(adapter, "_load_python_model") as model, self.assertRaisesRegex(GenerationError, "invalid_audio"):
+                adapter.generate(PROMPT, {"mode": "inpaint_hybrid", "init_audio_path": str(src),
+                                          "inpaint_mask_start_seconds": [0], "inpaint_mask_end_seconds": [10]})
+            model.assert_not_called()
+
+    def test_invalid_init_and_mask_ranges_rejected_before_model_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = StableAudio3LocalAdapter(backend="python", storage_dir=tmp)
+            src = Path(tmp) / "broken.wav"
+            src.write_bytes(b"invalid")
+            params = {"mode": "inpaint_hybrid", "duration_seconds": 10, "init_audio_path": str(src)}
+            for mask in ([], [(-1, 1)], [(2, 2)], [(4, 3)], [(1, 11)], [(1, float("nan"))], [(1,)]):
+                with self.assertRaisesRegex(GenerationError, "0 <= start"):
+                    adapter.generate(PROMPT, {**params, "inpaint_ranges": mask})
+            with self.assertRaisesRegex(GenerationError, "paired ranges"):
+                adapter.generate(PROMPT, {**params, "inpaint_mask_start_seconds": [0, 3],
+                                          "inpaint_mask_end_seconds": [2]})
+            with patch("workers.adapters.stable_audio_3_local.shutil.which", return_value=None):
+                with self.assertRaisesRegex(GenerationError, "invalid_audio"):
+                    adapter._prepare_mlx_init_wav(str(src), Path(tmp), 10)
+            with patch("workers.adapters.stable_audio_3_local.subprocess.run"):
+                with self.assertRaisesRegex(GenerationError, "invalid_audio"):
+                    adapter._prepare_mlx_init_wav(str(src), Path(tmp), 10)
+
     def _make_fake_mlx_bin(self, tmp: Path) -> Path:
         script = tmp / "fake_sa3"
         script.write_text(
@@ -222,7 +308,9 @@ class StableAudio3LocalTests(unittest.TestCase):
             tmp_path = Path(tmp)
             mlx_bin = self._make_fake_mlx_bin(tmp_path)
             init_wav = tmp_path / "init.wav"
-            init_wav.write_bytes(b"RIFF" + b"\x00" * 200)
+            with wave.open(str(init_wav), "wb") as stream:
+                stream.setparams((1, 2, 32000, 0, "NONE", ""))
+                stream.writeframes(bytes(2 * 32000 * 14))
 
             adapter = StableAudio3LocalAdapter(mlx_bin=str(mlx_bin), backend="mlx", storage_dir=tmp)
 
@@ -247,11 +335,12 @@ class StableAudio3LocalTests(unittest.TestCase):
                     "seed": 9,
                     "mode": "inpaint_hybrid",
                     "init_audio_path": str(init_wav),
-                    "inpaint_ranges": [(3.0, 6.5)],
+                    "inpaint_ranges": [(3.0, 6.5), (0.0, 14.0)],
                 },
             )
             args_inp = (tmp_path / "args.log").read_text()
             self.assertIn("--inpaint-range 3.0,6.5", args_inp)
+            self.assertIn("--inpaint-range 0.0,14.0", args_inp)
             self.assertEqual(m_inp["source_type"], "hybrid")
 
 

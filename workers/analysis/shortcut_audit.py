@@ -12,12 +12,14 @@ Implements the red-teamed pre-release control protocol:
     evaluated BOTH Pooled AND Per-Generator, with permutation p-values & top feature importances.
   - Gate 1a Thresholds: PASS BA <= 0.55 & AUROC <= 0.58; HARD BLOCKER > 0.60.
   - Gate 1b Thresholds: WARN AUROC > 0.65; HARD BLOCKER > 0.72.
-  - Gate 2: Pairwise spectral-descriptor near-duplicate detector (cosine > 0.92) +
+  - Gate 2: Pairwise spectral-descriptor near-duplicate detector (cosine >= 0.92) +
     16 kHz mono degradation ablation check.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import hashlib
 import math
 from pathlib import Path
 from typing import Any
@@ -28,7 +30,7 @@ from scipy import signal
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score
-from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -340,14 +342,38 @@ def extract_mfcc_features(wav_path: str | Path, n_mfcc: int = 13) -> dict[str, f
     return extract_mfcc_features_from_array(audio, sr, n_mfcc=n_mfcc)
 
 
+GATE2_EPSILON = 1e-8
+GATE2_TIME_BINS = 32
+EmbeddingExtractor = Callable[[np.ndarray, int], np.ndarray]
+
+
+def _unit_descriptor(vector: np.ndarray) -> np.ndarray:
+    vector = np.asarray(vector, dtype=np.float64)
+    norm = float(np.linalg.norm(vector))
+    if vector.ndim != 1 or not math.isfinite(norm) or norm < GATE2_EPSILON:
+        raise ValueError("Gate 2 requires a finite, nonzero 1-D descriptor.")
+    return vector / norm
+
+
 def _extract_gate2_descriptor(audio: np.ndarray, sr: int) -> np.ndarray:
-    """Compact L2-normalized log-mel + modulation descriptor for near-duplicate detection."""
-    mono = downmix_mono(audio)[:, 0].astype(np.float32)
+    """Compare temporal structure without the common broadband level or stationary spectral tilt."""
+    mono = downmix_mono(audio)[:, 0]
     mel = librosa.feature.melspectrogram(y=mono, sr=sr, n_mels=40, fmax=min(sr / 2.0, 14000.0))
-    log_mel = np.log1p(mel * 100.0)
-    vec = np.concatenate([np.mean(log_mel, axis=1), np.std(log_mel, axis=1), np.percentile(log_mel, 90, axis=1)])
-    norm = float(np.linalg.norm(vec))
-    return vec / max(norm, 1e-12)
+    log_mel = librosa.power_to_db(mel)
+    # Average into fixed-duration bins, then z-score each feature across time
+    # within the clip. No statistics are fitted across evaluation splits.
+    frames = librosa.util.sync(log_mel, np.linspace(0, log_mel.shape[1], GATE2_TIME_BINS + 1, dtype=int))
+    if frames.shape[1] != GATE2_TIME_BINS:
+        raise ValueError("Gate 2 audio is too short for the temporal descriptor.")
+    mfcc = librosa.feature.mfcc(S=frames, n_mfcc=14)[1:]
+    contrast = np.diff(frames, axis=0)
+    delta = np.diff(frames, axis=1)
+
+    def standardized(features: np.ndarray) -> np.ndarray:
+        centered = features - features.mean(axis=1, keepdims=True)
+        return (centered / np.maximum(features.std(axis=1, keepdims=True), GATE2_EPSILON)).ravel()
+
+    return _unit_descriptor(np.concatenate([standardized(f) for f in (mfcc, contrast, delta)]))
 
 
 def _evaluate_probe_cv(
@@ -357,50 +383,34 @@ def _evaluate_probe_cv(
     feature_names: list[str],
     *,
     n_splits: int = 5,
-    n_permutations: int = 40,
+    n_permutations: int = 5,
     random_state: int = 42,
 ) -> dict[str, Any]:
-    """Run StratifiedGroupKFold (fallback to StratifiedKFold if tiny sample) for LogReg & shallow RF."""
+    """Evaluate both estimators on complete, disjoint grouped folds."""
+    if n_permutations < 0:
+        raise ValueError("n_permutations must be non-negative.")
     n_pos = int(np.sum(y == 1))
     n_neg = int(np.sum(y == 0))
-    if n_pos < 2 or n_neg < 2:
-        return {
-            "skipped": True,
-            "reason": f"Insufficient samples per class (real={n_neg}, synth={n_pos}).",
-            "n_samples": int(len(y)),
-        }
-
-    unique_groups = np.unique(groups)
-    # Count distinct groups per class to choose feasible fold count
     pos_groups = len(np.unique(groups[y == 1]))
     neg_groups = len(np.unique(groups[y == 0]))
-    max_group_splits = min(pos_groups, neg_groups, len(unique_groups))
-
-    use_group_cv = max_group_splits >= 2
-    effective_splits = min(n_splits, max_group_splits) if use_group_cv else min(n_splits, n_pos, n_neg)
-    if effective_splits < 2:
+    folds = []
+    if all(group is not None and group != "" for group in groups):
+        for k in range(min(n_splits, pos_groups, neg_groups), 1, -1):
+            candidate = list(StratifiedGroupKFold(n_splits=k).split(X, y, groups))
+            if all(len(np.unique(y[idx])) == 2 for fold in candidate for idx in fold):
+                folds = candidate
+                break
+    if not folds:
         return {
             "skipped": True,
-            "reason": f"Cannot form >=2 CV folds (real_groups={neg_groups}, synth_groups={pos_groups}).",
+            "reason": f"Insufficient complete grouped folds (real_groups={neg_groups}, synth_groups={pos_groups}).",
             "n_samples": int(len(y)),
         }
 
-    def _make_splitter():
-        if use_group_cv:
-            return StratifiedGroupKFold(n_splits=effective_splits)
-        return StratifiedKFold(n_splits=effective_splits, shuffle=True, random_state=random_state)
-
-    def _fit_oof(model_kind: str, y_target: np.ndarray, *, rf_trees: int = 100) -> tuple[float, float, np.ndarray]:
-        splitter = _make_splitter()
-        oof_prob = np.full(len(y_target), 0.5, dtype=np.float64)
-        oof_pred = np.zeros(len(y_target), dtype=np.int64)
+    def _fit_oof(model_kind: str, y_target: np.ndarray) -> tuple[float, float, np.ndarray]:
+        oof_prob = np.empty(len(y_target), dtype=np.float64)
         importances = np.zeros(X.shape[1], dtype=np.float64)
-        n_valid_folds = 0
-
-        split_iter = splitter.split(X, y_target, groups) if use_group_cv else splitter.split(X, y_target)
-        for train_idx, test_idx in split_iter:
-            if len(np.unique(y_target[train_idx])) < 2:
-                continue
+        for train_idx, test_idx in folds:
             if model_kind == "logreg":
                 clf = Pipeline(
                     [
@@ -420,7 +430,7 @@ def _evaluate_probe_cv(
                 importances += np.abs(clf.named_steps["clf"].coef_[0])
             else:
                 clf = RandomForestClassifier(
-                    n_estimators=rf_trees,
+                    n_estimators=100,
                     max_depth=4,
                     class_weight="balanced",
                     random_state=random_state,
@@ -430,44 +440,37 @@ def _evaluate_probe_cv(
                 importances += clf.feature_importances_
 
             oof_prob[test_idx] = probs
-            oof_pred[test_idx] = (probs >= 0.5).astype(np.int64)
-            n_valid_folds += 1
 
-        if n_valid_folds == 0 or len(np.unique(y_target)) < 2:
-            return 0.5, 0.5, importances
-
-        ba = float(balanced_accuracy_score(y_target, oof_pred))
+        ba = float(balanced_accuracy_score(y_target, oof_prob >= 0.5))
         auroc = float(roc_auc_score(y_target, oof_prob))
-        return ba, auroc, importances / max(n_valid_folds, 1)
+        return ba, auroc, importances / len(folds)
 
     results: dict[str, Any] = {
         "skipped": False,
         "n_samples": int(len(y)),
         "n_real": n_neg,
         "n_synthetic": n_pos,
-        "n_splits": int(effective_splits),
-        "grouped_cv": use_group_cv,
+        "n_splits": len(folds),
+        "grouped_cv": True,
+        "n_permutations": n_permutations,
+        "permutation_scheme": "within_fixed_grouped_folds",
+        "rf_n_estimators": 100,
     }
 
-    rng = np.random.default_rng(random_state)
     for model_kind in ("logreg", "rf"):
-        ba, auroc, imp = _fit_oof(model_kind, y, rf_trees=100)
-        # Permutation p-value over shuffled labels
-        exceed_auroc = 0
-        exceed_ba = 0
-        valid_perms = 0
-        for _ in range(max(0, int(n_permutations))):
-            y_perm = rng.permutation(y)
-            if len(np.unique(y_perm)) < 2:
-                continue
-            p_ba, p_auroc, _ = _fit_oof(model_kind, y_perm, rf_trees=25)
-            valid_perms += 1
-            if p_auroc >= auroc:
-                exceed_auroc += 1
-            if p_ba >= ba:
-                exceed_ba += 1
-        p_val_auroc = (exceed_auroc + 1.0) / (valid_perms + 1.0) if valid_perms > 0 else 1.0
-        p_val_ba = (exceed_ba + 1.0) / (valid_perms + 1.0) if valid_perms > 0 else 1.0
+        ba, auroc, imp = _fit_oof(model_kind, y)
+        # Keep the exact same folds, class counts, estimators and null draws for both probes.
+        rng = np.random.default_rng(random_state)
+        exceed_auroc = exceed_ba = 0
+        for _ in range(n_permutations):
+            y_perm = y.copy()
+            for _, idx in folds:
+                y_perm[idx] = rng.permutation(y[idx])
+            p_ba, p_auroc, _ = _fit_oof(model_kind, y_perm)
+            exceed_auroc += p_auroc >= auroc
+            exceed_ba += p_ba >= ba
+        p_val_auroc = (exceed_auroc + 1.0) / (n_permutations + 1.0)
+        p_val_ba = (exceed_ba + 1.0) / (n_permutations + 1.0)
 
         top_idx = np.argsort(imp)[::-1][:8]
         top_features = [
@@ -477,8 +480,8 @@ def _evaluate_probe_cv(
         results[model_kind] = {
             "balanced_accuracy": round(ba, 4),
             "auroc": round(auroc, 4),
-            "p_value_auroc": round(p_val_auroc, 4),
-            "p_value_ba": round(p_val_ba, 4),
+            "p_value_auroc": round(p_val_auroc, 4) if n_permutations else None,
+            "p_value_ba": round(p_val_ba, 4) if n_permutations else None,
             "top_features": top_features,
         }
 
@@ -513,7 +516,7 @@ def run_gate1_audit(
     items: list[dict[str, Any]],
     *,
     n_splits: int = 5,
-    n_permutations: int = 40,
+    n_permutations: int = 5,
     random_state: int = 42,
     degrade_to_16k_mono: bool = False,
 ) -> dict[str, Any]:
@@ -525,7 +528,7 @@ def run_gate1_audit(
     groups: list[str] = []
     generators: list[str] = []
 
-    for idx, item in enumerate(items):
+    for item in items:
         source_class = item.get("source_class")
         label = item.get("label")
         if label is None:
@@ -549,13 +552,7 @@ def run_gate1_audit(
         feats_1a.append(f1a)
         feats_1b.append(f1b)
         labels.append(int(label))
-        group_key = str(
-            item.get("group_id")
-            or item.get("family_id")
-            or item.get("matched_pair_id")
-            or item.get("item_id")
-            or f"g{idx}"
-        )
+        group_key = str(item.get("family_id") or item.get("group_id") or item.get("matched_pair_id") or "").strip()
         groups.append(group_key)
         generators.append(str(item.get("generator_id") or ("real" if label == 0 else "unknown_generator")))
 
@@ -578,12 +575,12 @@ def run_gate1_audit(
         X_1b, y, g, names_1b, n_splits=n_splits, n_permutations=n_permutations, random_state=random_state
     )
 
-    pooled_1a_status = "PASS" if pooled_1a.get("skipped") else _status_gate1a(pooled_1a["max_ba"], pooled_1a["max_auroc"])
-    pooled_1b_status = "PASS" if pooled_1b.get("skipped") else _status_gate1b(pooled_1b["max_auroc"])
+    pooled_1a_status = "BLOCKER" if pooled_1a.get("skipped") else _status_gate1a(pooled_1a["max_ba"], pooled_1a["max_auroc"])
+    pooled_1b_status = "BLOCKER" if pooled_1b.get("skipped") else _status_gate1b(pooled_1b["max_auroc"])
 
     per_generator: dict[str, Any] = {}
     worst_gen_name: str | None = None
-    worst_gen_auroc = 0.5
+    worst_gen_auroc = None
     any_blocker = pooled_1a_status == "BLOCKER" or pooled_1b_status == "BLOCKER"
     any_warn = pooled_1a_status == "WARN" or pooled_1b_status == "WARN"
 
@@ -608,13 +605,13 @@ def run_gate1_audit(
             n_permutations=n_permutations,
             random_state=random_state,
         )
-        st_1a = "PASS" if g_1a.get("skipped") else _status_gate1a(g_1a["max_ba"], g_1a["max_auroc"])
-        st_1b = "PASS" if g_1b.get("skipped") else _status_gate1b(g_1b["max_auroc"])
+        st_1a = "BLOCKER" if g_1a.get("skipped") else _status_gate1a(g_1a["max_ba"], g_1a["max_auroc"])
+        st_1b = "BLOCKER" if g_1b.get("skipped") else _status_gate1b(g_1b["max_auroc"])
         if st_1a == "BLOCKER" or st_1b == "BLOCKER":
             any_blocker = True
         elif st_1a == "WARN" or st_1b == "WARN":
             any_warn = True
-        if not g_1a.get("skipped") and g_1a["max_auroc"] >= worst_gen_auroc:
+        if not g_1a.get("skipped") and (worst_gen_auroc is None or g_1a["max_auroc"] >= worst_gen_auroc):
             worst_gen_auroc = g_1a["max_auroc"]
             worst_gen_name = gen
         per_generator[gen] = {
@@ -638,7 +635,7 @@ def run_gate1_audit(
         "gate1b_pooled": pooled_1b,
         "per_generator": per_generator,
         "worst_generator": worst_gen_name,
-        "worst_generator_auroc": round(worst_gen_auroc, 4),
+        "worst_generator_auroc": worst_gen_auroc,
     }
 
 
@@ -648,80 +645,95 @@ def run_gate2_audit(
     near_duplicate_threshold: float = 0.92,
     run_16k_ablation: bool = True,
     n_splits: int = 5,
-    n_permutations: int = 20,
+    n_permutations: int = 5,
+    embedding_extractor: EmbeddingExtractor | None = None,
+    embedding_name: str | None = None,
 ) -> dict[str, Any]:
-    """Gate 2: pairwise spectral near-duplicate detector + 16 kHz mono degradation ablation."""
-    descriptors: list[np.ndarray] = []
-    meta: list[dict[str, Any]] = []
-    for idx, item in enumerate(items):
-        audio, sr = decode_audio_float64(item["audio_path"])
-        descriptors.append(_extract_gate2_descriptor(audio, sr))
-        meta.append(
-            {
-                "item_id": str(item.get("item_id") or Path(item["audio_path"]).stem),
-                "source_class": str(item.get("source_class") or ("real" if item.get("label") == 0 else "synthetic")),
-                "split": str(item.get("split") or "default"),
-                "family_id": str(item.get("family_id") or f"f{idx}"),
-            }
-        )
+    """Compare independent class and split boundaries, then run the degraded probe.
 
-    flagged_cross_class: list[dict[str, Any]] = []
-    flagged_cross_split: list[dict[str, Any]] = []
-    max_cross_class_sim = 0.0
-    max_cross_split_sim = 0.0
+    Optional CLAP/Perch adapters receive (samples x channels, sample rate) and
+    return one embedding per clip. Record the checkpoint name for reproducibility.
+    """
+    if not -1 <= near_duplicate_threshold <= 1:
+        raise ValueError("Cosine threshold must be in [-1, 1].")
+    if embedding_extractor is not None and not embedding_name:
+        raise ValueError("An embedding_name is required for external Gate 2 embeddings.")
+    descriptors = []
+    meta = []
+    for item in items:
+        path = Path(item["audio_path"])
+        audio, sr = decode_audio_float64(path)
+        descriptor = (_extract_gate2_descriptor(audio, sr) if embedding_extractor is None
+                      else _unit_descriptor(embedding_extractor(audio, sr)))
+        descriptors.append(descriptor)
+        with path.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        meta.append({
+            "item_id": str(item.get("item_id") or path.stem),
+            "source_class": item.get("source_class") or ("real" if item.get("label") == 0 else "synthetic"),
+            "split": item.get("split") or "default",
+            "family_id": item.get("family_id"),
+            "sha256": digest,
+        })
 
+    cross_class = []
+    cross_split = []
+    hash_duplicates = []
+    family_overlaps = []
+    max_class = max_split = None
     if len(descriptors) >= 2:
         mat = np.vstack(descriptors)
         sim = np.clip(mat @ mat.T, -1.0, 1.0)
-        n = len(descriptors)
-        for i in range(n):
-            for j in range(i + 1, n):
-                s = float(sim[i, j])
-                mi, mj = meta[i], meta[j]
-                if mi["source_class"] != mj["source_class"]:
-                    if s > max_cross_class_sim:
-                        max_cross_class_sim = s
-                    if s > near_duplicate_threshold:
-                        flagged_cross_class.append(
-                            {
-                                "item_a": mi["item_id"],
-                                "item_b": mj["item_id"],
-                                "cosine_similarity": round(s, 4),
-                            }
-                        )
-                elif mi["split"] != mj["split"]:
-                    if s > max_cross_split_sim:
-                        max_cross_split_sim = s
-                    if s > near_duplicate_threshold:
-                        flagged_cross_split.append(
-                            {
-                                "item_a": mi["item_id"],
-                                "item_b": mj["item_id"],
-                                "split_a": mi["split"],
-                                "split_b": mj["split"],
-                                "cosine_similarity": round(s, 4),
-                            }
-                        )
+        for i, a in enumerate(meta):
+            for j in range(i + 1, len(meta)):
+                b = meta[j]
+                exact = a["sha256"] == b["sha256"]
+                score = 1.0 if exact else float(sim[i, j])
+                pair = {"item_a": a["item_id"], "item_b": b["item_id"], "cosine_similarity": round(score, 6)}
+                if a["source_class"] != b["source_class"]:
+                    max_class = score if max_class is None else max(max_class, score)
+                    if score >= near_duplicate_threshold:
+                        cross_class.append(pair)
+                if a["split"] != b["split"]:
+                    max_split = score if max_split is None else max(max_split, score)
+                    split_pair = {**pair, "split_a": a["split"], "split_b": b["split"]}
+                    if score >= near_duplicate_threshold:
+                        cross_split.append(split_pair)
+                    if exact:
+                        hash_duplicates.append({**split_pair, "sha256": a["sha256"]})
+                    if a["family_id"] and a["family_id"] == b["family_id"]:
+                        family_overlaps.append({**split_pair, "family_id": a["family_id"]})
 
-    ablation_16k = (
-        run_gate1_audit(
-            items,
-            n_splits=n_splits,
-            n_permutations=n_permutations,
-            degrade_to_16k_mono=True,
-        )
-        if run_16k_ablation and len(items) >= 4
-        else None
-    )
-
+    ablation = None
+    if run_16k_ablation:
+        ablation = run_gate1_audit(items, n_splits=n_splits, n_permutations=n_permutations, degrade_to_16k_mono=True)
+    duplicates_passed = not (cross_class or cross_split or hash_duplicates or family_overlaps)
+    calibration = {
+        "descriptor": embedding_name if embedding_extractor is not None else "temporal_delta_mfcc_mel_contrast_v1",
+        "normalization": "l2" if embedding_extractor is not None else "within_clip_per_feature_zscore_then_l2",
+        "epsilon": GATE2_EPSILON,
+        "threshold": near_duplicate_threshold,
+        "violation": "cosine >= threshold",
+        "status": "provisional_threshold_not_empirically_calibrated",
+    }
+    if embedding_extractor is None:
+        calibration.update(time_bins=GATE2_TIME_BINS, n_mels=40, mfcc_coefficients="1-13")
     return {
-        "passed": len(flagged_cross_class) == 0 and len(flagged_cross_split) == 0,
+        "passed": duplicates_passed and (ablation is None or ablation["passed"]),
+        "duplicate_checks_passed": duplicates_passed,
+        "calibration": calibration,
         "near_duplicate_threshold": near_duplicate_threshold,
-        "max_cross_class_similarity": round(max_cross_class_sim, 4),
-        "max_cross_split_similarity": round(max_cross_split_sim, 4),
-        "flagged_cross_class_pairs": flagged_cross_class,
-        "flagged_cross_split_pairs": flagged_cross_split,
-        "ablation_16k_mono": ablation_16k,
+        "max_cross_class_sim": max_class,
+        "max_cross_split_sim": max_split,
+        "max_cross_class_similarity": max_class,
+        "max_cross_split_similarity": max_split,
+        "flagged_cross_class_pairs": cross_class,
+        "flagged_cross_split_pairs": cross_split,
+        "cross_split_sha256_duplicates": hash_duplicates,
+        "cross_split_family_overlaps": family_overlaps,
+        "ablation_16k_mono_passed": ablation["passed"] if ablation is not None else None,
+        "ablation_16k_mono_status": ablation["status"] if ablation is not None else "DISABLED",
+        "ablation_16k_mono": ablation,
     }
 
 
@@ -734,8 +746,10 @@ def run_full_shortcut_audit(
     check_opaque_names: bool = True,
     run_ffprobe: bool = True,
     n_splits: int = 5,
-    n_permutations: int = 40,
+    n_permutations: int = 5,
     run_16k_ablation: bool = True,
+    embedding_extractor: EmbeddingExtractor | None = None,
+    embedding_name: str | None = None,
 ) -> dict[str, Any]:
     """Run complete Gate 0 + Gate 1a/1b + Gate 2 shortcut audit."""
     gate0 = audit_gate0(
@@ -750,8 +764,10 @@ def run_full_shortcut_audit(
     gate2 = run_gate2_audit(
         items,
         run_16k_ablation=run_16k_ablation,
+        embedding_extractor=embedding_extractor,
+        embedding_name=embedding_name,
         n_splits=n_splits,
-        n_permutations=max(10, n_permutations // 2),
+        n_permutations=n_permutations,
     )
 
     overall_passed = bool(gate0["passed"] and gate1["passed"] and gate2["passed"])

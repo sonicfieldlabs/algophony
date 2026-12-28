@@ -1,13 +1,10 @@
 ---
 license: other
 license_name: algophony-split-eval-only-v1
-license_link: https://github.com/sonicfieldlabs/algophony/blob/main/benchmark/DATASET_CARD.md#licensing-and-terms-of-use
+license_link: https://github.com/sonicfieldlabs/algophony/blob/main/benchmark/DATASET_CARD.md#licensing-and-terms-of-use-split-licensing-policy
 task_categories:
   - audio-classification
   - zero-shot-classification
-task_ids:
-  - audio-scene-classification
-  - acoustic-authenticity-auditing
 language:
   - en
 pretty_name: The Algophony Test (Algophony-Listen & Algophony-Synth)
@@ -24,15 +21,39 @@ tags:
   - acousmatic-turing-test
   - sonic-field-labs
 configs:
-  - config_name: dev
+  - config_name: dev_manifest
+    data_files:
+      - split: dev
+        path: dev/manifest.jsonl
+  - config_name: dev_audio
+    data_files:
+      - split: dev
+        path: dev/audio/*.wav
+  - config_name: dev_parquet
     data_files:
       - split: dev
         path: parquet/dev-*.parquet
-  - config_name: eval_public
+  - config_name: eval_public_manifest
+    data_files:
+      - split: eval_public
+        path: eval_public/manifest.jsonl
+  - config_name: eval_public_audio
+    data_files:
+      - split: eval_public
+        path: eval_public/audio/*.wav
+  - config_name: eval_public_parquet
     data_files:
       - split: eval_public
         path: parquet/eval_public-*.parquet
-  - config_name: diagnostic_controls
+  - config_name: diagnostic_manifest
+    data_files:
+      - split: diagnostic
+        path: diagnostic/manifest.jsonl
+  - config_name: diagnostic_audio
+    data_files:
+      - split: diagnostic
+        path: diagnostic/audio/*.wav
+  - config_name: diagnostic_parquet
     data_files:
       - split: diagnostic
         path: parquet/diagnostic-*.parquet
@@ -55,6 +76,14 @@ extra_gated_fields:
 > **Benchmark Canary String:** `ALGOPHONY_TEST_CANARY_V1_DO_NOT_TRAIN_7f4c9a2e-3b18-4d91-a6e0-9c25b841f013`  
 > Do not include audio, manifests, captions, Reference Scene Cards, or ground-truth keys carrying this canary in any model pretraining, post-training, RLHF, or distillation corpus.
 
+<!-- BUNDLE_STATUS -->
+
+## Pilot v0.1 calibration status
+
+The [Pilot v0.1 leaderboard](https://github.com/sonicfieldlabs/algophony/blob/main/benchmark/exports/algophony-test-leaderboard.json) is a calibration run. Gate 0 passed. Gate 1 was blocked (pooled AUROC 0.8825, balanced accuracy 0.7833) and Gate 2 failed (legacy maximum cosine 0.9942). The pilot used an explicit development override. Its scores are provisional and do not establish release readiness or shortcut-free listening.
+
+New bundles report the cross-class and cross-split maxima separately. A null maximum means there were no eligible comparisons. The centered temporal, MFCC and mel-contrast descriptor uses a provisional threshold of 0.92. Its cosines are not directly comparable to the pilot’s legacy values or to CLAP/Perch embeddings. The audit records the descriptor, threshold, exact file-hash and session checks, and the result of the 16 kHz mono probe. An enabled probe must pass. A disabled probe cannot qualify a release.
+
 ## Dataset Summary
 
 **The Algophony Test** is a dual-track benchmark developed by **Sonic Field Labs** to evaluate both sides of Artificial Audio Intelligence (AAI) over a single shortcut-audited acoustic pool:
@@ -62,13 +91,13 @@ extra_gated_fields:
 - **Track 1 (`Algophony-Listen`)**: Grades Audio LLMs, bioacoustic audio-language models, and audio encoders on *epistemic listening*—separating physical field recordings from *False Field Recordings* while producing calibrated probabilities, audio-grounded source inventories, and faithful AKOÚŌ reasoning (`ALI`, co-primary `EAI` & `LGI`).
 - **Track 2 (`Algophony-Synth`)**: Grades frontier commercial and open-weights text-to-soundscape generators on *blind human documentary indistinguishability* and *ecological world-fidelity* (`ASI`, two-sided `IND`, blind `EWF`, Hautus SDT $d'$ & $c$, `HYPER_REAL` diagnostics), coupled directly to Track 1 via the Human–Machine Perceptual Gap Matrix.
 
-Full mathematical equations, protocols, and shortcut-audit gates are specified in [`docs/algophony-test-protocol.md`](../docs/algophony-test-protocol.md).
+Full mathematical equations, protocols, and shortcut-audit gates are specified in [`docs/algophony-test-protocol.md`](https://github.com/sonicfieldlabs/algophony/blob/main/docs/algophony-test-protocol.md).
 
 ---
 
 ## Dataset Structure & Standardized Acoustic Channel
 
-All primary audio clips across `dev`, `eval_public`, and sealed `test_hidden` are standardized through `workers/analysis/sanitize.py` into an acoustically identical channel and verified by mandatory Gate 0/1/2 shortcut audits before release:
+The table describes the target channel for primary clips. The sanitizer verifies loudness, true peak and pair matching on the final dithered PCM. See the bundle manifest for its actual audit status.
 
 | Property | Primary Core Track (Matched Mono) | Optional Native-Stereo Companion |
 | --- | --- | --- |
@@ -79,14 +108,20 @@ All primary audio clips across `dev`, `eval_public`, and sealed `test_hidden` ar
 | Loudness & Dither | Two-pass EBU R128 `-23.0 ± 1.0 LUFS` (`<= -1.5 dBTP`); matched twin `±0.25 LU`; TPDF dither | Same |
 | Filenames | Opaque CSPRNG IDs (`alg_v1_<split>_<10hex>.wav`) | Opaque CSPRNG IDs |
 
-### Splits
+### Bundle layout
+
+`manifest.json` records the version, release tier, split counts, signal channel, audit summary and any override. `SHA256SUMS` covers the public files, including this card and `ATTRIBUTION_LEDGER.json`.
+
+For each available public split (`dev`, `eval_public`, `diagnostic`), the Hugging Face configuration `<split>_manifest` reads `<split>/manifest.jsonl`. Resolve each row’s `audio_relpath` relative to that manifest. The separate `<split>_audio` configuration reads the WAV files in `<split>/audio/`. Optional `<split>_parquet` configurations read `parquet/<split>-*.parquet` with embedded audio bytes. The generated card lists only configurations present in the bundle. The blind split omits labels and source mappings in every format. Hidden audio and answer keys stay outside the public tree.
+
+### Split targets
 
 | Split | Pilot v0.1 | Full v1.0 | Class Balance | Ground-Truth Visibility |
 | --- | ---: | ---: | --- | --- |
 | `dev` | 20 | **100** | 50% Real / 50% Synthetic | Open (audio + labels + Reference Scene Cards) |
 | `eval_public` | 100 | **300** | 50% Real / 50% Synthetic | Public gated blind audio + **Sealed Answer Key** (scored via `spaces/algophony-grader`) |
 | `test_hidden` | — | **200** | 50% Real / 50% Synthetic | Private holdout (never publicly redistributed; `unseen_private_owned` real + held-out generators) |
-| `diagnostic_controls` | +20 | **+60** | Out-of-binary | Quarantined companion strata (`sa3_same_roundtrip`, `impossible_ecology`, procedural controls) |
+| `diagnostic` | +20 | **+60** | Out-of-binary | Quarantined companion strata (`sa3_same_roundtrip`, `impossible_ecology`, procedural controls) |
 
 ---
 
@@ -94,7 +129,7 @@ All primary audio clips across `dev`, `eval_public`, and sealed `test_hidden` ar
 
 Real documentary clips in `dev` and `eval_public` are curated strictly from **The Acoulogy Foundry** Stage 1 Phase S0.4 verified `reserved_test` holdout (`stage1_s0_public_tier_a.ledger.json`, certified 2026-12-21):
 
-- **CLAP deduplication**: Cross-split cosine similarity `< 0.96` (plus Gate 2 benchmark check `< 0.92`).
+- The upstream Foundry CLAP screening criterion is cross-split cosine below 0.96. Benchmark Gate 2 is a separate check.
 - **Whole-session `family_id` isolation**: Zero recording session straddles Foundry `train`/`val` and `reserved_test`, ensuring zero training overlap with downstream Sonic Field Labs models (*Sabda*, *Upallay*).
 - **Raw native ingest**: Ingested strictly from raw native Tier-A FLACs (`datasets/tier_a/*`), never from dual-mono stereo caches.
 
@@ -116,15 +151,15 @@ Because publicly archived field recordings carry unequal pretraining exposure fo
 Because synthetic clips generated by commercial APIs (e.g., ElevenLabs Sound Effects, Stability AI Stable Audio 2.5 / 3.0) and non-commercial research weights (e.g., AudioGen `CC-BY-NC-4.0`) prohibit training competing AI models on generated outputs, **this dataset is NOT released under a single permissive `CC-BY` audio license**. Instead, The Algophony Test enforces strict **Split Licensing**:
 
 1. **Code, JSON Schemas, Taxonomies, Protocols, & Scoring Engine (`algophony`, `algophony-bench`, `apps/blind-listen`, `spaces/algophony-grader`)**:
-   - **License:** `MIT` ([`LICENSE`](../LICENSE)).
+   - **License:** `MIT` ([`LICENSE`](https://github.com/sonicfieldlabs/algophony/blob/main/LICENSE)).
 2. **Public Real Field-Recording Subsets (Aggregated Attribution Without Per-Item Leakage)**:
    - **Licenses:** Upstream SPDX terms — `CC0-1.0`, `CC-BY-4.0`, and `US-GOV-PUBLIC-DOMAIN`.
-   - **Anti-Leakage Attribution Rule:** To comply with `CC-BY-4.0` attribution without breaking blind evaluation on `eval_public`, full upstream creator/DOI attributions are published as an **aggregated corpus-level attribution ledger** (`ATTRIBUTIONS_AGGREGATED.md`) covering all included real recordings, while per-item `item_id -> source_id` mappings remain sealed inside the private answer key until a split is officially retired.
+   - `ATTRIBUTION_LEDGER.json` groups public recording credits by upstream dataset, DOI (null when unavailable) and license. Each group lists distinct supplied attributions. It excludes hidden sources, opaque item IDs, filenames and per-item mappings. The sealed evaluation key retains the correspondence. Check missing credit and license information with upstream sources before publication.
 3. **Blinded Evaluation Audio Bundle (`eval_public` / mixed Real + Synthetic WAV/Parquet)**:
    - **License:** **Gated Research / Evaluation-Only Non-Training License (`algophony-split-eval-only-v1`)**.
    - Permitted: Downloading and running inference, acoustic analysis, and blind human listening evaluation for benchmark scoring and reproducible scientific publication.
    - Prohibited: Training, fine-tuning, distilling, RLHF/preference tuning, or extracting synthetic model weights/representations from any audio clip in the blinded evaluation bundle; redistributing un-gated raw audio; attempting to de-anonymize sealed ground-truth mappings.
-   - Upstream generator terms of service are re-verified prior to each public dataset release tag.
+   - Review upstream generator terms before each public dataset release tag.
 4. **Sealed `test_hidden` Private Holdout (`eme_owned_archive` + Held-Out Generators)**:
    - Retained exclusively by Sonic Field Labs for sealed evaluation (`raw_audio_redistributed: false`). Not redistributed publicly under any license.
 
@@ -149,6 +184,6 @@ Aligned with Algophony's *Rights of the Audible* and AKOÚŌ's `sovereign-listen
   author       = {{Sonic Field Labs}},
   year         = {2026},
   howpublished = {\url{https://github.com/sonicfieldlabs/algophony}},
-  note         = {Dataset and protocol v1.0.0; benchmark code MIT, blinded evaluation audio gated evaluation-only}
+  note         = {Pilot v0.1 calibration, benchmark code MIT, blinded evaluation audio gated evaluation-only}
 }
 ```

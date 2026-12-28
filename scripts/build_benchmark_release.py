@@ -26,10 +26,13 @@ from workers.curation.generate_pairs import run_pair_generation  # noqa: E402
 def _read_jsonl(path: Path) -> list[dict]:
     items = []
     with open(path, encoding="utf-8") as f:
-        for line in f:
+        for line_number, line in enumerate(f, 1):
             line = line.strip()
             if line:
-                items.append(json.loads(line))
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError(f"Expected an object in {path.name} at line {line_number}.")
+                items.append(record)
     return items
 
 
@@ -49,29 +52,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--export-webdataset", action="store_true")
     parser.add_argument("--export-parquet", action="store_true")
     parser.add_argument("--seal-passphrase", default=None)
-    parser.add_argument("--audit-permutations", type=int, default=30)
+    parser.add_argument("--audit-permutations", type=int, default=199)
     args = parser.parse_args(argv)
+    if args.audit_permutations < 0 or (args.max_clips is not None and args.max_clips <= 0):
+        parser.error("Use non-negative --audit-permutations and positive --max-clips.")
+    if bool(args.pair_specs) == bool(args.staged_pairs):
+        parser.error("Provide exactly one of --pair-specs or --staged-pairs.")
+    if args.dry_run and not args.pair_specs:
+        parser.error("--dry-run requires --pair-specs.")
+    try:
+        return _build(args)
+    except (ShortcutAuditBlockerError, ValueError, OSError) as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr)
+        return 1
 
+
+def _build(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     staged_pairs: list[dict] = []
     if args.pair_specs:
-        specs = _read_jsonl(Path(args.pair_specs))
+        specs = _read_jsonl(Path(args.pair_specs))[:args.max_clips]
+        if not args.dry_run and any(not Path(s.get("real_audio_path") or "").is_file() for s in specs):
+            raise ValueError("Incomplete pair set: missing real_audio_path.")
         gen_result = run_pair_generation(
             specs,
             output_dir=out_dir / "generation_stage",
             dry_run=args.dry_run,
-            max_clips=args.max_clips,
             provider_override=args.provider_override,
         )
         if args.dry_run:
-            print(json.dumps({k: v for k, v in gen_result.items() if k != "planned"}, indent=2))
+            print(json.dumps({k: v for k, v in gen_result.items() if k not in ("planned", "completed")}, indent=2))
             return 0
-        # Join successful generations back with real_audio_path
-        spec_by_id = {s["matched_pair_id"]: s for s in specs}
-        for rec in gen_result["generated"]:
-            sp = spec_by_id[rec["matched_pair_id"]]
+        completed = gen_result["completed"]
+        requested_ids = [s["matched_pair_id"] for s in specs]
+        if gen_result["failed_count"] or not specs or [r["matched_pair_id"] for r in completed] != requested_ids:
+            raise ValueError(f"Incomplete generation checkpoint ({len(completed)}/{len(specs)} pairs).")
+        for sp, rec in zip(specs, completed, strict=True):
             staged_pairs.append(
                 {
                     **sp,
@@ -81,33 +99,24 @@ def main(argv: list[str] | None = None) -> int:
                     "source_class_synth": rec["source_class"],
                 }
             )
-    elif args.staged_pairs:
-        staged_pairs = _read_jsonl(Path(args.staged_pairs))
-        if args.max_clips is not None:
-            staged_pairs = staged_pairs[: args.max_clips]
     else:
-        parser.error("Provide --pair-specs or --staged-pairs.")
-        return 2
+        staged_pairs = _read_jsonl(Path(args.staged_pairs))[:args.max_clips]
 
     diag_items = _read_jsonl(Path(args.diagnostic_items)) if args.diagnostic_items else None
 
-    try:
-        result = package_blind_release(
-            staged_pairs,
-            out_dir=out_dir,
-            diagnostic_items=diag_items,
-            benchmark_version=args.benchmark_version,
-            track=args.track,
-            codec_match_bitrate=args.codec_match,
-            allow_audit_fail=args.allow_audit_fail,
-            export_webdataset=args.export_webdataset,
-            export_parquet=args.export_parquet,
-            seal_passphrase=args.seal_passphrase,
-            audit_permutations=args.audit_permutations,
-        )
-    except ShortcutAuditBlockerError as exc:
-        print(f"BLOCKED: {exc}", file=sys.stderr)
-        return 1
+    result = package_blind_release(
+        staged_pairs,
+        out_dir=out_dir,
+        diagnostic_items=diag_items,
+        benchmark_version=args.benchmark_version,
+        track=args.track,
+        codec_match_bitrate=args.codec_match,
+        allow_audit_fail=args.allow_audit_fail,
+        export_webdataset=args.export_webdataset,
+        export_parquet=args.export_parquet,
+        seal_passphrase=args.seal_passphrase,
+        audit_permutations=args.audit_permutations,
+    )
 
     print(json.dumps(result["public_manifest"], indent=2, ensure_ascii=False))
     return 0

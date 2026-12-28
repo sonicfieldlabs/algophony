@@ -66,7 +66,7 @@ class ProviderContractTests(unittest.TestCase):
 
         def fake_post(url, params=None, json=None, headers=None, timeout=None):
             calls.append({"url": url, "params": params, "json": json, "headers": headers, "timeout": timeout})
-            return MockResponse("audio/pcm", b"\x00\x01" * 512)
+            return MockResponse("audio/pcm", b"\x00\x01" * (44100 * 12))
 
         with tempfile.TemporaryDirectory() as tmp, patch("workers.adapters.elevenlabs_sfx.requests.post", fake_post):
             adapter = ElevenLabsSFXAdapter(api_key="test-key", storage_dir=tmp)

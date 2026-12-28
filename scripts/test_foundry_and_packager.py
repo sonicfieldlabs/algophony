@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
 import numpy as np
@@ -23,6 +24,7 @@ except ImportError:  # pragma: no cover - optional when pyarrow is not installed
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from scripts import build_benchmark_release  # noqa: E402
 from workers.curation.blind_packager import (  # noqa: E402
     PUBLIC_BLIND_KEYS,
     ShortcutAuditBlockerError,
@@ -50,6 +52,24 @@ def _write_noise_flac(path: Path, sr: int = 32000, duration_s: float = 10.5, see
 
 
 class NewSchemasValidationTests(unittest.TestCase):
+    def test_legacy_and_split_gate2_leaderboard_contracts(self):
+        validator = self._validator("algophony-test-leaderboard.schema.json")
+        for name in ("algophony-test-leaderboard.json", "algophony-test-leaderboard.preview.json"):
+            data = json.loads((REPO_ROOT / "benchmark" / "exports" / name).read_text())
+            validator.validate(data)
+            data.update(release_tier="pilot", provisional_grounding=True)
+            audit = data["dataset_summary"]["shortcut_audit"]
+            audit.pop("gate2_max_cross_sim", None)
+            audit.update(gate2_max_cross_class_sim=-0.1, gate2_max_cross_split_sim=None,
+                         gate2_passed=None, allow_audit_fail_override=True)
+            validator.validate(data)
+            for field, invalid in (("gate2_max_cross_class_sim", -1.1), ("gate2_max_cross_split_sim", 1.1),
+                                   ("gate2_passed", 1), ("allow_audit_fail_override", "false")):
+                original = audit[field]
+                audit[field] = invalid
+                self.assertFalse(validator.is_valid(data))
+                audit[field] = original
+
     def _validator(self, name: str) -> Draft202012Validator:
         schema = json.loads((REPO_ROOT / "schemas" / name).read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
@@ -351,6 +371,7 @@ class FoundryCurationAndCompilerTests(unittest.TestCase):
             pairs = compile_pair_specs(items)
             self.assertEqual(len(pairs), 60)
             for p in pairs:
+                self.assertTrue(p["redistribution_allowed"])
                 self.assertEqual(verify_prompt_scrubbed(p["compiled_prompt"]), [])
                 self.assertLessEqual(len(p["compiled_prompt"]), 440)
                 self.assertEqual(p["target_generation_duration_s"], 14.0)
@@ -358,9 +379,77 @@ class FoundryCurationAndCompilerTests(unittest.TestCase):
             diags = build_diagnostic_specs(items, n_same_roundtrip=4, n_impossible_ecology=3, n_procedural=3)
             self.assertEqual(len(diags), 10)
             self.assertTrue(all(d["split"] == "diagnostic" for d in diags))
+            denied = dict(items[0], redistribution_allowed=False)
+            self.assertFalse(compile_pair_specs([denied])[0]["redistribution_allowed"])
+            self.assertFalse(build_diagnostic_specs([denied], n_same_roundtrip=1)[0]["redistribution_allowed"])
 
 
 class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
+    def test_redistribution_preflight_covers_entire_batch_and_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "source.wav"
+            audio.touch()
+            valid = dict(matched_pair_id="a", real_audio_path=audio, synth_audio_path=audio,
+                         source_dataset="noaa_sanctsound", license_spdx="US-GOV-PUBLIC-DOMAIN",
+                         raw_audio_redistributed=True)
+            for denied in ({"redistribution_allowed": False}, {"raw_audio_redistributed": "yes"},
+                           {"raw_audio_redistributed": None}, {"source_dataset": "eme_owned_archive"},
+                           {"contamination_stratum": "unseen_private_owned"}, {"license_spdx": "RAW-PRIVATE"},
+                           {"is_private": True}, {"redistribution_allowed": True, "raw_audio_redistributed": False}):
+                bad = {**valid, "matched_pair_id": "b", **denied}
+                with self.assertRaisesRegex(ValueError, "redistribution"):
+                    package_blind_release([valid, bad], out_dir=root, allow_audit_fail=True)
+            with self.assertRaisesRegex(ValueError, "redistribution"):
+                package_blind_release([valid], out_dir=root, diagnostic_items=[{"audio_path": audio}])
+            with self.assertRaisesRegex(ValueError, "opaque IDs"):
+                package_blind_release([dict(valid, attribution="alg_v1_eval_0123456789")], out_dir=root)
+            for batch in ([], [valid, valid], [{**valid, "synth_audio_path": None}]):
+                with self.assertRaisesRegex(ValueError, "Incomplete pair set"):
+                    package_blind_release(batch, out_dir=root, allow_audit_fail=True)
+            self.assertFalse((root / "public").exists())
+            self.assertFalse((root / "sealed").exists())
+
+    def test_release_cli_uses_all_resumed_pairs_and_blocks_partial_or_stale_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "source.wav"
+            _write_noise_flac(src)
+            specs = [
+                dict(matched_pair_id=f"p{i}", real_audio_path=str(src), family_id="one",
+                     source_dataset="isd_binaural", license_spdx="CC-BY-4.0", redistribution_allowed=True,
+                     attribution="Example creator", seed=400 + i, compiled_prompt="ambient noise")
+                for i in range(2)
+            ]
+            path = root / "specs.jsonl"
+            path.write_text("".join(json.dumps(s) + "\n" for s in specs))
+            args = ["--pair-specs", str(path), "--out-dir", str(root), "--provider-override", "synth_baseline",
+                    "--audit-permutations", "0", "--allow-audit-fail"]
+            stage = root / "generation_stage"
+            first = run_pair_generation(specs, output_dir=stage, provider_override="synth_baseline", max_clips=1)
+            with patch("workers.curation.generate_pairs.get_adapter", side_effect=ValueError("unavailable")):
+                self.assertEqual(build_benchmark_release.main(args), 1)
+            self.assertFalse((root / "public").exists())
+            self.assertEqual(build_benchmark_release.main(args), 0)
+            public = root / "public"
+            self.assertEqual(len((public / "eval_public/manifest.jsonl").read_text().splitlines()), 4)
+            card = (public / "README.md").read_text()
+            self.assertIn("FAILED (development override", card)
+            self.assertIn("16 kHz mono=BLOCKER", card)
+            self.assertNotIn("config_name: dev_", card)
+            self.assertNotIn("config_name: eval_public_parquet", card)
+            self.assertIn("config_name: eval_public_audio", card)
+            ledger = json.loads((public / "ATTRIBUTION_LEDGER.json").read_text())
+            self.assertEqual(ledger["datasets"], [{"source_dataset": "isd_binaural", "doi": "10.5281/zenodo.10672568",
+                                                    "license_spdx": "CC-BY-4.0", "attributions": ["Example creator"]}])
+            cached = Path(first["generated"][0]["audio_path"])
+            cached.write_bytes(b"wrong audio")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                run_pair_generation(specs, output_dir=stage, provider_override="synth_baseline")
+            cached.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing or empty"):
+                run_pair_generation(specs, output_dir=stage, provider_override="synth_baseline")
+
     def test_generate_pairs_dry_run_and_resume_checkpointing(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -393,6 +482,13 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             run2 = run_pair_generation(specs, output_dir=tdir, provider_override="synth_baseline", max_clips=3)
             self.assertEqual(run2["skipped_resume_count"], 2)
             self.assertEqual(run2["generated_count"], 1)
+            self.assertEqual(run2["completed"], run1["generated"] + run2["generated"])
+            resumed = run_pair_generation(specs, output_dir=tdir, provider_override="synth_baseline")
+            self.assertEqual(resumed["completed"], run2["completed"])
+            self.assertEqual(resumed["generated_count"], 0)
+            with self.assertRaisesRegex(ValueError, "Checkpoint mismatch"):
+                run_pair_generation([dict(specs[0], compiled_prompt="different")], output_dir=tdir,
+                                    provider_override="synth_baseline")
 
     def test_blind_packager_end_to_end_encryption_and_exports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -415,6 +511,8 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                         "source_dataset": "eme_owned_archive" if split == "test_hidden" else "noaa_sanctsound",
                         "contamination_stratum": "unseen_private_owned" if split == "test_hidden" else "low_exposure_public",
                         "license_spdx": "US-GOV-PUBLIC-DOMAIN",
+                        "redistribution_allowed": split != "test_hidden",
+                        "attribution": "Private credit" if split == "test_hidden" else "NOAA",
                         "generator_id": "el_sfx" if idx % 2 == 0 else "stable_audio_3_local",
                         "provider_openness": "closed_api" if idx % 2 == 0 else "open_weights_local",
                         "prompt_tier": "tier3_hybrid" if idx == 4 else "tier2_ecological_matched",
@@ -438,6 +536,22 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
 
             pub_dir = Path(res["public_dir"])
             sealed_dir = Path(res["sealed_dir"])
+            summary = json.loads((pub_dir / "manifest.json").read_text())["shortcut_audit_summary"]
+            report = json.loads((sealed_dir / "shortcut_audit_report.json").read_text())
+            for boundary in ("class", "split"):
+                field = f"gate2_max_cross_{boundary}_sim"
+                self.assertEqual(summary[field], report[field])
+                self.assertEqual(report[field], report["gate2"][f"max_cross_{boundary}_sim"])
+                self.assertIsNotNone(summary[field])
+            ledger = (pub_dir / "ATTRIBUTION_LEDGER.json").read_text()
+            self.assertEqual(len(json.loads(ledger)["datasets"]), 1)
+            self.assertNotIn("Private credit", ledger)
+            self.assertNotIn("alg_v1_", ledger)
+            self.assertNotIn("entry_", ledger)
+            card = (pub_dir / "README.md").read_text()
+            self.assertIn("Bundle 0.1.0-test · pilot", card)
+            self.assertIn("config_name: eval_public_manifest", card)
+            self.assertEqual("config_name: dev_parquet" in card, pq is not None)
 
             # eval_public manifest MUST contain ONLY public blind keys (ZERO ground truth!)
             eval_lines = (pub_dir / "eval_public" / "manifest.jsonl").read_text().splitlines()
@@ -510,6 +624,8 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                         "real_audio_path": str(r_path),
                         "synth_audio_path": str(s_path),
                         "family_id": f"f_{idx:03d}",
+                        "license_spdx": "US-GOV-PUBLIC-DOMAIN",
+                        "raw_audio_redistributed": True,
                         "source_dataset": "noaa_sanctsound",
                         "contamination_stratum": "low_exposure_public",
                         "generator_id": "el_sfx",
@@ -523,6 +639,8 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                     audit_permutations=10,
                     run_16k_ablation=False,
                 )
+            self.assertFalse((tdir / "blocked_out/public").exists())
+            self.assertTrue((tdir / "blocked_out/sealed/shortcut_audit_report.json").is_file())
 
 
 if __name__ == "__main__":

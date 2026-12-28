@@ -186,7 +186,7 @@ def load_public_candidates(
             rejected[f"excluded_dataset:{ds}"] += 1
             continue
 
-        if not entry.get("raw_audio_redistributed", False):
+        if entry.get("raw_audio_redistributed") is not True or entry.get("redistribution_allowed", True) is not True:
             rejected["not_redistributable"] += 1
             continue
 
@@ -205,6 +205,11 @@ def load_public_candidates(
 
         eid = str(entry.get("entry_id") or "")
         meta = manifest_cache.get(ds, {}).get(eid, {})
+        if (meta.get("redistribution_allowed", True) is not True
+                or meta.get("raw_audio_redistributed", True) is not True
+                or any(record.get(flag) for record in (entry, meta) for flag in ("private", "is_private", "private_owned"))):
+            rejected["not_redistributable"] += 1
+            continue
 
         if ds == "freesound_ecology_cc0":
             ok, reason = _is_clean_freesound_field(entry, meta)
@@ -227,6 +232,8 @@ def load_public_candidates(
                 "category": str(entry.get("category") or meta.get("category") or "field_recording"),
                 "license_spdx": str(entry.get("license_spdx") or meta.get("license_spdx") or "UNKNOWN"),
                 "attribution": str(entry.get("attribution") or meta.get("attribution") or ""),
+                "doi": entry.get("doi") or meta.get("doi"),
+                "redistribution_allowed": True,
                 "raw_audio_redistributed": True,
                 "source_split": "reserved_test",
                 "duration_sec": dur,
@@ -303,6 +310,7 @@ def load_private_owned_candidates(
                 "license_spdx": str(entry.get("license_spdx") or "OWNED-WEIGHTS-OPEN-RAW-PRIVATE"),
                 "attribution": str(entry.get("attribution") or "eme isaza (owned foundry archive)"),
                 "raw_audio_redistributed": False,
+                "redistribution_allowed": False,
                 "source_split": split_val,
                 "duration_sec": dur,
                 "sample_rate_hz": sr,

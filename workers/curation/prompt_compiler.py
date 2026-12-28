@@ -462,6 +462,22 @@ def _assign_prompt_tier(index: int, total: int) -> str:
     return "tier3_hybrid"
 
 
+def _source_rights(item: dict[str, Any]) -> dict[str, Any]:
+    """Preserve explicit denials and avoid manufacturing permissions when missing."""
+    return {
+        "license_spdx": item.get("license_spdx"),
+        "attribution": item.get("attribution", ""),
+        "doi": item.get("doi") or item.get("source_doi"),
+        "redistribution_allowed": item.get("redistribution_allowed", item.get("raw_audio_redistributed", False)),
+        "raw_audio_redistributed": item.get("raw_audio_redistributed", item.get("redistribution_allowed", False)),
+        "is_private": bool(
+            item.get("is_private") or item.get("private") or item.get("private_owned")
+            or item.get("split") == "test_hidden" or item.get("source_split") in ("test_hidden", "private")
+            or item.get("contamination_stratum") == "unseen_private_owned"
+        ),
+    }
+
+
 def compile_pair_specs(
     curated_real_items: list[dict[str, Any]],
     *,
@@ -513,9 +529,7 @@ def compile_pair_specs(
                     "family_id": item["family_id"],
                     "source_dataset": item["source_dataset"],
                     "contamination_stratum": item["contamination_stratum"],
-                    "license_spdx": item["license_spdx"],
-                    "attribution": item.get("attribution", ""),
-                    "raw_audio_redistributed": item.get("raw_audio_redistributed", True),
+                    **_source_rights(item),
                     "prompt_tier": tier,
                     "generation_mode": gen_mode,
                     "generator_id": generator_id,
@@ -573,6 +587,7 @@ def build_diagnostic_specs(
                 "family_id": item["family_id"],
                 "source_dataset": item["source_dataset"],
                 "source_entry_id": item["entry_id"],
+                **_source_rights(item),
                 "init_audio_path": item["audio_path"],
                 "contamination_stratum": "diagnostic_control",
                 "generator_id": "stable_audio_3_local",

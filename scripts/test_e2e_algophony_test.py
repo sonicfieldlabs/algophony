@@ -98,6 +98,7 @@ def test_full_cross_boundary_algophony_test_pipeline(tmp_path: Path) -> None:
                 "category": "bioacoustics_soundscape" if ds == "colombia_nes" else "river_stream",
                 "contamination_stratum": strata[idx % len(strata)],
                 "license_spdx": "CC-BY-4.0",
+                "redistribution_allowed": True,
                 "acoustic_caption": "Outdoor soundscape with natural air movement and ambient calls.",
                 "acousmatic_caption": "Gradually evolving continuous texture with irregular intermittent detail.",
                 "dsp_summary": {"centroid_hz": 2400.0, "crest_db": 16.5, "onset_rate_hz": 1.1},
@@ -138,7 +139,7 @@ def test_full_cross_boundary_algophony_test_pipeline(tmp_path: Path) -> None:
     for idx, d in enumerate(diag_specs):
         dwav = raw_dir / f"diag_{idx:02d}.wav"
         _write_colored_wav(dwav, sr=32000, duration_s=14.0, seed=900 + idx)
-        diagnostic_items.append({**d, "audio_path": str(dwav)})
+        diagnostic_items.append({**d, "audio_path": str(dwav), "redistribution_allowed": True})
 
     # ------------------------------------------------------------------
     # 2. Sanitize & package via blind_packager.py

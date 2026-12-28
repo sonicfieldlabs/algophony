@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from scipy import signal
@@ -19,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from workers.analysis.forensics import audit_gate0, parse_riff_chunks  # noqa: E402
+from workers.analysis import sanitize, shortcut_audit  # noqa: E402
 from workers.analysis.sanitize import (  # noqa: E402
     CORE_MONO_CONFIG,
     STEREO_COMPANION_CONFIG,
@@ -46,6 +48,47 @@ def _make_pinkish_clip(sr: int, duration_s: float, seed: int, channels: int = 1,
 
 
 class SanitizeTests(unittest.TestCase):
+    def test_rejects_silent_input_and_silent_or_near_silent_serialized_pcm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "src.wav", Path(tmp) / "dst.wav"
+            sf.write(src, np.zeros(320000), 32000)
+            with self.assertRaisesRegex(ValueError, "Non-finite integrated loudness"):
+                sanitize_file(src, dst)
+            sf.write(src, _make_pinkish_clip(32000, 10, seed=4), 32000)
+            write = sanitize.write_minimal_pcm16_wav
+            for scale in (0, 0.008):
+                def quiet_write(path, audio, sr, **kwargs):
+                    return write(path, audio * scale, sr, **kwargs)
+
+                with patch.object(sanitize, "write_minimal_pcm16_wav", quiet_write):
+                    with self.assertRaisesRegex(ValueError, "LUFS"):
+                        sanitize_file(src, dst, strict=False)
+                self.assertFalse(dst.exists())
+
+    def test_pcm_limits_and_pair_delta_are_enforced_before_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst, twin = (Path(tmp) / name for name in ("src.wav", "dst.wav", "twin.wav"))
+            sf.write(src, _make_pinkish_clip(32000, 10, seed=44), 32000)
+            write = sanitize.write_minimal_pcm16_wav
+
+            def changed_pcm(path, audio, sr, **kwargs):
+                data = audio.copy()
+                if change == "peak":
+                    data[len(data) // 2] = 0.95
+                elif change == "level":
+                    data *= 0.5
+                elif counter[0]:
+                    data *= 1.05
+                counter[0] += 1
+                return write(path, data, sr, **kwargs)
+
+            for change, error in (("peak", "dBTP"), ("level", "LUFS"), ("pair", "Matched pair delta")):
+                counter = [0]
+                with patch.object(sanitize, "write_minimal_pcm16_wav", changed_pcm):
+                    with self.assertLogs(sanitize.__name__, level="WARNING"), self.assertRaisesRegex(ValueError, error):
+                        sanitize_pair(src, src, dst, twin)
+                self.assertFalse(dst.exists() or twin.exists())
+
     def test_core_mono_sanitization_and_pair_lufs_matching(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -82,8 +125,11 @@ class SanitizeTests(unittest.TestCase):
 
             # Loudness & true peak constraints
             self.assertLessEqual(abs(r_rep.final_lufs - (-23.0)), 1.0)
-            self.assertLessEqual(r_rep.final_true_peak_dbtp, -1.5 + 0.05)
-            self.assertLessEqual(s_rep.final_true_peak_dbtp, -1.5 + 0.05)
+            self.assertLessEqual(r_rep.final_true_peak_dbtp, -1.5)
+            self.assertLessEqual(s_rep.final_true_peak_dbtp, -1.5)
+            pcm, sr = sf.read(real_out, always_2d=True)
+            self.assertEqual(r_rep.final_lufs, sanitize.measure_integrated_lufs(pcm, sr))
+            self.assertEqual(r_rep.final_true_peak_dbtp, sanitize.measure_true_peak_dbtp(pcm))
             self.assertLessEqual(abs(r_rep.final_lufs - s_rep.final_lufs), 0.25)
 
             # Check HPF (DC/15 Hz gone) and LPF (>14 kHz strongly suppressed)
@@ -129,6 +175,73 @@ class SanitizeTests(unittest.TestCase):
 
 
 class ForensicsAndShortcutAuditTests(unittest.TestCase):
+    def test_gate2_both_boundaries_inclusive_and_exact_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "a.wav"
+            sf.write(wav, _make_pinkish_clip(32000, 2, 151), 32000)
+            items = [
+                dict(item_id="a", audio_path=wav, label=0, split="dev", family_id="f", sha256="wrong"),
+                dict(item_id="b", audio_path=wav, label=1, split="eval_public", family_id="f"),
+            ]
+            result = run_gate2_audit(items, near_duplicate_threshold=1, run_16k_ablation=False)
+            self.assertFalse(result["passed"])
+            for boundary in ("class", "split"):
+                self.assertEqual(result[f"max_cross_{boundary}_sim"], 1)
+                self.assertEqual(len(result[f"flagged_cross_{boundary}_pairs"]), 1)
+            self.assertEqual(len(result["cross_split_sha256_duplicates"]), 1)
+            self.assertEqual(len(result["cross_split_family_overlaps"]), 1)
+            self.assertEqual(result["ablation_16k_mono_status"], "DISABLED")
+
+    def test_gate2_pink_noise_and_independent_family_and_ablation_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rng = np.random.default_rng(188)
+            items = []
+            for i in range(4):
+                white = rng.normal(size=320000)
+                pink = np.fft.irfft(np.fft.rfft(white) / np.sqrt(np.maximum(1, np.arange(160001))))
+                wav = Path(tmp) / f"pink{i}.wav"
+                sf.write(wav, 0.1 * pink / pink.std(), 32000)
+                items.append(dict(audio_path=wav, label=i % 2, family_id=str(i), split=str(i % 2)))
+            result = run_gate2_audit(items, run_16k_ablation=False)
+            self.assertTrue(result["passed"])
+            self.assertLess(result["max_cross_class_sim"], 0.5)
+            self.assertIn("zscore", result["calibration"]["normalization"])
+            items[1]["family_id"] = "0"
+            result = run_gate2_audit(items, run_16k_ablation=False)
+            self.assertFalse(result["passed"])
+            self.assertEqual(len(result["cross_split_family_overlaps"]), 1)
+            self.assertFalse(result["cross_split_sha256_duplicates"])
+            items[1]["family_id"] = "1"
+            result = run_gate2_audit(items[:2], n_permutations=0)
+            self.assertTrue(result["duplicate_checks_passed"])
+            self.assertFalse(result["ablation_16k_mono_passed"])
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["ablation_16k_mono_status"], "BLOCKER")
+            plugin = run_gate2_audit(items[:2], run_16k_ablation=False, embedding_name="mock-CLAP",
+                                     embedding_extractor=lambda audio, sr: np.array([2.0, 0.0]))
+            self.assertEqual(plugin["calibration"]["descriptor"], "mock-CLAP")
+            self.assertFalse(plugin["passed"])
+
+    def test_gate1_blocks_insufficient_groups_and_matches_null_estimators(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "a.wav"
+            sf.write(wav, _make_pinkish_clip(32000, 2, 61), 32000)
+            items = [dict(audio_path=wav, label=i % 2, family_id="only", generator_id=str(i))
+                     for i in range(4)]
+            result = run_gate1_audit(items, n_permutations=0)
+            self.assertFalse(result["passed"])
+            self.assertTrue(result["gate1a_pooled"]["skipped"])
+            for i, item in enumerate(items):
+                item["family_id"] = str(i // 2)
+            with patch.object(shortcut_audit, "RandomForestClassifier",
+                              wraps=shortcut_audit.RandomForestClassifier) as rf:
+                result = run_gate1_audit(items, n_permutations=2)
+            self.assertFalse(result["gate1a_pooled"]["skipped"])
+            self.assertEqual(result["per_generator"]["1"]["gate1a_status"], "BLOCKER")
+            self.assertFalse(result["passed"])
+            self.assertEqual(len(rf.call_args_list), 2 * 2 * 3)
+            self.assertTrue(all(c.kwargs == rf.call_args.kwargs for c in rf.call_args_list))
+
     def test_gate0_catches_extra_riff_chunk_and_leaky_filename(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)

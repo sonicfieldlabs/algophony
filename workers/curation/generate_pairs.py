@@ -6,12 +6,12 @@ across configured providers with append-only JSONL resume checkpointing.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import time
 from typing import Any
 
-from workers.adapters.base import GenerationError
 from workers.pipeline import get_adapter
 from workers.provider_registry import (
     PROVIDER_REGISTRY,
@@ -21,22 +21,53 @@ from workers.provider_registry import (
 )
 
 
-def _load_completed_keys(checkpoint_path: Path) -> set[tuple[str, str]]:
-    done: set[tuple[str, str]] = set()
+def _load_completed(checkpoint_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    done = {}
     if not checkpoint_path.exists():
         return done
     with open(checkpoint_path, encoding="utf-8") as f:
-        for line in f:
+        for line_number, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if rec.get("status") == "ok" and rec.get("matched_pair_id") and rec.get("generator_id"):
-                done.add((str(rec["matched_pair_id"]), str(rec["generator_id"])))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed generation checkpoint at line {line_number}.") from exc
+            if not isinstance(rec, dict) or rec.get("status") not in ("ok", "failed"):
+                raise ValueError(f"Invalid generation checkpoint at line {line_number}.")
+            if rec["status"] == "ok":
+                if not rec.get("matched_pair_id") or not rec.get("generator_id"):
+                    raise ValueError(f"Missing checkpoint identifiers at line {line_number}.")
+                key = (str(rec["matched_pair_id"]), str(rec["generator_id"]))
+                if key in done and rec.get("raw_sha256") != done[key].get("raw_sha256"):
+                    raise ValueError(f"Conflicting successful checkpoint rows for {key}.")
+                done[key] = rec
     return done
+
+
+def _validate_generation(record: dict[str, Any], plan: dict[str, Any], spec: dict[str, Any]) -> None:
+    pair_id = plan["matched_pair_id"]
+    for key in ("split", "generation_mode", "duration_seconds", "compiled_prompt"):
+        if record.get(key) != plan[key]:
+            raise ValueError(f"Checkpoint mismatch for {pair_id}: {key}.")
+    for key in ("family_id", "source_dataset", "prompt_tier"):
+        if record.get(key) != spec.get(key):
+            raise ValueError(f"Checkpoint mismatch for {pair_id}: {key}.")
+    # Legacy providers may report no effective seed. New rows preserve the request separately.
+    seed = record.get("requested_seed", record.get("seed"))
+    if seed != spec.get("seed") and ("requested_seed" in record or (seed is not None and spec.get("seed") is not None)):
+        raise ValueError(f"Checkpoint seed changed for {pair_id}.")
+    if record.get("source_class") != "synthetic" or not record.get("provider_openness"):
+        raise ValueError(f"Incomplete checkpoint metadata for {pair_id}.")
+    if not isinstance(record.get("audio_path"), str):
+        raise ValueError(f"Invalid checkpoint audio path for {pair_id}.")
+    audio_path = Path(record["audio_path"])
+    if not audio_path.is_file() or not audio_path.stat().st_size:
+        raise ValueError(f"Missing or empty checkpoint audio for {pair_id}.")
+    with audio_path.open("rb") as audio:
+        if hashlib.file_digest(audio, "sha256").hexdigest() != record.get("raw_sha256"):
+            raise ValueError(f"Checkpoint audio SHA-256 mismatch for {pair_id}.")
 
 
 SA3_VARIANT_CONFIG: dict[str, tuple[str, str]] = {
@@ -65,7 +96,8 @@ def run_pair_generation(
     ckpt = Path(checkpoint_path) if checkpoint_path else (out_dir / "pair_generations.jsonl")
     ckpt.parent.mkdir(parents=True, exist_ok=True)
 
-    completed = _load_completed_keys(ckpt)
+    completed = _load_completed(ckpt)
+    manifest = []
     adapters: dict[str, Any] = {}
 
     planned: list[dict[str, Any]] = []
@@ -73,7 +105,14 @@ def run_pair_generation(
     skipped_resume = 0
     failures: list[dict[str, Any]] = []
 
+    if max_clips is not None and max_clips <= 0:
+        raise ValueError("max_clips must be positive.")
     target_specs = pair_specs[:max_clips] if max_clips is not None else pair_specs
+    pair_ids = [s.get("matched_pair_id") for s in target_specs]
+    if any(not isinstance(pid, str) or not pid.strip() or Path(pid).name != pid for pid in pair_ids):
+        raise ValueError("Pair specs require nonempty matched_pair_id values without path separators.")
+    if len(set(pair_ids)) != len(pair_ids):
+        raise ValueError("Duplicate matched_pair_id in generation plan.")
 
     for spec in target_specs:
         pair_id = str(spec["matched_pair_id"])
@@ -83,10 +122,6 @@ def run_pair_generation(
         gen_id = raw_gen_id if sa3_variant is not None else adapter_provider_id
 
         if allowed_providers is not None and gen_id not in allowed_providers and adapter_provider_id not in allowed_providers:
-            continue
-
-        if (pair_id, gen_id) in completed:
-            skipped_resume += 1
             continue
 
         duration_s = float(spec.get("target_generation_duration_s", 14.0))
@@ -108,6 +143,13 @@ def run_pair_generation(
             "seed": spec.get("seed"),
             "compiled_prompt": spec.get("compiled_prompt", ""),
         }
+        previous = completed.get((pair_id, gen_id))
+        if previous is not None:
+            _validate_generation(previous, plan_entry, spec)
+            manifest.append(previous)
+            skipped_resume += 1
+            continue
+
         planned.append(plan_entry)
 
         if dry_run:
@@ -164,25 +206,27 @@ def run_pair_generation(
                 "compute_provenance": compute_provenance_for(adapter_provider_id),
                 "prompt_tier": spec.get("prompt_tier"),
                 "generation_mode": gen_mode,
-                "compiled_prompt": spec.get("compiled_prompt"),
+                "compiled_prompt": plan_entry["compiled_prompt"],
                 "audio_path": str(raw_path),
                 "file_format": ext,
                 "raw_sha256": meta.get("sha256"),
                 "duration_seconds": meta.get("duration"),
                 "seed": meta.get("seed"),
+                "requested_seed": spec.get("seed"),
                 "elapsed_ms": elapsed_ms,
                 "adapter_parameters": meta.get("parameters"),
                 "reference_scene_card": spec.get("reference_scene_card"),
                 "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
+            _validate_generation(record, plan_entry, spec)
             with open(ckpt, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            completed.add((pair_id, gen_id))
+            manifest.append(record)
             generated.append(record)
             if delay_seconds > 0:
                 time.sleep(delay_seconds)
 
-        except (GenerationError, ValueError, Exception) as exc:
+        except Exception as exc:
             err_rec = {
                 "status": "failed",
                 "matched_pair_id": pair_id,
@@ -204,5 +248,6 @@ def run_pair_generation(
         "checkpoint_path": str(ckpt),
         "planned": planned,
         "generated": generated,
+        "completed": manifest,
         "failures": failures,
     }

@@ -8,6 +8,7 @@ Supports three benchmark-critical workflows:
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import shutil
@@ -17,8 +18,40 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 
 from .base import GenerationAdapter, GenerationError
+
+
+def _inpaint_ranges(params: dict, duration: float) -> list[tuple[float, float]]:
+    """Validate both mask syntaxes before loading a backend or launching a process."""
+    try:
+        starts = params.get("inpaint_mask_start_seconds")
+        ends = params.get("inpaint_mask_end_seconds")
+        raw = params.get("inpaint_ranges")
+        if starts is not None or ends is not None:
+            if raw is not None or not isinstance(starts, (list, tuple)) or not isinstance(ends, (list, tuple)):
+                raise ValueError
+            raw = list(zip(starts, ends, strict=True))
+        if raw is None:
+            raw = [(min(2.0, duration / 3), min(duration, 6.0))]
+        if not isinstance(raw, (list, tuple)) or not raw or any(not isinstance(r, (list, tuple)) for r in raw):
+            raise ValueError
+        ranges = [(float(start), float(end)) for start, end in raw]
+        if any(not 0 <= start < end <= duration for start, end in ranges):
+            raise ValueError
+        return ranges
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GenerationError("config_error", "Inpainting requires paired ranges with 0 <= start < end <= duration.") from exc
+
+
+def _validate_mlx_wav(path: Path) -> None:
+    try:
+        info = sf.info(path)
+    except (OSError, RuntimeError) as exc:
+        raise GenerationError("invalid_audio", "Could not decode MLX init audio.") from exc
+    if (info.format, info.subtype, info.samplerate, info.channels) != ("WAV", "PCM_16", 44100, 2) or info.frames <= 0:
+        raise GenerationError("invalid_audio", "MLX init audio requires nonempty 44.1 kHz stereo PCM16 WAV. Check ffmpeg.")
 
 
 _SAME_MLX_ROUNDTRIP_SCRIPT = """
@@ -201,16 +234,18 @@ class StableAudio3LocalAdapter(GenerationAdapter):
     def _prepare_mlx_init_wav(self, init_audio_path: str, tmp_dir: Path, duration: float) -> Path:
         """Ensure init_audio is a 44.1 kHz 16-bit PCM stereo WAV expected by sa3_mlx.py."""
         src = Path(init_audio_path).expanduser().resolve()
-        if not src.exists():
+        if not src.is_file():
             raise GenerationError("config_error", f"init_audio_path does not exist: {src}")
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
+            _validate_mlx_wav(src)
             return src
         converted = tmp_dir / "init_44k1_s16.wav"
         cmd = [
             ffmpeg_bin,
             "-v",
             "error",
+            "-xerror",
             "-y",
             "-i",
             str(src),
@@ -228,6 +263,7 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120)
         except (OSError, subprocess.SubprocessError) as e:
             raise GenerationError("resource_error", f"Failed converting init audio for SA3 MLX: {e}") from e
+        _validate_mlx_wav(converted)
         return converted
 
     def _run_mlx(
@@ -277,10 +313,7 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             tmp_dir = Path(tmp_str)
             effective_init: str | None = None
             if init_audio_path:
-                if is_real_mlx_repo:
-                    effective_init = str(self._prepare_mlx_init_wav(str(init_audio_path), tmp_dir, duration))
-                else:
-                    effective_init = str(init_audio_path)
+                effective_init = str(self._prepare_mlx_init_wav(str(init_audio_path), tmp_dir, duration))
 
             if mode == "same_roundtrip":
                 if not effective_init:
@@ -344,11 +377,10 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             if mode == "same_roundtrip":
                 cmd.extend(["--init-audio", str(effective_init), "--init-noise-level", "0.0"])
             elif mode == "inpaint_hybrid":
-                if not effective_init:
-                    raise GenerationError("config_error", "inpaint_hybrid mode requires init_audio_path.")
+                if not effective_init or not inpaint_ranges:
+                    raise GenerationError("config_error", "inpaint_hybrid mode requires audio and mask ranges.")
                 cmd.extend(["--init-audio", str(effective_init)])
-                ranges = inpaint_ranges or [(2.0, min(duration, 6.0))]
-                for start_s, end_s in ranges:
+                for start_s, end_s in inpaint_ranges:
                     cmd.extend(["--inpaint-range", f"{float(start_s)},{float(end_s)}"])
             elif effective_init:
                 cmd.extend(["--init-audio", str(effective_init)])
@@ -401,13 +433,22 @@ class StableAudio3LocalAdapter(GenerationAdapter):
         if seed is not None:
             _seed_everything(int(seed), torch)
 
+        source = None
+        if init_audio_path:
+            try:
+                waveform, sr = torchaudio.load(str(init_audio_path))
+                if sr <= 0 or waveform.ndim != 2 or not waveform.numel() or not torch.isfinite(waveform).all():
+                    raise ValueError("Expected a finite, nonempty channel-by-time waveform.")
+                source = waveform, sr
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                raise GenerationError("invalid_audio", f"Could not load Stable Audio init audio: {exc}") from exc
+
         if mode == "same_roundtrip":
-            if not init_audio_path:
+            if source is None:
                 raise GenerationError("config_error", "same_roundtrip mode requires init_audio_path.")
             ae = self._load_autoencoder()
-            waveform, sr = torchaudio.load(str(init_audio_path))
             with torch.no_grad():
-                latents = ae.encode(waveform, sr)
+                latents = ae.encode(*source)
                 reconstructed = ae.decode(latents)
             audio = reconstructed[0] if getattr(reconstructed, "ndim", 0) == 3 else reconstructed
             if hasattr(audio, "detach"):
@@ -434,15 +475,13 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             gen_kwargs["seed"] = int(seed)
 
         if mode == "inpaint_hybrid":
-            if not init_audio_path:
-                raise GenerationError("config_error", "inpaint_hybrid mode requires init_audio_path.")
-            source = torchaudio.load(str(init_audio_path))
-            ranges = inpaint_ranges or [(2.0, min(duration, 6.0))]
+            if source is None or not inpaint_ranges:
+                raise GenerationError("config_error", "inpaint_hybrid mode requires audio and mask ranges.")
             gen_kwargs["inpaint_audio"] = source
-            gen_kwargs["inpaint_mask_start_seconds"] = [float(r[0]) for r in ranges]
-            gen_kwargs["inpaint_mask_end_seconds"] = [float(r[1]) for r in ranges]
+            gen_kwargs["inpaint_mask_start_seconds"] = [r[0] for r in inpaint_ranges]
+            gen_kwargs["inpaint_mask_end_seconds"] = [r[1] for r in inpaint_ranges]
         elif init_audio_path:
-            gen_kwargs["init_audio"] = torchaudio.load(str(init_audio_path))
+            gen_kwargs["init_audio"] = source
             if init_noise_level is not None:
                 gen_kwargs["init_noise_level"] = float(init_noise_level)
 
@@ -479,7 +518,13 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             raise GenerationError("config_error", f"Mode {mode} requires prompt_text.")
 
         variant = self.resolve_variant(generation_params)
-        duration = self.resolve_duration(prompt_record, generation_params)
+        try:
+            requested = float(generation_params.get("duration_seconds", prompt_record.get("duration_target", 30)))
+            duration = self.resolve_duration(prompt_record, generation_params)
+            if not math.isfinite(requested) or duration <= 0:
+                raise ValueError
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise GenerationError("config_error", "Stable Audio duration must be finite and positive.") from exc
         seed = generation_params.get("seed")
         if seed is not None:
             seed = int(seed)
@@ -489,13 +534,13 @@ class StableAudio3LocalAdapter(GenerationAdapter):
         init_audio_path = generation_params.get("init_audio_path") or prompt_record.get("init_audio_path")
         init_noise_level = generation_params.get("init_noise_level")
 
-        inpaint_ranges: list[tuple[float, float]] | None = None
-        if generation_params.get("inpaint_ranges"):
-            inpaint_ranges = [(float(a), float(b)) for a, b in generation_params["inpaint_ranges"]]
-        elif generation_params.get("inpaint_mask_start_seconds") and generation_params.get("inpaint_mask_end_seconds"):
-            starts = generation_params["inpaint_mask_start_seconds"]
-            ends = generation_params["inpaint_mask_end_seconds"]
-            inpaint_ranges = [(float(a), float(b)) for a, b in zip(starts, ends)]
+        inpaint_ranges = _inpaint_ranges(generation_params, duration) if mode == "inpaint_hybrid" else None
+        if mode in ("inpaint_hybrid", "same_roundtrip") and not init_audio_path:
+            raise GenerationError("config_error", f"{mode} requires init_audio_path.")
+        if init_audio_path:
+            if not isinstance(init_audio_path, (str, Path)) or not Path(init_audio_path).expanduser().is_file():
+                raise GenerationError("config_error", "init_audio_path must be an existing audio file.")
+            init_audio_path = str(Path(init_audio_path).expanduser())
 
         audio_id = self.build_audio_id(prompt_record["prompt_id"], variant)
         out_path = self.output_path(audio_id, "wav")

@@ -21,6 +21,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from .prepare_public_export import runtime_artifact
+else:
+    from prepare_public_export import runtime_artifact
+
 
 SECRET_PATTERNS = [
     re.compile(r"ALGOPHONY_ELEVENLABS_API_KEY\s*=\s*\S{5,}"),
@@ -117,6 +122,13 @@ def check_public_export_data_policy(project_root: Path) -> list[str]:
     marker = project_root / ".algophony-public-export"
     if not marker.exists():
         return errors
+
+    for path in project_root.rglob("*"):
+        rel = path.relative_to(project_root)
+        if any(p in {".git", ".venv", "node_modules", "__pycache__"} for p in rel.parts):
+            continue
+        if path.is_file() and runtime_artifact(rel.as_posix()):
+            errors.append(f"Public export contains private runtime data: {rel}")
 
     forbidden_globs = [
         "atlas/prompts/*.jsonl",

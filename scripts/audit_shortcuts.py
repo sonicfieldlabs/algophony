@@ -44,9 +44,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-opaque-name-check", action="store_true")
     parser.add_argument("--skip-ffprobe", action="store_true")
     parser.add_argument("--skip-16k-ablation", action="store_true")
-    parser.add_argument("--permutations", type=int, default=40)
+    parser.add_argument("--permutations", type=int, default=199)
     parser.add_argument("--out", default=None, help="Optional JSON output report path.")
     args = parser.parse_args(argv)
+    if args.permutations < 0:
+        parser.error("--permutations must be non-negative.")
 
     records = _load_manifest(Path(args.manifest), Path(args.audio_dir) if args.audio_dir else None)
     if args.track == "core_mono":
@@ -78,6 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     g1 = report["gate1"].get("status", "FAIL")
     g2 = "PASS" if report["gate2"]["passed"] else "FAIL"
     print(f"\nShortcut Audit {status} (Gate 0={g0}, Gate 1={g1}, Gate 2={g2})", file=sys.stderr)
+    gate2 = report["gate2"]
+    print(f"Gate 2 max_cross_class_sim={gate2['max_cross_class_sim']}, "
+          f"max_cross_split_sim={gate2['max_cross_split_sim']}, "
+          f"16 kHz mono={gate2['ablation_16k_mono_status']}", file=sys.stderr)
     return 0 if report["passed"] else 1
 
 

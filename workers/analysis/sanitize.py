@@ -23,9 +23,10 @@ Optional Symmetric Codec-Match Pass:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -420,11 +421,15 @@ def measure_integrated_lufs(audio: np.ndarray, sr: int) -> float:
     data = audio[:, 0] if audio.shape[1] == 1 else audio
     lufs = float(meter.integrated_loudness(data))
     if not math.isfinite(lufs):
-        rms = float(np.sqrt(np.mean(audio**2)))
-        if rms < 1e-12:
-            return -90.0
-        return float(20.0 * math.log10(rms) - 0.691)
+        raise ValueError(f"Non-finite integrated loudness ({lufs} LUFS), silent or invalid audio.")
     return lufs
+
+
+def _check_tolerance(violation: bool, message: str, strict: bool) -> None:
+    if violation:
+        logging.getLogger(__name__).warning(message)
+        if strict:
+            raise ValueError(message)
 
 
 def _soft_true_peak_limit(audio: np.ndarray, ceiling_linear: float) -> tuple[np.ndarray, bool]:
@@ -452,14 +457,13 @@ def normalize_ebu_r128_two_pass(
     true_peak_max_dbtp: float = -1.5,
 ) -> tuple[np.ndarray, float, float, float, float, bool]:
     """Two-pass EBU R128 loudness normalization with <= true_peak_max_dbtp ceiling."""
+    if not np.all(np.isfinite(audio)) or not math.isfinite(target_lufs):
+        raise ValueError("Non-finite input samples or target LUFS.")
     input_lufs = measure_integrated_lufs(audio, sr)
     ceiling_lin = 10.0 ** (true_peak_max_dbtp / 20.0)
 
-    # Pass 1: linear loudness gain (allow up to +70 dB for ultra-quiet hydrophone PAM clips)
-    if input_lufs <= -88.0:
-        gain_db = 0.0
-    else:
-        gain_db = max(-45.0, min(70.0, target_lufs - input_lufs))
+    # Pass 1: linear loudness gain for measurable clips.
+    gain_db = max(-45.0, min(70.0, target_lufs - input_lufs))
 
     out = audio * (10.0 ** (gain_db / 20.0))
     peak_limited = False
@@ -485,17 +489,16 @@ def normalize_ebu_r128_two_pass(
     peak_limited = peak_limited or lim1
 
     # Pass 2: iterative fine convergence (handles high-crest impulses like hydrophone snapping shrimp)
-    if input_lufs > -88.0:
-        for _ in range(6):
-            curr_lufs = measure_integrated_lufs(out, sr)
-            delta_db = target_lufs - curr_lufs
-            if abs(delta_db) <= 0.05:
-                break
-            delta_db = max(-12.0, min(12.0, delta_db))
-            out = out * (10.0 ** (delta_db / 20.0))
-            gain_db += delta_db
-            out, lim_it = _enforce_tp(out)
-            peak_limited = peak_limited or lim_it
+    for _ in range(6):
+        curr_lufs = measure_integrated_lufs(out, sr)
+        delta_db = target_lufs - curr_lufs
+        if abs(delta_db) <= 0.05:
+            break
+        delta_db = max(-12.0, min(12.0, delta_db))
+        out = out * (10.0 ** (delta_db / 20.0))
+        gain_db += delta_db
+        out, lim_it = _enforce_tp(out)
+        peak_limited = peak_limited or lim_it
 
     final_lufs = measure_integrated_lufs(out, sr)
     final_tp = measure_true_peak_dbtp(out)
@@ -565,6 +568,7 @@ def sanitize_file(
     target_lufs: float | None = None,
     codec_match_bitrate: str | None = None,
     dither_seed: int | None = None,
+    strict: bool = True,
 ) -> SanitizeReport:
     """Run the full deterministic sanitization graph on one audio file."""
     in_path = Path(input_path)
@@ -604,7 +608,7 @@ def sanitize_file(
     faded = apply_tukey_fades(cropped, config.sample_rate, fade_ms=config.fade_ms)
 
     desired_lufs = config.target_lufs if target_lufs is None else float(target_lufs)
-    normalized, input_lufs, final_lufs, final_tp, gain_db, peak_limited = normalize_ebu_r128_two_pass(
+    normalized, input_lufs, _, _, gain_db, peak_limited = normalize_ebu_r128_two_pass(
         faded,
         config.sample_rate,
         target_lufs=desired_lufs,
@@ -615,13 +619,27 @@ def sanitize_file(
         digest = hashlib.sha256(f"{in_path.name}:{config.track}:{desired_lufs:.4f}".encode("utf-8")).digest()
         dither_seed = int.from_bytes(digest[:8], "big")
 
-    sha256 = write_minimal_pcm16_wav(
-        out_path,
-        normalized,
-        config.sample_rate,
-        dither_seed=dither_seed,
-        epoch_mtime=True,
-    )
+    # Qualify the actual dithered PCM before exposing it or replacing a previous file.
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
+        candidate = Path(tmp) / "candidate.wav"
+        sha256 = write_minimal_pcm16_wav(candidate, normalized, config.sample_rate, dither_seed=dither_seed)
+        pcm, sr = sf.read(candidate, dtype="float64", always_2d=True)
+        final_lufs = measure_integrated_lufs(pcm, sr)
+        final_tp = measure_true_peak_dbtp(pcm)
+        if not math.isfinite(final_lufs) or final_lufs < -60 or not math.isfinite(final_tp):
+            raise ValueError(f"Silent or invalid final PCM ({final_lufs} LUFS, {final_tp} dBTP).")
+        _check_tolerance(
+            abs(final_lufs - desired_lufs) > config.lufs_tolerance_lu,
+            f"Final PCM {final_lufs:.5f} LUFS outside {desired_lufs} ± {config.lufs_tolerance_lu} LU.",
+            strict,
+        )
+        _check_tolerance(
+            final_tp > config.true_peak_max_dbtp,
+            f"Final PCM {final_tp:.5f} dBTP exceeds {config.true_peak_max_dbtp} dBTP.",
+            strict,
+        )
+        candidate.replace(out_path)
 
     return SanitizeReport(
         input_path=str(in_path),
@@ -638,8 +656,8 @@ def sanitize_file(
         crop_end_s=round((crop_start_sample + normalized.shape[0]) / config.sample_rate, 6),
         input_lufs=round(input_lufs, 3),
         target_lufs=round(desired_lufs, 3),
-        final_lufs=round(final_lufs, 3),
-        final_true_peak_dbtp=round(final_tp, 3),
+        final_lufs=final_lufs,
+        final_true_peak_dbtp=final_tp,
         gain_applied_db=round(gain_db, 3),
         peak_limited=peak_limited,
         codec_match_bitrate=codec_match_bitrate,
@@ -657,22 +675,35 @@ def sanitize_pair(
     *,
     config: SanitizeTrackConfig = CORE_MONO_CONFIG,
     codec_match_bitrate: str | None = None,
+    strict: bool = True,
 ) -> tuple[SanitizeReport, SanitizeReport]:
     """Sanitize a matched real/synthetic pair, matching the synthetic twin's LUFS to +/- 0.25 LU of the real clip."""
-    real_rep = sanitize_file(
-        real_input,
-        real_output,
-        config=config,
-        source_role="real",
-        target_lufs=config.target_lufs,
-        codec_match_bitrate=codec_match_bitrate,
-    )
-    synth_rep = sanitize_file(
-        synth_input,
-        synth_output,
-        config=config,
-        source_role="synthetic",
-        target_lufs=real_rep.final_lufs,
-        codec_match_bitrate=codec_match_bitrate,
-    )
-    return real_rep, synth_rep
+    real_path, synth_path = Path(real_output), Path(synth_output)
+    if real_path.resolve() == synth_path.resolve():
+        raise ValueError("Matched pair outputs must be distinct.")
+    for path in (real_path, synth_path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(dir=real_path.parent) as real_dir,
+          tempfile.TemporaryDirectory(dir=synth_path.parent) as synth_dir):
+        real_rep = sanitize_file(
+            real_input, Path(real_dir) / "real.wav", config=config, source_role="real",
+            codec_match_bitrate=codec_match_bitrate, strict=strict,
+        )
+        synth_rep = sanitize_file(
+            synth_input, Path(synth_dir) / "synth.wav", config=config, source_role="synthetic",
+            target_lufs=real_rep.final_lufs, codec_match_bitrate=codec_match_bitrate, strict=strict,
+        )
+        delta = abs(real_rep.final_lufs - synth_rep.final_lufs)
+        _check_tolerance(
+            delta > config.pair_match_tolerance_lu,
+            f"Matched pair delta {delta:.5f} LU exceeds {config.pair_match_tolerance_lu} LU.",
+            strict,
+        )
+        _check_tolerance(
+            abs(synth_rep.final_lufs - config.target_lufs) > config.lufs_tolerance_lu,
+            f"Synthetic twin {synth_rep.final_lufs:.5f} LUFS outside track tolerance.",
+            strict,
+        )
+        Path(real_rep.output_path).replace(real_path)
+        Path(synth_rep.output_path).replace(synth_path)
+    return replace(real_rep, output_path=str(real_path)), replace(synth_rep, output_path=str(synth_path))

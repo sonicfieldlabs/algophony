@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 
@@ -68,28 +69,42 @@ class StableAudioStabilityAdapter(GenerationAdapter):
         headers: dict[str, str],
         poll_interval: float,
         poll_timeout: float,
+        *,
+        deadline: float | None = None,
     ) -> tuple[object, int]:
         """Poll GET /v2beta/audio/results/{id} until HTTP 200 or error/timeout."""
         results_url = self.results_url_template.format(id=generation_id)
-        deadline = time.monotonic() + poll_timeout
+        if not math.isfinite(poll_timeout) or not math.isfinite(poll_interval) or poll_interval < 0:
+            raise GenerationError("config_error", "Invalid polling timeout or interval.")
+        if deadline is None:
+            deadline = time.monotonic() + poll_timeout
         polls = 0
+
+        def remaining() -> float:
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise GenerationError(
+                    "timeout",
+                    f"Stability async generation {generation_id} timed out after {poll_timeout:.1f}s ({polls} polls).",
+                )
+            return seconds
+
         while True:
+            timeout = min(120.0, remaining())
             polls += 1
             try:
-                poll_resp = requests.get(results_url, headers=headers, timeout=120)
+                poll_resp = requests.get(results_url, headers=headers, timeout=timeout)
+            except requests.Timeout as e:
+                raise GenerationError("timeout", f"Stability async poll timed out: {e}") from e
             except requests.RequestException as e:
                 raise GenerationError("network_error", f"Stability async poll failed: {e}") from e
 
+            budget = remaining()
             if poll_resp.status_code == 200:
                 return poll_resp, polls
             if poll_resp.status_code == 202:
-                if time.monotonic() >= deadline:
-                    raise GenerationError(
-                        "timeout",
-                        f"Stability async generation {generation_id} timed out after {poll_timeout:.1f}s ({polls} polls).",
-                    )
                 if poll_interval > 0:
-                    time.sleep(poll_interval)
+                    time.sleep(min(poll_interval, budget))
                 continue
             if poll_resp.status_code in (401, 403):
                 raise GenerationError("auth_error", f"Stability API poll auth failed: HTTP {poll_resp.status_code}")
@@ -130,21 +145,28 @@ class StableAudioStabilityAdapter(GenerationAdapter):
             "Authorization": f"Bearer {self.api_key}",
             "Accept": "audio/*, application/json",
         }
+        poll_interval = float(generation_params.get("poll_interval_seconds", self.poll_interval_seconds))
+        poll_timeout = float(generation_params.get("timeout_seconds", self.poll_timeout_seconds))
+        if not math.isfinite(poll_timeout) or poll_timeout <= 0 or not math.isfinite(poll_interval) or poll_interval < 0:
+            raise GenerationError("config_error", "Expected a positive deadline and a non-negative poll interval.")
+        deadline = time.monotonic() + poll_timeout
         try:
             if self.payload_mode == "json":
                 response = requests.post(
                     self.endpoint,
                     json=payload,
                     headers={**headers, "Content-Type": "application/json"},
-                    timeout=600,
+                    timeout=min(600.0, poll_timeout),
                 )
             else:
                 response = requests.post(
                     self.endpoint,
                     files={key: (None, str(value)) for key, value in payload.items() if value is not None},
                     headers=headers,
-                    timeout=600,
+                    timeout=min(600.0, poll_timeout),
                 )
+        except requests.Timeout as e:
+            raise GenerationError("timeout", f"Stability generation timed out: {e}") from e
         except requests.RequestException as e:
             raise GenerationError("network_error", str(e)) from e
 
@@ -166,13 +188,12 @@ class StableAudioStabilityAdapter(GenerationAdapter):
             generation_id = accepted.get("id") or accepted.get("generation_id")
             if not generation_id:
                 raise GenerationError("api_error", f"Stability API HTTP 202 missing generation id: {accepted}")
-            poll_interval = float(generation_params.get("poll_interval_seconds", self.poll_interval_seconds))
-            poll_timeout = float(generation_params.get("timeout_seconds", self.poll_timeout_seconds))
             final_response, async_polls = self._poll_async_result(
                 str(generation_id),
                 headers=headers,
                 poll_interval=poll_interval,
                 poll_timeout=poll_timeout,
+                deadline=deadline,
             )
 
         storage_uri, sha256, ext = save_audio_response(self, audio_id, final_response, default_ext=output_format)

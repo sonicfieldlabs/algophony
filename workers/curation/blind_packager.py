@@ -31,6 +31,7 @@ import math
 from pathlib import Path
 import secrets
 import tarfile
+import tempfile
 import time
 from typing import Any
 
@@ -43,7 +44,7 @@ from workers.analysis.sanitize import (
     sanitize_file,
     sanitize_pair,
 )
-from workers.analysis.shortcut_audit import run_full_shortcut_audit
+from workers.analysis.shortcut_audit import EmbeddingExtractor, run_full_shortcut_audit
 from workers.report_identity import build_blind_item_id
 
 
@@ -218,6 +219,100 @@ def _write_sha256sums(public_root: Path) -> Path:
     return sums_path
 
 
+DATASET_DOIS = {
+    "isd_binaural": "10.5281/zenodo.10672568",
+    "colombia_nes": "10.5281/zenodo.7525349",
+    "amazon_per": "10.5281/zenodo.7079124",
+}
+
+
+def _require_redistribution(item: dict[str, Any]) -> None:
+    # Accept the legacy Foundry flag, but an explicit denial always wins.
+    permissions = [item[k] for k in ("redistribution_allowed", "raw_audio_redistributed") if k in item]
+    private = (
+        item.get("is_private") or item.get("private") or item.get("private_owned")
+        or str(item.get("source_dataset")).strip().lower() == "eme_owned_archive"
+        or str(item.get("source_split")).strip().lower() in ("test_hidden", "private")
+        or "private" in str(item.get("contamination_stratum", "")).lower()
+        or "private" in str(item.get("license_spdx", "")).lower()
+    )
+    if private or not permissions or not all(value is True for value in permissions):
+        raise ValueError("Public redistribution requires explicit permission and non-private source material.")
+
+
+def _preflight(pairs: list[dict[str, Any]], diagnostics: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check the entire batch before any public writes. Only aggregate upstream credits."""
+    if not pairs:
+        raise ValueError("Incomplete pair set: at least one matched pair is required.")
+    pair_ids = set()
+    credits: dict[tuple[str, str, str], set[str]] = {}
+
+    def add_credit(record: dict[str, Any]) -> None:
+        for field in ("source_dataset", "license_spdx", "doi", "source_doi", "attribution"):
+            value = record.get(field)
+            if value is not None and (not isinstance(value, str) or "alg_v1_" in value.lower()):
+                raise ValueError(f"Invalid public attribution field {field}: expected text without opaque IDs.")
+        dataset = str(record.get("source_dataset") or "").strip()
+        license_id = str(record.get("license_spdx") or "").strip()
+        if not dataset or not license_id or license_id.upper() == "UNKNOWN":
+            raise ValueError("Public field recordings require source_dataset and license_spdx.")
+        doi = str(record.get("doi") or record.get("source_doi") or DATASET_DOIS.get(dataset, ""))
+        credit = str(record.get("attribution") or "").strip()
+        authors = credits.setdefault((dataset, doi, license_id), set())
+        if credit:
+            authors.add(credit)
+
+    for pair in pairs:
+        pair_id = pair.get("matched_pair_id")
+        if not isinstance(pair_id, str) or not pair_id.strip() or pair_id in pair_ids:
+            raise ValueError("Incomplete pair set: missing or duplicate matched_pair_id.")
+        pair_ids.add(pair_id)
+        split = pair.get("split") or "eval_public"
+        if split not in ("dev", "eval_public", "test_hidden"):
+            raise ValueError(f"Unsupported pair split: {split!r}")
+        if split != "test_hidden":
+            _require_redistribution(pair)
+            add_credit(pair)
+        for field in ("real_audio_path", "synth_audio_path"):
+            if not Path(pair.get(field) or "").is_file():
+                raise ValueError(f"Incomplete pair set: {pair_id} missing {field}.")
+    for diag in diagnostics:
+        if diag.get("split", "diagnostic") != "diagnostic":
+            raise ValueError("Public controls require the diagnostic split.")
+        _require_redistribution(diag)
+        if diag.get("diagnostic_stratum") == "sa3_same_roundtrip" or diag.get("source_entry_id"):
+            add_credit(diag)
+        if not Path(diag.get("audio_path") or "").is_file():
+            raise ValueError("Missing diagnostic audio_path.")
+    return {"datasets": [
+        {"source_dataset": dataset, "doi": doi or None, "license_spdx": license_id,
+         "attributions": sorted(authors)}
+        for (dataset, doi, license_id), authors in sorted(credits.items())
+    ]}
+
+
+def _render_card(public_dir: Path, manifest: dict[str, Any]) -> str:
+    card = (REPO_ROOT / "benchmark" / "DATASET_CARD.md").read_text(encoding="utf-8")
+    # Each template config has one path glob. Never advertise absent splits or optional formats.
+    header, rest = card.split("configs:\n", 1)
+    configs, body = rest.split("extra_gated_prompt:", 1)
+    present = []
+    for block in configs.split("  - config_name: ")[1:]:
+        pattern = block.split("path: ", 1)[1].splitlines()[0].strip()
+        if any(public_dir.glob(pattern)):
+            present.append("  - config_name: " + block)
+    card = header + ("configs:\n" + "".join(present) if present else "") + "extra_gated_prompt:" + body
+    summary = manifest["shortcut_audit_summary"]
+    verdict = "PASS" if summary["passed"] else "FAILED (development override, not release qualified)"
+    status = (
+        f'> **Bundle {manifest["benchmark_version"]} · {manifest["release_tier"]}**. Shortcut audit {verdict}. '
+        f'Gate 0 passed={summary["gate0_passed"]}, Gate 1={summary["gate1_status"]}, '
+        f'Gate 2 passed={summary["gate2_passed"]}, 16 kHz mono={summary["gate2_ablation_16k_mono_status"]}. '
+        'See `manifest.json` for actual counts and measurements.'
+    )
+    return card.replace("<!-- BUNDLE_STATUS -->", status)
+
+
 def package_blind_release(
     staged_pairs: list[dict[str, Any]],
     *,
@@ -230,25 +325,70 @@ def package_blind_release(
     export_webdataset: bool = False,
     export_parquet: bool = False,
     seal_passphrase: str | None = None,
-    audit_permutations: int = 30,
+    audit_permutations: int = 5,
     run_16k_ablation: bool = True,
+    embedding_extractor: EmbeddingExtractor | None = None,
+    embedding_name: str | None = None,
 ) -> dict[str, Any]:
     """Sanitize, audit, blind-ID, shuffle, and package public & sealed release bundles.
 
     Each element in ``staged_pairs`` represents a matched real+synthetic pair with keys:
       - ``matched_pair_id``, ``split`` ("dev" | "eval_public" | "test_hidden")
       - ``real_audio_path``, ``synth_audio_path``
+      - ``redistribution_allowed`` (or legacy ``raw_audio_redistributed``) for every public source
       - ``family_id``, ``source_dataset``, ``contamination_stratum``, ``license_spdx``
       - ``generator_id``, ``provider_openness``, ``prompt_tier``, ``compiled_prompt``
       - ``reference_scene_card`` (optional), ``source_class_synth`` ("synthetic" | "hybrid")
     """
-    config: SanitizeTrackConfig = CORE_MONO_CONFIG if track == "core_mono" else STEREO_COMPANION_CONFIG
+    ledger = _preflight(staged_pairs, diagnostic_items or [])
     root = Path(out_dir)
     public_dir = root / "public"
     sealed_dir = root / "sealed"
-    public_dir.mkdir(parents=True, exist_ok=True)
+    if public_dir.is_symlink() or sealed_dir.is_symlink() or (public_dir.exists() and any(public_dir.iterdir())):
+        raise ValueError("Use a fresh public output directory to avoid stale artifacts.")
     sealed_dir.mkdir(parents=True, exist_ok=True)
+    # A blocked or interrupted build must never expose a partial public release.
+    with tempfile.TemporaryDirectory(dir=root) as staging:
+        candidate = Path(staging) / "public"
+        candidate.mkdir()
+        manifest, audit_report = _build_bundle(
+            staged_pairs, diagnostic_items or [], candidate, sealed_dir, ledger,
+            config=CORE_MONO_CONFIG if track == "core_mono" else STEREO_COMPANION_CONFIG,
+            benchmark_version=benchmark_version, codec_match_bitrate=codec_match_bitrate,
+            allow_audit_fail=allow_audit_fail, export_webdataset=export_webdataset, export_parquet=export_parquet,
+            seal_passphrase=seal_passphrase, audit_permutations=audit_permutations,
+            run_16k_ablation=run_16k_ablation, embedding_extractor=embedding_extractor, embedding_name=embedding_name,
+        )
+        candidate.replace(public_dir)
+    return {
+        "public_dir": str(public_dir),
+        "sealed_dir": str(sealed_dir),
+        "manifest_path": str(public_dir / "manifest.json"),
+        "sha256sums_path": str(public_dir / "SHA256SUMS"),
+        "public_manifest": manifest,
+        "audit_report": audit_report,
+    }
 
+
+def _build_bundle(
+    staged_pairs: list[dict[str, Any]],
+    diagnostic_items: list[dict[str, Any]],
+    public_dir: Path,
+    sealed_dir: Path,
+    ledger: dict[str, Any],
+    *,
+    config: SanitizeTrackConfig,
+    benchmark_version: str,
+    codec_match_bitrate: str | None,
+    allow_audit_fail: bool,
+    export_webdataset: bool,
+    export_parquet: bool,
+    seal_passphrase: str | None,
+    audit_permutations: int,
+    run_16k_ablation: bool,
+    embedding_extractor: EmbeddingExtractor | None,
+    embedding_name: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     prefix_by_split = {
         "dev": "alg_v1_dev",
         "eval_public": "alg_v1_eval",
@@ -275,8 +415,6 @@ def package_blind_release(
 
     for pair in staged_pairs:
         split_name = str(pair.get("split") or "eval_public")
-        if split_name not in ("dev", "eval_public", "test_hidden"):
-            raise ValueError(f"Unsupported pair split: {split_name!r}")
 
         base_split_dir = (sealed_dir / "test_hidden") if split_name == "test_hidden" else (public_dir / split_name)
         audio_out_dir = base_split_dir / "audio"
@@ -322,9 +460,9 @@ def package_blind_release(
             "provider_openness": None,
             "prompt_tier": None,
             "compiled_prompt": None,
-            "license_spdx": str(pair.get("license_spdx") or "CC-BY-4.0"),
+            "license_spdx": pair.get("license_spdx"),
             "attribution": pair.get("attribution"),
-            "raw_audio_redistributed": bool(pair.get("raw_audio_redistributed", split_name != "test_hidden")),
+            "raw_audio_redistributed": split_name != "test_hidden",
             "is_attention_check": False,
             "reference_scene_card": pair.get("reference_scene_card"),
             "sanitize_metrics": {
@@ -385,7 +523,7 @@ def package_blind_release(
         records_by_split[split_name].extend([real_rec, synth_rec])
 
     # Optional quarantined diagnostic controls
-    for diag in diagnostic_items or []:
+    for diag in diagnostic_items:
         diag_dir = public_dir / "diagnostic" / "audio"
         diag_dir.mkdir(parents=True, exist_ok=True)
         diag_id = _fresh_id("diagnostic")
@@ -485,7 +623,16 @@ def package_blind_release(
         run_ffprobe=True,
         n_permutations=audit_permutations,
         run_16k_ablation=run_16k_ablation,
+        embedding_extractor=embedding_extractor,
+        embedding_name=embedding_name,
     )
+    gate2 = audit_report["gate2"]
+    similarities = {
+        "gate2_max_cross_class_sim": gate2["max_cross_class_sim"],
+        "gate2_max_cross_split_sim": gate2["max_cross_split_sim"],
+    }
+    audit_report.update(similarities)
+    audit_report["allow_audit_fail_override"] = bool(allow_audit_fail and not audit_report["passed"])
     (sealed_dir / "shortcut_audit_report.json").write_text(
         json.dumps(audit_report, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -569,6 +716,7 @@ def package_blind_release(
     public_manifest = {
         "schema_version": "1.0.0",
         "benchmark_version": benchmark_version,
+        "release_tier": "pilot" if benchmark_version.startswith("0.") or not audit_report["passed"] or not run_16k_ablation else "release",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "canary": BENCHMARK_CANARY,
         "licensing": {
@@ -602,13 +750,21 @@ def package_blind_release(
             "passed": audit_report["passed"],
             "allow_audit_fail_override": bool(allow_audit_fail and not audit_report["passed"]),
             "gate0_passed": audit_report["gate0"]["passed"],
+            "gate1_passed": audit_report["gate1"]["passed"],
             "gate1_status": audit_report["gate1"].get("status"),
             "gate1_pooled_auroc": g1_pooled.get("max_auroc"),
             "gate1_pooled_ba": g1_pooled.get("max_ba"),
             "gate1_worst_generator": audit_report["gate1"].get("worst_generator"),
             "gate1_worst_generator_auroc": audit_report["gate1"].get("worst_generator_auroc"),
             "gate2_passed": audit_report["gate2"]["passed"],
-            "gate2_max_cross_class_similarity": audit_report["gate2"].get("max_cross_class_similarity"),
+            **similarities,
+            "gate2_max_cross_sim": gate2["max_cross_class_sim"],
+            "gate2_max_cross_class_similarity": gate2["max_cross_class_sim"],
+            "gate2_max_cross_split_similarity": gate2["max_cross_split_sim"],
+            "gate2_ablation_16k_mono_passed": gate2["ablation_16k_mono_passed"],
+            "gate2_ablation_16k_mono_status": gate2["ablation_16k_mono_status"],
+            "gate2_calibration": gate2["calibration"],
+            "n_permutations": audit_permutations,
         },
         "exports": exports_meta,
     }
@@ -616,13 +772,9 @@ def package_blind_release(
         json.dumps(public_manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    sums_path = _write_sha256sums(public_dir)
-
-    return {
-        "public_dir": str(public_dir),
-        "sealed_dir": str(sealed_dir),
-        "manifest_path": str(public_dir / "manifest.json"),
-        "sha256sums_path": str(sums_path),
-        "public_manifest": public_manifest,
-        "audit_report": audit_report,
-    }
+    (public_dir / "ATTRIBUTION_LEDGER.json").write_text(
+        json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
+    )
+    (public_dir / "README.md").write_text(_render_card(public_dir, public_manifest), encoding="utf-8")
+    _write_sha256sums(public_dir)
+    return public_manifest, audit_report
