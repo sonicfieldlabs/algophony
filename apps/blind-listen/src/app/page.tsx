@@ -1,6 +1,6 @@
 import { OnboardingFlow } from "@/components/OnboardingFlow";
 import { getServerConfig } from "@/lib/server/config";
-import { loadSealedCorpus } from "@/lib/server/corpus";
+import { loadSealedCorpus, singleSessionReady } from "@/lib/server/corpus";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +11,7 @@ export default async function HomePage() {
 
   try {
     const corpus = await loadSealedCorpus();
-    corpusReady = corpus.items.length > 0;
+    corpusReady = singleSessionReady(corpus, cfg);
     // Compute approximate maximum single-session size (accounting for pair separation)
     const uniquePairs = new Set<string>();
     let unpaired = 0;

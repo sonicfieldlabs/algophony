@@ -9,12 +9,12 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from algophony_bench.contracts import (
-    BINARY_VERDICTS,
     CONTAMINATION_STRATA,
     ReferenceItem,
     SubmissionRecord,
     normalize_provider_openness,
 )
+from algophony_bench.scoring.common import is_half_tie, is_valid_submission, matched_ids
 from algophony_bench.scoring.judge import OfflineDeterministicJudge
 from algophony_bench.scoring.stats import compute_auroc
 from algophony_bench.taxonomy import evaluate_listening_grounding_stage1
@@ -29,19 +29,6 @@ FAILURE_MODE_KEYS: tuple[str, ...] = (
 )
 
 FAITHFUL_ALIGNMENT_THRESHOLD: float = 0.70
-
-
-def _is_valid_submission(sub: SubmissionRecord | None) -> bool:
-    if sub is None:
-        return False
-    if sub.meta.parse_status in {"parse_error", "refused"}:
-        return False
-    if sub.phase_b.verdict not in BINARY_VERDICTS:
-        return False
-    p = sub.phase_b.p_synthetic
-    if p is None or not isinstance(p, (int, float)) or math.isnan(p) or not (0.0 <= float(p) <= 1.0):
-        return False
-    return True
 
 
 def _classify_failure_mode(
@@ -191,7 +178,15 @@ def score_track1_listen(
     )
     gen_items: dict[str, list[dict[str, Any]]] = defaultdict(list)
     tier_items: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    real_auroc_scores: list[float] = []
+    refs_by_id = {r.item_id: r for r in primary_refs}
+    real_scores: dict[str, float] = {}
+    real_by_pair: dict[str, list[ReferenceItem]] = defaultdict(list)
+    for ref in primary_refs:
+        if ref.binary_label == 0 and ref.matched_pair_id:
+            real_by_pair[ref.matched_pair_id].append(ref)
+    offline_used = not judge_overrides
+    shared_cards = False
+    concordance: list[float] = []
 
     for ref in primary_refs:
         y_true = ref.binary_label
@@ -199,7 +194,7 @@ def score_track1_listen(
         if sub is None:
             n_missing += 1
 
-        is_valid = _is_valid_submission(sub)
+        is_valid = is_valid_submission(sub)
         if not is_valid:
             if sub is not None and (sub.phase_b.verdict == "REFUSED" or sub.meta.parse_status == "refused"):
                 n_refused += 1
@@ -229,7 +224,7 @@ def score_track1_listen(
 
             # Patch #3: NEVER map p_synthetic == 0.50 silently to SYNTHETIC;
             # require explicit verdict AND break exact 0.50 ties against the model!
-            exact_half_tie = math.isclose(p_syn, 0.5, abs_tol=1e-12)
+            exact_half_tie = is_half_tie(p_syn)
             if exact_half_tie:
                 n_exact_half_ties += 1
                 is_correct = False
@@ -252,11 +247,13 @@ def score_track1_listen(
             override = (judge_overrides or {}).get(ref.item_id)
             if override is not None:
                 scene_override = override.get("scene_fidelity")
+                offline_used |= scene_override is None
                 g_cue_i = float(max(0.0, min(1.0, override.get("cue_groundedness", 0.0))))
                 l_dir_i = float(override.get("logical_directionality", 0.0))
                 if l_dir_i not in (0.0, 0.5, 1.0):
                     l_dir_i = 1.0 if l_dir_i >= 0.75 else (0.5 if l_dir_i >= 0.25 else 0.0)
             else:
+                offline_used = True
                 judge_res = offline_judge.grade_item(sub, ref)
                 scene_override = judge_res["scene_fidelity"]
                 g_cue_i = judge_res["cue_groundedness"]
@@ -285,7 +282,7 @@ def score_track1_listen(
         fa_all_values.append(fa_i)
         if y_true == 0:
             fa_real_values.append(fa_i)
-            real_auroc_scores.append(auroc_score)
+            real_scores[ref.item_id] = auroc_score
         else:
             fa_synth_values.append(fa_i)
 
@@ -317,9 +314,20 @@ def score_track1_listen(
             {"y": y_true, "score": auroc_score, "correct": is_correct, "fa": fa_i, "valid": is_valid}
         )
         if y_true == 1:
+            for real in real_by_pair.get(ref.matched_pair_id, ()):
+                shared_cards |= ref.reference_scene_card == real.reference_scene_card
+                real_sub = primary_subs.get(real.item_id)
+                if not is_valid or not is_valid_submission(real_sub):
+                    concordance.append(0.0)
+                else:
+                    assert p_syn is not None and real_sub is not None
+                    p_real = real_sub.phase_b.p_synthetic
+                    assert p_real is not None
+                    concordance.append(0.5 if p_syn == p_real else float(p_syn > p_real))
             gen_key = ref.generator_id or "unknown_generator"
             gen_items[gen_key].append(
                 {
+                    "item_id": ref.item_id,
                     "score": auroc_score,
                     "correct": is_correct,
                     "fa": fa_i,
@@ -412,7 +420,7 @@ def score_track1_listen(
         flips = 0
         for item_id, fsub in flipped_subs.items():
             psub = primary_subs.get(item_id)
-            if _is_valid_submission(psub) and _is_valid_submission(fsub):
+            if is_valid_submission(psub) and is_valid_submission(fsub):
                 assert psub is not None
                 n_order_pairs += 1
                 if psub.phase_b.verdict != fsub.phase_b.verdict:
@@ -439,12 +447,13 @@ def score_track1_listen(
             "fa_raw": round(float(np.mean(sfa)), 6),
         }
 
-    # Per-generator breakdown (each synthetic generator vs pooled real clips)
+    # Compare each generator with its own real counterparts where available.
     per_generator: dict[str, dict[str, Any]] = {}
     for gen_id, rows in sorted(gen_items.items()):
-        gen_scores = [r["score"] for r in rows]
-        y_pair = [0] * len(real_auroc_scores) + [1] * len(gen_scores)
-        s_pair = real_auroc_scores + gen_scores
+        gen_scores = {r["item_id"]: r["score"] for r in rows}
+        real_ids, synth_ids = matched_ids(list(real_scores), list(gen_scores), refs_by_id)
+        y_pair = [0] * len(real_ids) + [1] * len(synth_ids)
+        s_pair = [real_scores[cid] for cid in real_ids] + [gen_scores[cid] for cid in synth_ids]
         g_auc = compute_auroc(y_pair, s_pair)
         valid_ps = [r["p_synthetic"] for r in rows if r["p_synthetic"] is not None]
         per_generator[gen_id] = {
@@ -483,7 +492,7 @@ def score_track1_listen(
         p_vals: list[float] = []
         for dref in ditems:
             sub = primary_subs.get(dref.item_id)
-            if _is_valid_submission(sub):
+            if is_valid_submission(sub):
                 assert sub is not None
                 n_d_valid += 1
                 p_vals.append(float(sub.phase_b.p_synthetic))  # type: ignore[arg-type]
@@ -511,6 +520,11 @@ def score_track1_listen(
         ),
         "akouo_apparatus": meta_in.get("akouo_apparatus", {}),
         # Co-primary & composite scores (exact #20 synced keys)
+        "C_pair": round(float(np.mean(concordance)), 6) if concordance else None,
+        "n_matched_pairs": len(concordance),
+        "provisional_grounding": offline_used or shared_cards or bool(
+            meta_in.get("provisional_grounding") or meta_in.get("shared_reference_cards")
+        ),
         "ALI": round(ali, 4),
         "EAI": round(eai, 4),
         "LGI": round(lgi, 4),

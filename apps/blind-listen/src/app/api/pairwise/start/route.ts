@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+  RESEARCH_CONSENT_VERSION,
   StartPairwiseRequestSchema,
   type PublicPairRef,
   type PublicPairwiseSessionState,
@@ -85,6 +86,9 @@ export async function POST(request: Request) {
       playback_device: parsed.data.playback_device,
       headphone_check_passed: parsed.data.headphone_check_passed,
       queue: sampled.map((p) => p.pair_token_id),
+      research_sharing_consent: parsed.data.research_sharing_consent,
+      consent_version: RESEARCH_CONSENT_VERSION,
+      consent_timestamp: issuedAt,
       created_at: issuedAt,
     });
 

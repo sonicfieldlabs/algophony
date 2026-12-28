@@ -28,16 +28,23 @@ export async function GET(request: Request) {
   try {
     const store = createStoreFromConfig();
 
+    // Legacy sessions, missing sessions and non-boolean values never authorize sharing.
+    const sessions = (await store.listAllSessions()).filter(
+      (session) => session.research_sharing_consent === true,
+    );
+    const allowed = new Set(sessions.map((session) => session.session_id));
     let records: unknown[];
     if (exportType === "pairwise") {
-      records = await store.listAllPairwiseVotes();
+      records = (await store.listAllPairwiseVotes()).filter((vote) => allowed.has(vote.session_id));
     } else if (exportType === "sessions") {
-      records = await store.listAllSessions();
+      records = sessions;
     } else {
       // Default: anonymized human judgments strictly validated against
       // algophony-test-human-response.schema.json (18 exact fields)
       const raw = await store.listAllResponses();
-      records = raw.map((r) => HumanResponseSchema.parse(r));
+      records = raw
+        .filter((r) => allowed.has(r.session_id))
+        .map((r) => HumanResponseSchema.parse(r));
     }
 
     if (format === "json") {

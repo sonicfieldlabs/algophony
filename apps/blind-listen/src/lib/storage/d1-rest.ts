@@ -63,6 +63,9 @@ export class CloudflareD1Store implements BlindListenStore {
       cohort: row.cohort as StoredSessionRecord["cohort"],
       playback_device: row.playback_device as StoredSessionRecord["playback_device"],
       headphone_check_passed: Boolean(row.headphone_check_passed),
+      research_sharing_consent: row.research_sharing_consent === 1,
+      consent_version: typeof row.consent_version === "string" ? row.consent_version : null,
+      consent_timestamp: typeof row.consent_timestamp === "string" ? row.consent_timestamp : null,
       queue: JSON.parse(String(row.queue_json)) as string[],
       created_at: String(row.created_at),
     };
@@ -124,8 +127,9 @@ export class CloudflareD1Store implements BlindListenStore {
   async saveSession(session: StoredSessionRecord): Promise<void> {
     await this.query(
       `INSERT INTO blind_listen_sessions
-        (session_id, session_kind, rater_id_hash, cohort, playback_device, headphone_check_passed, queue_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        (session_id, session_kind, rater_id_hash, cohort, playback_device, headphone_check_passed,
+         research_sharing_consent, consent_version, consent_timestamp, queue_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         session.session_id,
         session.session_kind,
@@ -133,6 +137,9 @@ export class CloudflareD1Store implements BlindListenStore {
         session.cohort,
         session.playback_device,
         session.headphone_check_passed ? 1 : 0,
+        session.research_sharing_consent ? 1 : 0,
+        session.consent_version,
+        session.consent_timestamp,
         JSON.stringify(session.queue),
         session.created_at,
       ],

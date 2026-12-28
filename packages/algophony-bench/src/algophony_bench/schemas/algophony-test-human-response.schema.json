@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://algophony.sonicfieldlabs.org/schemas/algophony-test-human-response.schema.json",
+  "title": "The Algophony Test Blind Human Listening Response",
+  "description": "Schema for one anonymized single-stimulus blind human judgment in Track 2 (Algophony-Synth).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "response_id",
+    "session_id",
+    "rater_id_hash",
+    "item_id",
+    "submitted_at",
+    "cohort",
+    "playback_device",
+    "headphone_check_passed",
+    "authenticity_rating",
+    "spatial_coherence",
+    "ecological_plausibility",
+    "cue_types",
+    "perceived_layers",
+    "note",
+    "playback_ratio",
+    "play_count",
+    "reaction_time_ms",
+    "is_attention_check"
+  ],
+  "properties": {
+    "response_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "rater_id_hash": {
+      "type": "string",
+      "minLength": 8
+    },
+    "item_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{5,63}$"
+    },
+    "submitted_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "cohort": {
+      "type": "string",
+      "enum": [
+        "field_recordist",
+        "bioacoustician",
+        "audio_engineer",
+        "ai_researcher",
+        "general"
+      ]
+    },
+    "playback_device": {
+      "type": "string",
+      "enum": [
+        "studio_headphones",
+        "consumer_headphones",
+        "speakers",
+        "other"
+      ]
+    },
+    "headphone_check_passed": {
+      "type": "boolean"
+    },
+    "authenticity_rating": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 6,
+      "description": "1 = Definitely Real ... 6 = Definitely Synthetic."
+    },
+    "spatial_coherence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "ecological_plausibility": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "cue_types": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "signal_artifact",
+          "ecological_coherence_or_violation",
+          "transductive_mediation",
+          "temporal_causality",
+          "gut_feeling"
+        ]
+      }
+    },
+    "perceived_layers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["biophony", "geophony", "anthrophony", "technophony"]
+      }
+    },
+    "note": {
+      "type": ["string", "null"]
+    },
+    "playback_ratio": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "play_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reaction_time_ms": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "is_attention_check": {
+      "type": "boolean"
+    }
+  }
+}

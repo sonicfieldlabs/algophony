@@ -14,6 +14,9 @@ interface SupabaseRowSession {
   cohort: StoredSessionRecord["cohort"];
   playback_device: StoredSessionRecord["playback_device"];
   headphone_check_passed: number;
+  research_sharing_consent: boolean;
+  consent_version: string | null;
+  consent_timestamp: string | null;
   queue_json: string;
   created_at: string;
 }
@@ -71,6 +74,9 @@ function mapRowToSession(row: SupabaseRowSession): StoredSessionRecord {
     cohort: row.cohort,
     playback_device: row.playback_device,
     headphone_check_passed: Boolean(row.headphone_check_passed),
+    research_sharing_consent: row.research_sharing_consent === true,
+    consent_version: row.consent_version ?? null,
+    consent_timestamp: row.consent_timestamp ?? null,
     queue: JSON.parse(row.queue_json) as string[],
     created_at: row.created_at,
   };
@@ -144,10 +150,7 @@ export class SupabaseRestStore implements BlindListenStore {
     };
   }
 
-  private async requestJson<T>(
-    endpoint: string,
-    init: RequestInit = {},
-  ): Promise<T> {
+  private async request(endpoint: string, init: RequestInit = {}): Promise<Response> {
     const res = await fetch(`${this.baseUrl}/rest/v1/${endpoint}`, {
       ...init,
       headers: this.headers(init.headers as Record<string, string> | undefined),
@@ -163,11 +166,39 @@ export class SupabaseRestStore implements BlindListenStore {
         `Supabase REST error (${res.status}) on ${endpoint}: ${body.slice(0, 300)}`,
       );
     }
+    return res;
+  }
+
+  private async requestJson<T>(endpoint: string, init: RequestInit = {}): Promise<T> {
+    const res = await this.request(endpoint, init);
     if (res.status === 204 || res.headers.get("content-length") === "0") {
       return undefined as T;
     }
     const text = await res.text();
     return text ? (JSON.parse(text) as T) : (undefined as T);
+  }
+
+  // Always use a unique tie-breaker in order. The server can impose a smaller
+  // cap than limit, so advance by the actual number of rows returned.
+  private async listRows<T>(endpoint: string): Promise<T[]> {
+    const rows: T[] = [];
+    const limit = 1000;
+    let total: number | undefined;
+    while (true) {
+      const res = await this.request(`${endpoint}&offset=${rows.length}&limit=${limit}`, {
+        headers: { Prefer: "count=exact" },
+      });
+      const page: T[] = await res.json();
+      const range = res.headers.get("content-range");
+      const count = range?.split("/")[1];
+      if (count && /^\d+$/.test(count)) total ??= Number(count);
+      if (!Array.isArray(page) || (page.length === 0 && total !== undefined && rows.length < total)) {
+        throw new Error("Incomplete Supabase result set.");
+      }
+      rows.push(...page);
+      if (page.length === 0 || (total !== undefined && rows.length >= total)) return rows;
+      if (total === undefined && !range && page.length < limit) return rows;
+    }
   }
 
   async saveSession(session: StoredSessionRecord): Promise<void> {
@@ -181,6 +212,9 @@ export class SupabaseRestStore implements BlindListenStore {
         cohort: session.cohort,
         playback_device: session.playback_device,
         headphone_check_passed: session.headphone_check_passed ? 1 : 0,
+        research_sharing_consent: session.research_sharing_consent,
+        consent_version: session.consent_version,
+        consent_timestamp: session.consent_timestamp,
         queue_json: JSON.stringify(session.queue),
         created_at: session.created_at,
       }),
@@ -222,29 +256,29 @@ export class SupabaseRestStore implements BlindListenStore {
   }
 
   async getSessionResponses(sessionId: string): Promise<HumanResponseRecord[]> {
-    const rows = await this.requestJson<SupabaseRowResponse[]>(
-      `blind_listen_responses?session_id=eq.${encodeURIComponent(sessionId)}&order=submitted_at.asc`,
+    const rows = await this.listRows<SupabaseRowResponse>(
+      `blind_listen_responses?session_id=eq.${encodeURIComponent(sessionId)}&order=submitted_at.asc,response_id.asc`,
     );
     return rows.map(mapRowToResponse);
   }
 
   async listAllResponses(): Promise<HumanResponseRecord[]> {
-    const rows = await this.requestJson<SupabaseRowResponse[]>(
-      "blind_listen_responses?order=submitted_at.asc",
+    const rows = await this.listRows<SupabaseRowResponse>(
+      "blind_listen_responses?order=submitted_at.asc,response_id.asc",
     );
     return rows.map(mapRowToResponse);
   }
 
   async listAllSessions(): Promise<StoredSessionRecord[]> {
-    const rows = await this.requestJson<SupabaseRowSession[]>(
-      "blind_listen_sessions?order=created_at.asc",
+    const rows = await this.listRows<SupabaseRowSession>(
+      "blind_listen_sessions?order=created_at.asc,session_id.asc",
     );
     return rows.map(mapRowToSession);
   }
 
   async getItemRatingCounts(): Promise<Record<string, number>> {
-    const rows = await this.requestJson<Array<{ item_id: string }>>(
-      "blind_listen_responses?select=item_id",
+    const rows = await this.listRows<{ item_id: string }>(
+      "blind_listen_responses?select=item_id&order=submitted_at.asc,response_id.asc",
     );
     const counts: Record<string, number> = {};
     for (const r of rows) {
@@ -286,22 +320,22 @@ export class SupabaseRestStore implements BlindListenStore {
   async getSessionPairwiseVotes(
     sessionId: string,
   ): Promise<PairwiseVoteRecord[]> {
-    const rows = await this.requestJson<SupabaseRowPairwise[]>(
-      `blind_listen_pairwise_votes?session_id=eq.${encodeURIComponent(sessionId)}&order=submitted_at.asc`,
+    const rows = await this.listRows<SupabaseRowPairwise>(
+      `blind_listen_pairwise_votes?session_id=eq.${encodeURIComponent(sessionId)}&order=submitted_at.asc,vote_id.asc`,
     );
     return rows.map(mapRowToPairwise);
   }
 
   async listAllPairwiseVotes(): Promise<PairwiseVoteRecord[]> {
-    const rows = await this.requestJson<SupabaseRowPairwise[]>(
-      "blind_listen_pairwise_votes?order=submitted_at.asc",
+    const rows = await this.listRows<SupabaseRowPairwise>(
+      "blind_listen_pairwise_votes?order=submitted_at.asc,vote_id.asc",
     );
     return rows.map(mapRowToPairwise);
   }
 
   async getPairVoteCounts(): Promise<Record<string, number>> {
-    const rows = await this.requestJson<Array<{ matched_pair_id: string }>>(
-      "blind_listen_pairwise_votes?select=matched_pair_id",
+    const rows = await this.listRows<{ matched_pair_id: string }>(
+      "blind_listen_pairwise_votes?select=matched_pair_id&order=submitted_at.asc,vote_id.asc",
     );
     const counts: Record<string, number> = {};
     for (const r of rows) {

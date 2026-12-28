@@ -21,6 +21,7 @@ import {
   HeadphoneCalibration,
   type CalibrationOutcome,
 } from "@/components/HeadphoneCalibration";
+import { ResearchSharingConsent } from "@/components/ResearchSharingConsent";
 import { LabShell } from "@/components/LabShell";
 import { cn } from "@/lib/utils";
 
@@ -40,6 +41,7 @@ export function OnboardingFlow({
   const [cohort, setCohort] = useState<ListenerCohort | null>(null);
   const [device, setDevice] = useState<PlaybackDevice>("studio_headphones");
   const [consent, setConsent] = useState(false);
+  const [researchSharing, setResearchSharing] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -55,6 +57,7 @@ export function OnboardingFlow({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           consent_accepted: true,
+          research_sharing_consent: researchSharing,
           cohort,
           playback_device: device,
           headphone_check_passed: calibration.headphoneCheckPassed,
@@ -85,13 +88,9 @@ export function OnboardingFlow({
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-1">
-            <p className="font-medium">No blinded audio corpus loaded yet.</p>
+            <p className="font-medium">The listening study is not ready yet.</p>
             <p className="text-xs text-lab-ink-secondary">
-              Run <code className="font-mono text-lab-ink">npm run seed:demo</code>{" "}
-              to generate the local 8-clip demo fixtures, or configure{" "}
-              <code className="font-mono text-lab-ink">BLIND_LISTEN_KEY_PATH</code>{" "}
-              and{" "}
-              <code className="font-mono text-lab-ink">BLIND_LISTEN_AUDIO_DIR</code>.
+              Please return when the study opens.
             </p>
           </div>
         </div>
@@ -160,12 +159,12 @@ export function OnboardingFlow({
                 <div className="flex items-center gap-2 text-lab-accent">
                   <ShieldCheck className="h-4 w-4" />
                   <span className="font-mono text-[11px] uppercase tracking-wider">
-                    Anonymous Research
+                    Listener Privacy
                   </span>
                 </div>
                 <p className="text-xs text-lab-ink-secondary leading-relaxed">
-                  No account or personal data collected. Responses are stored
-                  under a salted anonymous hash.
+                  No account needed. A coded listener ID links your responses.
+                  Research sharing is optional.
                 </p>
               </div>
             </div>
@@ -264,7 +263,7 @@ export function OnboardingFlow({
             </div>
           </section>
 
-          {/* Anonymous Informed Consent */}
+          {/* Participation and research sharing */}
           <section className="lab-card p-5 space-y-4">
             <label className="flex items-start gap-3.5 cursor-pointer">
               <input
@@ -275,15 +274,14 @@ export function OnboardingFlow({
               />
               <span className="text-xs sm:text-sm text-lab-ink-secondary leading-relaxed">
                 <strong className="text-lab-ink font-medium">
-                  Anonymous research consent:
+                  Participation
                 </strong>{" "}
-                I understand that my anonymized ratings, listening timing
-                telemetry, cohort, and playback hardware will be used in
-                scientific evaluation of environmental audio synthesis (The
-                Algophony Test). No personally identifying information is
-                collected, and I may stop at any time.
+                I agree to take part in this study and let The Algophony Test
+                store my responses, notes, playback timing, listener background
+                and device details. I can stop at any time.
               </span>
             </label>
+            <ResearchSharingConsent checked={researchSharing} onChange={setResearchSharing} />
 
             <div className="flex flex-col gap-3 border-t border-lab-border-subtle pt-4 sm:flex-row sm:items-center sm:justify-between">
               <Link

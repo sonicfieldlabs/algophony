@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 
 from jsonschema import Draft202012Validator
 
@@ -102,207 +102,18 @@ PLAYBACK_DEVICES: tuple[str, ...] = (
 # Draft 2020-12 JSON Schemas (aligned with swarm-locked schemas/)
 # ---------------------------------------------------------------------------
 
-SUBMISSION_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "https://algophony.sonicfieldlabs.org/schemas/algophony-test-submission.schema.json",
-    "title": "Algophony Test Track 1 Submission Record",
-    "type": "object",
-    "required": ["item_id", "phase_a", "phase_b", "meta"],
-    "properties": {
-        "item_id": {"type": "string", "minLength": 1},
-        "phase_a": {
-            "type": "object",
-            "required": ["scene_summary", "source_inventory", "acoustic_observations"],
-            "properties": {
-                "scene_summary": {"type": "string"},
-                "source_inventory": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": ["layer", "label", "claim_status"],
-                        "properties": {
-                            "layer": {"type": "string", "enum": list(CANONICAL_LAYERS)},
-                            "label": {"type": "string", "minLength": 1},
-                            "claim_status": {"type": "string", "enum": list(CLAIM_STATUSES)},
-                            "saliency": {
-                                "type": ["string", "null"],
-                                "enum": ["foreground", "midground", "background", None],
-                            },
-                        },
-                    },
-                },
-                "acoustic_observations": {
-                    "oneOf": [
-                        {"type": "string"},
-                        {"type": "array", "items": {"type": "string"}},
-                    ]
-                },
-            },
-        },
-        "phase_b": {
-            "type": "object",
-            "required": [
-                "verdict",
-                "p_synthetic",
-                "supporting_cues",
-                "undetermined",
-                "rationale",
-            ],
-            "properties": {
-                "verdict": {"type": "string", "enum": list(VALID_VERDICTS)},
-                "p_synthetic": {
-                    "oneOf": [
-                        {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                        {"type": "null"},
-                    ]
-                },
-                "supporting_cues": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": ["cue", "cue_type", "polarity"],
-                        "properties": {
-                            "cue": {"type": "string", "minLength": 1},
-                            "cue_type": {"type": "string", "enum": list(ALL_CUE_TYPES)},
-                            "polarity": {"type": "string", "enum": list(CUE_POLARITIES)},
-                        },
-                    },
-                },
-                "undetermined": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                },
-                "rationale": {"type": "string"},
-                "auxiliary_origin": {
-                    "type": ["string", "null"],
-                    "enum": ["pure_real", "hybrid_composite", "fully_synthetic", None],
-                },
-            },
-        },
-        "meta": {
-            "type": "object",
-            "required": ["prompt_variant", "parse_status", "latency_ms", "raw_response"],
-            "properties": {
-                "prompt_variant": {"type": "string", "minLength": 1},
-                "parse_status": {"type": "string", "enum": list(PARSE_STATUSES)},
-                "latency_ms": {"type": "number", "minimum": 0},
-                "raw_response": {"type": "string"},
-                "order_flipped": {"type": "boolean"},
-                "model_id": {"type": "string"},
-            },
-        },
-    },
-}
+def _schema(name: str) -> dict[str, Any]:
+    # The wheel includes exact copies, checked against the repository in tests.
+    path = Path(__file__).with_name("schemas") / f"algophony-test-{name}.schema.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
-HUMAN_RESPONSE_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "https://algophony.sonicfieldlabs.org/schemas/algophony-test-human-response.schema.json",
-    "title": "Algophony Test Track 2 Human Response Record",
-    "type": "object",
-    "required": [
-        "response_id",
-        "session_id",
-        "rater_id_hash",
-        "item_id",
-        "submitted_at",
-        "cohort",
-        "playback_device",
-        "headphone_check_passed",
-        "authenticity_rating",
-        "spatial_coherence",
-        "ecological_plausibility",
-        "cue_types",
-        "perceived_layers",
-        "note",
-        "playback_ratio",
-        "play_count",
-        "reaction_time_ms",
-        "is_attention_check",
-    ],
-    "properties": {
-        "response_id": {"type": "string", "minLength": 1},
-        "session_id": {"type": "string", "minLength": 1},
-        "rater_id_hash": {"type": "string", "minLength": 1},
-        "item_id": {"type": "string", "minLength": 1},
-        "submitted_at": {"type": "string", "minLength": 1},
-        "cohort": {"type": "string", "enum": list(HUMAN_COHORTS)},
-        "playback_device": {"type": "string", "enum": list(PLAYBACK_DEVICES)},
-        "headphone_check_passed": {"type": "boolean"},
-        "authenticity_rating": {"type": "integer", "minimum": 1, "maximum": 6},
-        "spatial_coherence": {"type": "integer", "minimum": 1, "maximum": 5},
-        "ecological_plausibility": {"type": "integer", "minimum": 1, "maximum": 5},
-        "cue_types": {
-            "type": "array",
-            "items": {"type": "string", "enum": list(HUMAN_CUE_TYPES)},
-        },
-        "perceived_layers": {
-            "type": "array",
-            "items": {"type": "string", "enum": list(PRIMARY_AUDIO_LAYERS)},
-        },
-        "note": {"type": ["string", "null"]},
-        "playback_ratio": {"type": "number", "minimum": 0.0},
-        "play_count": {"type": "integer", "minimum": 1},
-        "reaction_time_ms": {"type": "number", "minimum": 0},
-        "is_attention_check": {"type": "boolean"},
-    },
-}
 
-LEADERBOARD_SCHEMA: dict[str, Any] = {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "https://algophony.sonicfieldlabs.org/schemas/algophony-test-leaderboard.schema.json",
-    "title": "Algophony Test Dual-Track Leaderboard Export",
-    "type": "object",
-    "required": [
-        "schema_version",
-        "benchmark_version",
-        "is_illustrative_preview",
-        "generated_at",
-        "dataset_summary",
-        "track1_models",
-        "track2_generators",
-        "coupled_gaps",
-    ],
-    "properties": {
-        "schema_version": {"type": "string"},
-        "benchmark_version": {"type": "string"},
-        "is_illustrative_preview": {"type": "boolean"},
-        "generated_at": {"type": "string"},
-        "preview_notice": {"type": ["string", "null"]},
-        "dataset_summary": {
-            "type": "object",
-            "required": [
-                "split",
-                "total_clips",
-                "real_clips",
-                "synthetic_clips",
-                "diagnostic_controls",
-                "signal_channel",
-                "shortcut_audit",
-                "contamination_strata",
-            ],
-        },
-        "track1_models": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "provider_openness": {"type": "string", "enum": list(PROVIDER_OPENNESS_VALUES)},
-                },
-            },
-        },
-        "track2_generators": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "provider_openness": {"type": "string", "enum": list(PROVIDER_OPENNESS_VALUES)},
-                },
-            },
-        },
-        "coupled_gaps": {"type": "array", "items": {"type": "object"}},
-    },
-}
+SUBMISSION_SCHEMA = _schema("submission")
+HUMAN_RESPONSE_SCHEMA = _schema("human-response")
+LEADERBOARD_SCHEMA = _schema("leaderboard")
+ITEM_SCHEMA = _schema("item")
 
+_ITEM_VALIDATOR = Draft202012Validator(ITEM_SCHEMA)
 _SUBMISSION_VALIDATOR = Draft202012Validator(SUBMISSION_SCHEMA)
 _HUMAN_RESPONSE_VALIDATOR = Draft202012Validator(HUMAN_RESPONSE_SCHEMA)
 _LEADERBOARD_VALIDATOR = Draft202012Validator(LEADERBOARD_SCHEMA)
@@ -451,8 +262,8 @@ class PhaseBResponse:
 class SubmissionMeta:
     prompt_variant: str
     parse_status: str
-    latency_ms: float
-    raw_response: str
+    latency_ms: float | None
+    raw_response: str | None
     order_flipped: bool = False
     model_id: str | None = None
 
@@ -460,7 +271,7 @@ class SubmissionMeta:
         payload: dict[str, Any] = {
             "prompt_variant": self.prompt_variant,
             "parse_status": self.parse_status,
-            "latency_ms": float(self.latency_ms),
+            "latency_ms": self.latency_ms,
             "raw_response": self.raw_response,
             "order_flipped": bool(self.order_flipped),
         }
@@ -473,8 +284,8 @@ class SubmissionMeta:
         return cls(
             prompt_variant=str(data.get("prompt_variant", "two_phase_standard_v1")),
             parse_status=str(data.get("parse_status", "parse_error")),
-            latency_ms=float(data.get("latency_ms", 0.0)),
-            raw_response=str(data.get("raw_response", "")),
+            latency_ms=None if data.get("latency_ms") is None else float(data["latency_ms"]),
+            raw_response=data.get("raw_response"),
             order_flipped=bool(data.get("order_flipped", False)),
             model_id=data.get("model_id"),
         )
@@ -870,6 +681,12 @@ class LeaderboardExport:
 # Validation Helpers & JSONL I/O
 # ---------------------------------------------------------------------------
 
+def validate_item_record(record: dict[str, Any]) -> list[str]:
+    """Validate one canonical manifest item, including optional sealed metadata."""
+    errors = sorted(_ITEM_VALIDATOR.iter_errors(record), key=lambda e: list(e.path))
+    return [f"{'/'.join(str(p) for p in err.path) or '<root>'}: {err.message}" for err in errors]
+
+
 def validate_submission_record(record: dict[str, Any]) -> list[str]:
     """Validate a single submission JSON dict; return list of error strings."""
     errors = sorted(_SUBMISSION_VALIDATOR.iter_errors(record), key=lambda e: list(e.path))
@@ -942,7 +759,7 @@ def validate_submission_file(
         if errs:
             schema_errors.append({"line": idx, "item_id": row.get("item_id"), "errors": errs})
         item_id = row.get("item_id")
-        if isinstance(item_id, str):
+        if isinstance(item_id, str) and not errs:
             # Allow flipped-order diagnostic probes to share item_id with order_flipped=True
             is_flipped = bool((row.get("meta") or {}).get("order_flipped", False))
             if not is_flipped:

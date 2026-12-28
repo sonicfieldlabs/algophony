@@ -19,6 +19,12 @@ def test_track2_hygiene_filtering_and_metrics(
     report = score_track2_synth(
         sample_human_responses,
         sample_reference_items,
+        pairwise_votes=[
+            {"clip_a_id": sample_reference_items[i].item_id,
+             "clip_b_id": sample_reference_items[i + 1].item_id,
+             "chosen_real_id": sample_reference_items[i].item_id}
+            for i in (0, 2)
+        ],
         n_bootstrap=80,
         seed=42,
     )

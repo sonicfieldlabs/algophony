@@ -2,7 +2,7 @@ import fs from "fs/promises";
 import os from "os";
 import path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { HumanResponseSchema } from "@/lib/contracts";
+import { HumanResponseSchema, RESEARCH_CONSENT_VERSION } from "@/lib/contracts";
 import { clearCorpusCache, parseSealedKeyContent } from "@/lib/server/corpus";
 import { PlaybackCoverageTracker } from "@/lib/utils";
 import { POST as startSession } from "@/app/api/session/start/route";
@@ -135,6 +135,7 @@ describe("Playback Gating, Fail-Closed Admin Auth & Export Schema Conformance", 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           consent_accepted: true,
+          research_sharing_consent: true,
           cohort: "audio_engineer",
           playback_device: "consumer_headphones",
           headphone_check_passed: false,
@@ -373,6 +374,66 @@ describe("Playback Gating, Fail-Closed Admin Auth & Export Schema Conformance", 
         parsed.perceived_layers.length,
       );
     }
+  });
+
+  it("exports only explicit opt-ins in JSON and JSONL, with consent metadata on the session only", async () => {
+    process.env.BLIND_LISTEN_ADMIN_TOKEN = "strong-admin-token-1234";
+    const headers = { Authorization: "Bearer strong-admin-token-1234" };
+    const ids: string[] = [];
+    for (const choice of [undefined, false, true]) {
+      const start = await startSession(new Request("http://localhost/api/session/start", {
+        method: "POST",
+        body: JSON.stringify({
+          consent_accepted: true, cohort: "general", calibration_completed: true,
+          playback_device: "other", headphone_check_passed: true,
+          research_sharing_consent: choice, consent_timestamp: "forged", consent_version: "forged",
+        }),
+      }));
+      expect(start.status).toBe(201);
+      const { session, session_token } = await start.json();
+      ids.push(session.session_id);
+      const response = await respondSession(new Request("http://localhost/api/session/respond", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${session_token}` },
+        body: JSON.stringify({
+          item_id: session.clips[0].item_id, authenticity_rating: 5, spatial_coherence: 4,
+          ecological_plausibility: 4, note: null, playback_ratio: 1, play_count: 1,
+          reaction_time_ms: 12000, research_sharing_consent: true,
+        }),
+      }));
+      expect(response.status).toBe(201);
+    }
+
+    const data = path.join(tmpDir, "data");
+    const sessions = (await fs.readFile(path.join(data, "sessions.jsonl"), "utf8"))
+      .trim().split("\n").map((line) => JSON.parse(line));
+    expect(sessions.map((s) => s.research_sharing_consent)).toEqual([false, false, true]);
+    for (const session of sessions) {
+      expect(session.consent_version).toEqual(RESEARCH_CONSENT_VERSION);
+      expect(session.consent_timestamp).toEqual(session.created_at);
+    }
+
+    // Missing or non-boolean consent in legacy rows must not authorize any export.
+    for (const [index, consent] of [undefined, "true"].entries()) {
+      await fs.appendFile(path.join(data, "sessions.jsonl"), JSON.stringify({
+        session_id: `legacy_${index}`, research_sharing_consent: consent,
+      }) + "\n");
+      await fs.appendFile(path.join(data, "responses.jsonl"), JSON.stringify({
+        session_id: `legacy_${index}`,
+      }) + "\n");
+      await fs.appendFile(path.join(data, "pairwise_votes.jsonl"), JSON.stringify({
+        session_id: `legacy_${index}`,
+      }) + "\n");
+    }
+    const get = (query: string) =>
+      adminExport(new Request(`http://localhost/api/admin/export?${query}`, { headers }));
+    const json = await (await get("format=json")).json();
+    expect(json.count).toBe(1);
+    expect(json.records[0]).toMatchObject({ session_id: ids[2], note: null, playback_device: "other" });
+    expect(Object.keys(json.records[0]).sort()).toEqual(EXACT_SCHEMA_FIELDS);
+    expect(JSON.parse(await (await get("format=jsonl")).text())).toEqual(json.records[0]);
+    expect((await (await get("format=json&type=sessions")).json()).records).toEqual([sessions[2]]);
+    expect((await (await get("format=json&type=pairwise")).json()).records).toEqual([]);
   });
 
   it("parses blind_packager diagnostic_control anchors, duration_s, playback_device='other', and nullable note", () => {

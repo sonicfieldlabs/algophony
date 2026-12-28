@@ -157,8 +157,9 @@ def test_full_cli_round_trip_and_resume_idempotency(
 def test_registry_verified_models_and_openai_sunset_warning() -> None:
     # Verify all required verified HF/API/Probe models resolve cleanly
     expected_ids = [
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "naturelm-audio",
         "gpt-audio-1.5",
         "qwen2.5-omni-3b",
         "qwen2.5-omni-7b",
@@ -216,6 +217,13 @@ def test_hf_space_files_frontmatter_and_ast_valid() -> None:
     assert readme.startswith("---\n")
     assert "sdk: gradio" in readme
     assert "app_file: app.py" in readme
+    assert "colorFrom: blue" in readme and "colorTo: indigo" in readme
+    requirements = (space_dir / "requirements.txt").read_text()
+    assert (
+        "algophony-bench @ git+https://github.com/sonicfieldlabs/algophony.git@main"
+        "#subdirectory=packages/algophony-bench" in requirements
+    )
+    assert "algophony-bench>=" not in requirements
 
     for py_file in ("grader.py", "app.py", "test_grader.py"):
         src = (space_dir / py_file).read_text(encoding="utf-8")

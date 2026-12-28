@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from algophony_bench.contracts import (
-    BINARY_VERDICTS,
     CANONICAL_CUE_TYPES,
     HumanResponseRecord,
     ReferenceItem,
     SubmissionRecord,
     normalize_cohort,
 )
+from algophony_bench.scoring.common import is_half_tie, is_valid_submission, matched_ids
 from algophony_bench.scoring.stats import (
     compute_auroc,
     hautus_sdt,
@@ -23,15 +22,6 @@ from algophony_bench.scoring.stats import (
     safe_spearman,
 )
 from algophony_bench.scoring.synth import filter_valid_human_responses
-
-
-def _is_valid_sub(sub: SubmissionRecord) -> bool:
-    return (
-        sub.meta.parse_status not in {"parse_error", "refused"}
-        and sub.phase_b.verdict in BINARY_VERDICTS
-        and sub.phase_b.p_synthetic is not None
-        and not math.isnan(float(sub.phase_b.p_synthetic))
-    )
 
 
 def _compute_human_model_slice_gap(
@@ -72,7 +62,7 @@ def _compute_human_model_slice_gap(
         ref = ref_map[cid]
         y = ref.binary_label
         h_recs = human_by_item[cid]
-        sub = sub_by_item[cid]
+        sub = sub_by_item.get(cid)
 
         for hr in h_recs:
             if y == 1:
@@ -85,11 +75,11 @@ def _compute_human_model_slice_gap(
 
         h_mean_prob = float(np.mean([(r.authenticity_rating - 1.0) / 5.0 for r in h_recs]))
 
-        if _is_valid_sub(sub):
+        if sub is not None and is_valid_submission(sub):
             p_syn = float(sub.phase_b.p_synthetic)  # type: ignore[arg-type]
             pred_synth = (
                 sub.phase_b.verdict == "SYNTHETIC_SOUNDSCAPE"
-                and not math.isclose(p_syn, 0.5, abs_tol=1e-12)
+                and not is_half_tie(p_syn)
             )
             m_y.append(y)
             m_p.append(p_syn)
@@ -101,7 +91,7 @@ def _compute_human_model_slice_gap(
                     m_hits += 1
             else:
                 m_real_n += 1
-                if pred_synth:
+                if pred_synth or is_half_tie(p_syn):
                     m_fas += 1
             for sc in sub.phase_b.supporting_cues:
                 if sc.cue_type in m_cue_counts:
@@ -113,6 +103,7 @@ def _compute_human_model_slice_gap(
                 m_synth_n += 1
             else:
                 m_real_n += 1
+                m_fas += 1
 
     if not h_real_ratings or not h_synth_ratings or m_real_n == 0 or m_synth_n == 0:
         return None
@@ -172,28 +163,26 @@ def _compute_self_recognition_delta(
     if not model_family:
         return None
     fam = model_family.strip().lower()
-    real_scores: list[float] = []
-    in_fam_scores: list[float] = []
-    cross_fam_scores: list[float] = []
+    real = [cid for cid in shared_ids if ref_map[cid].source_class == "real"]
 
-    for cid in shared_ids:
-        ref = ref_map[cid]
-        sub = sub_by_item[cid]
-        score = float(sub.phase_b.p_synthetic) if _is_valid_sub(sub) else float(1 - ref.binary_label)  # type: ignore[arg-type]
-        if ref.source_class == "real":
-            real_scores.append(score)
-        elif ref.source_class == "synthetic":
-            gf = (ref.generator_family or "").strip().lower()
-            if gf and gf == fam:
-                in_fam_scores.append(score)
+    def family_auc(same: bool) -> float | None:
+        synth = [
+            cid for cid in shared_ids
+            if ref_map[cid].source_class == "synthetic"
+            and ((ref_map[cid].generator_family or "").strip().lower() == fam) == same
+        ]
+        real_ids, synth_ids = matched_ids(real, synth, ref_map)
+        scores = []
+        for cid in real_ids + synth_ids:
+            sub = sub_by_item.get(cid)
+            if sub is not None and is_valid_submission(sub):
+                scores.append(sub.phase_b.p_synthetic)
             else:
-                cross_fam_scores.append(score)
+                scores.append(float(1 - ref_map[cid].binary_label))
+        return compute_auroc([0] * len(real_ids) + [1] * len(synth_ids), scores)
 
-    if not real_scores or not in_fam_scores or not cross_fam_scores:
-        return None
-
-    auc_in = compute_auroc([0] * len(real_scores) + [1] * len(in_fam_scores), real_scores + in_fam_scores)
-    auc_cross = compute_auroc([0] * len(real_scores) + [1] * len(cross_fam_scores), real_scores + cross_fam_scores)
+    auc_in = family_auc(True)
+    auc_cross = family_auc(False)
     if auc_in is None or auc_cross is None:
         return None
     return float(auc_in - auc_cross)
@@ -259,9 +248,7 @@ def compute_coupled_gap(
         )
         return sdt["d_prime"]
 
-    all_shared_ids = sorted(
-        {r.item_id for r in valid_human} & set(primary_subs.keys()) & {r.item_id for r in ref_objs if r.is_primary_binary}
-    )
+    all_shared_ids = sorted({r.item_id for r in valid_human})
     exp_d = _cohort_d_prime("expert", set(all_shared_ids))
     gen_d = _cohort_d_prime("general", set(all_shared_ids))
     overall_expertise_gap = (exp_d - gen_d) if (exp_d is not None and gen_d is not None) else None
@@ -281,7 +268,8 @@ def compute_coupled_gap(
         for r in c_recs:
             by_item[r.item_id].append(r)
 
-        c_shared = sorted(set(by_item.keys()) & set(primary_subs.keys()))
+        # Human-rated primary pool defines the denominator, including missing predictions.
+        c_shared = sorted(by_item)
         # Overall across all generators
         overall_row = _compute_human_model_slice_gap(
             shared_ids=c_shared,
@@ -310,12 +298,14 @@ def compute_coupled_gap(
             }
         )
         for gid in gen_ids:
-            g_shared = real_shared + [
+            synth_shared = [
                 cid
                 for cid in c_shared
                 if ref_map[cid].source_class == "synthetic"
                 and (ref_map[cid].generator_id or "unknown_generator") == gid
             ]
+            real_ids, synth_ids = matched_ids(real_shared, synth_shared, ref_map)
+            g_shared = real_ids + synth_ids
             g_exp = _cohort_d_prime("expert", set(g_shared))
             g_gen = _cohort_d_prime("general", set(g_shared))
             g_exp_gap = (g_exp - g_gen) if (g_exp is not None and g_gen is not None) else None

@@ -153,8 +153,36 @@ Return ONLY a single JSON object with exact structure:
 }}"""
 
 
-def prompt_template_sha256(variant: str = "two_phase_standard_v1") -> str:
-    payload = f"{variant}\n{PHASE_A_SYSTEM_PROMPT}\n{PHASE_A_USER_PROMPT}\n{PHASE_B_SYSTEM_PROMPT}"
+PROMPT_VARIANTS = ("v0_canonical", "v1_neutral_analyst")
+PHASE_A_NEUTRAL_SYSTEM_PROMPT = (
+    "You are an audio analyst. Describe only the audible evidence in this clip. "
+    "Do not assume a source, setting or production process. Mark uncertain "
+    "identifications with claim_status='undetermined'. Respond with valid JSON only."
+)
+
+
+def phase_a_system_prompt(variant: str = "v0_canonical") -> str:
+    if variant == "v1_neutral_analyst":
+        return PHASE_A_NEUTRAL_SYSTEM_PROMPT
+    if variant in ("v0_canonical", "two_phase_standard_v1", "two_phase_flipped_v1"):
+        return PHASE_A_SYSTEM_PROMPT
+    raise ValueError(f"Unknown listening prompt variant {variant!r}")
+
+
+def prompt_template_sha256(variant: str = "v0_canonical", *, compact: bool = False) -> str:
+    """Hash both choice orders with a stable placeholder for the clip-specific transcript."""
+    if variant in ("compact_single_pass_v1", "compact_flipped_v1"):
+        variant, compact = "v0_canonical", True
+    if variant.startswith("compact_"):
+        variant, compact = variant.removeprefix("compact_"), True
+    system = phase_a_system_prompt(variant)
+    if compact:
+        templates = [system + " " + PHASE_B_SYSTEM_PROMPT]
+        templates.extend(build_compact_single_pass_prompt(order_flipped=flip) for flip in (False, True))
+    else:
+        templates = [system, PHASE_A_USER_PROMPT, PHASE_B_SYSTEM_PROMPT]
+        templates.extend(build_phase_b_prompt("{phase_a_json}", order_flipped=flip) for flip in (False, True))
+    payload = json.dumps(templates, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

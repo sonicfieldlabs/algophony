@@ -24,6 +24,7 @@ import {
   BlindAudioChamber,
   type PlaybackTelemetry,
 } from "@/components/BlindAudioChamber";
+import { ResearchSharingConsent } from "@/components/ResearchSharingConsent";
 import { LabShell } from "@/components/LabShell";
 import { cn } from "@/lib/utils";
 
@@ -339,6 +340,7 @@ export function PairwiseTrial() {
   const [device, setDevice] = useState<PlaybackDevice>("studio_headphones");
   const [headphonePassed, setHeadphonePassed] = useState(false);
   const [consent, setConsent] = useState(false);
+  const [researchSharing, setResearchSharing] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -396,6 +398,7 @@ export function PairwiseTrial() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           consent_accepted: true,
+          research_sharing_consent: researchSharing,
           cohort,
           playback_device: device,
           headphone_check_passed: headphonePassed,
@@ -534,10 +537,12 @@ export function PairwiseTrial() {
                 className="mt-1 h-4 w-4 rounded accent-[var(--lab-accent)]"
               />
               <span className="text-xs text-lab-ink-secondary leading-relaxed">
-                I consent to anonymous logging of my 2AFC pairwise votes and
-                playback timing for The Algophony Test benchmark research.
+                I agree to take part and let The Algophony Test store my votes,
+                notes, playback timing, listener background and device details.
+                I can stop at any time.
               </span>
             </label>
+            <ResearchSharingConsent checked={researchSharing} onChange={setResearchSharing} />
 
             <div className="flex flex-col-reverse gap-3 border-t border-lab-border-subtle pt-4 sm:flex-row sm:items-center sm:justify-between">
               <Link

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  getAuditBadge,
   loadAlgophonyTestLeaderboard,
   parseAlgophonyTestLeaderboard,
 } from "./algophony-test.ts";
@@ -178,4 +179,52 @@ test("parseAlgophonyTestLeaderboard accepts nullable live export fields and stri
   assert.equal(parsed.track1_models[0].akouo_apparatus, "audio_token_model (native WAV)");
   assert.equal(parsed.track2_generators[0].krippendorff_alpha, null);
   assert.equal(parsed.coupled_gaps[0].item_spearman_rho, null);
+});
+
+test("Gate 2 keeps cross-class and cross-split similarities separate in current and legacy exports", () => {
+  const raw = JSON.parse(fs.readFileSync(
+    path.join(REPO_ROOT, "benchmark", "exports", "algophony-test-leaderboard.json"), "utf8",
+  ));
+  const audit = raw.dataset_summary.shortcut_audit = {
+    gate0_passed: true, gate1_passed: false, gate2_passed: false,
+    gate2_max_cross_sim: 0.9942, allow_audit_fail_override: true,
+  };
+  const legacy = parseAlgophonyTestLeaderboard(raw);
+  assert.ok(legacy);
+  assert.equal(legacy.dataset_summary.shortcut_audit.gate2_max_cross_class_sim, 0.9942);
+  assert.equal(legacy.dataset_summary.shortcut_audit.gate2_max_cross_split_sim, null);
+  assert.equal(getAuditBadge(legacy.dataset_summary.shortcut_audit, false).tone, "flagged");
+
+  raw.dataset_summary.shortcut_audit = {
+    ...audit, gate2_max_cross_class_sim: 0.9812, gate2_max_cross_split_sim: 0.8701,
+  };
+  const current = parseAlgophonyTestLeaderboard(raw);
+  assert.ok(current);
+  assert.equal(current.dataset_summary.shortcut_audit.gate2_max_cross_class_sim, 0.9812);
+  assert.equal(current.dataset_summary.shortcut_audit.gate2_max_cross_split_sim, 0.8701);
+  raw.dataset_summary.shortcut_audit.gate2_max_cross_split_sim = "0.99";
+  assert.equal(parseAlgophonyTestLeaderboard(raw), null);
+  raw.dataset_summary.shortcut_audit = { ...audit, allow_audit_fail_override: "true" };
+  assert.equal(parseAlgophonyTestLeaderboard(raw), null);
+});
+
+test("only an all-pass non-preview export without an override qualifies as live", () => {
+  const passed = {
+    gate0_passed: true, gate1_passed: true, gate2_passed: true,
+    gate1_pooled_auroc: 0.51, gate1_pooled_ba: 0.5,
+    gate1_worst_generator: null, gate1_worst_generator_auroc: null,
+  };
+  assert.equal(getAuditBadge(passed, false).label, "LIVE QUALIFIED");
+  for (const override of [
+    { gate1_passed: false }, { gate2_passed: false }, { allow_audit_fail_override: true },
+  ]) {
+    const flagged = getAuditBadge({ ...passed, ...override }, false);
+    assert.equal(flagged.tone, "flagged");
+    assert.equal(flagged.label, "CALIBRATION PILOT — GATE 1/2 AUDIT FLAGGED");
+    assert.ok(flagged.detail);
+    assert.equal(getAuditBadge({ ...passed, ...override }, true).label, "SCHEMA PREVIEW");
+  }
+  assert.equal(getAuditBadge({ ...passed, gate0_passed: false }, false).tone, "flagged");
+  assert.equal(getAuditBadge({ ...passed, gate2_passed: null }, false).tone, "pending");
+  assert.equal(getAuditBadge(passed, true).tone, "preview");
 });

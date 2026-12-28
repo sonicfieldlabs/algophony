@@ -59,6 +59,18 @@ function buildCorpus(pairCount: number, withAttention = true): SealedCorpusItem[
 }
 
 describe("Balanced Session Sampler", () => {
+  it("keeps both controls when the least-rated real anchor shares the procedural pair", () => {
+    const corpus = buildCorpus(20).map((item) =>
+      item.is_attention_check ? { ...item, matched_pair_id: "same_pair" } : item,
+    );
+    const real = corpus.find((item) => item.attention_role === "high_consensus_real")!;
+    corpus.push({ ...real, item_id: "alg_attn_real_02", matched_pair_id: null });
+    const { queue } = sampleSessionQueue(corpus, { ratingCounts: { alg_attn_real_02: 10 } });
+    expect(queue).toContain("alg_attn_real_02");
+    expect(queue).toContain("alg_attn_proc_01");
+    expect(queue).not.toContain("alg_attn_real_01");
+  });
+
   it("enforces strict matched-pair separation and [40%, 60%] ratio jitter across 200 seeded sessions", () => {
     const corpus = buildCorpus(30, true); // 60 paired clips + 2 attention = 62 clips
     const byId = new Map(corpus.map((c) => [c.item_id, c]));

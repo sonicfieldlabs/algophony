@@ -1,4 +1,4 @@
-"""Verified Audio Understanding Model Matrix & Colab Hardware Tier Registry."""
+"""Audio understanding model matrix and Colab hardware tier registry."""
 
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ class ModelSpec:
     trust_remote_code: bool = False
     notes: str = ""
     sunset_warning: str | None = None
+    supports_multi_audio: bool = False
+    requires_hf_auth: bool = False
+    revision: str | None = None
 
     def akouo_apparatus(self) -> dict[str, Any]:
         return {
@@ -34,6 +37,9 @@ class ModelSpec:
             "context_window_s": self.context_window_s,
             "precision": self.precision,
             "thinker_only": self.thinker_only,
+            "supports_multi_audio": self.supports_multi_audio,
+            "requires_hf_auth": self.requires_hf_auth,
+            "revision": self.revision,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -42,11 +48,11 @@ class ModelSpec:
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
     # --- Commercial API Models (CPU-only Colab / local) ---
-    "gemini-2.5-flash": ModelSpec(
-        model_id="gemini-2.5-flash",
+    "gemini-3.5-flash-lite": ModelSpec(
+        model_id="gemini-3.5-flash-lite",
         backend="gemini",
-        hf_or_api_id="gemini-2.5-flash",
-        display_name="Gemini 2.5 Flash",
+        hf_or_api_id="gemini-3.5-flash-lite",
+        display_name="Gemini 3.5 Flash-Lite",
         model_family="google",
         provider_openness="closed_api",
         min_vram_gb=0.0,
@@ -57,11 +63,11 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         context_window_s=600.0,
         notes="Native inline WAV audio via google-genai SDK (~32 tok/s).",
     ),
-    "gemini-2.5-pro": ModelSpec(
-        model_id="gemini-2.5-pro",
+    "gemini-3.8-flash": ModelSpec(
+        model_id="gemini-3.8-flash",
         backend="gemini",
-        hf_or_api_id="gemini-2.5-pro",
-        display_name="Gemini 2.5 Pro",
+        hf_or_api_id="gemini-3.8-flash",
+        display_name="Gemini 3.8 Flash",
         model_family="google",
         provider_openness="closed_api",
         min_vram_gb=0.0,
@@ -155,6 +161,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         model_id="gemma-3n-e4b",
         backend="hf_audio_llm",
         hf_or_api_id="google/gemma-3n-E4B-it",
+        requires_hf_auth=True,
         display_name="Gemma-3n-E4B-it",
         model_family="google",
         provider_openness="open_weights_local",
@@ -248,7 +255,8 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
     "midashenglm-7b": ModelSpec(
         model_id="midashenglm-7b",
         backend="hf_audio_llm",
-        hf_or_api_id="mispeech/MiDashengLM-7B",
+        hf_or_api_id="mispeech/midashenglm-7b-0804-bf16",
+        revision="2d596167b1c0e604bdb50ab39d7029f80ef6a9f4",
         display_name="MiDashengLM-7B",
         model_family="xiaomi",
         provider_openness="open_weights_local",
@@ -293,10 +301,31 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         trust_remote_code=True,
         notes="5.6B multimodal model; 4-bit on T4 (~8GB) or BF16 on L4 (~13GB).",
     ),
+    "naturelm-audio": ModelSpec(
+        model_id="naturelm-audio",
+        backend="naturelm",
+        hf_or_api_id="EarthSpeciesProject/NatureLM-audio",
+        display_name="NatureLM-audio",
+        model_family="earthspecies",
+        provider_openness="open_weights_local",
+        min_vram_gb=16.0,
+        recommended_gpu="L4",
+        precision="bf16",
+        sample_rate_hz=16000,
+        channels=1,
+        context_window_s=10.0,
+        supports_multi_audio=False,
+        requires_hf_auth=False,
+        revision="77855d9b0acd039f90798dcf0861f626bfefbd6f",
+        notes="Registry only. Requires the Earth Species Project NatureLM runtime.",
+    ),
     "voxtral-mini-3b": ModelSpec(
         model_id="voxtral-mini-3b",
         backend="hf_audio_llm",
         hf_or_api_id="mistralai/Voxtral-Mini-3B-2507",
+        supports_multi_audio=True,
+        requires_hf_auth=False,
+        revision="3060fe34b35ba5d44202ce9ff3c097642914f8f3",
         display_name="Mistral Voxtral-Mini-3B-2507",
         model_family="mistral",
         provider_openness="open_weights_local",
@@ -328,6 +357,8 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         model_id="qwen3-omni-30b-a3b",
         backend="hf_audio_llm",
         hf_or_api_id="Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        supports_multi_audio=True,
+        revision="26291f793822fb6be9555850f06dfe95f2d7e695",
         display_name="Qwen3-Omni-30B-A3B-Instruct (Thinker 4-bit)",
         model_family="qwen",
         provider_openness="open_weights_local",
@@ -495,9 +526,17 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
 }
 
 
+MODEL_ALIASES = {
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "mispeech/midashenglm-7b": "midashenglm-7b",
+}
+
+
 def resolve_model_spec(model_id_or_hf: str) -> ModelSpec:
     """Resolve either a short registry key or an exact HF/API model string."""
     key = model_id_or_hf.strip()
+    key = MODEL_ALIASES.get(key.lower(), key)
     if key in MODEL_REGISTRY:
         return MODEL_REGISTRY[key]
     lower = key.lower()

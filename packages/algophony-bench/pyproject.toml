@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Standalone evaluation SDK, runners, and dual-track scoring engine for The Algophony Test (Acousmatic Turing Test & Epistemic Listening Benchmark)."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
   { name = "Sonic Field Labs" }
 ]
@@ -24,7 +24,6 @@ keywords = [
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -39,8 +38,9 @@ dependencies = [
 
 [project.optional-dependencies]
 hf = [
-  "datasets>=2.19",
-  "transformers>=4.51",
+  "huggingface-hub>=0.30",
+  "transformers>=4.57",
+  "torchaudio>=2.3",
   "torch>=2.3",
   "accelerate>=0.30",
   "soundfile>=0.12",
@@ -63,10 +63,19 @@ judge = [
 ]
 dev = [
   "pytest>=8.0",
+  "huggingface-hub>=0.30,<1",
+  "gradio>=5.50,<6",
+  "fastapi>=0.115",
+  "starlette>=0.40",
+  "python-multipart>=0.0.9",
+  "httpx>=0.27",
 ]
 
 [project.scripts]
 algophony-bench = "algophony_bench.cli:main"
+
+[tool.setuptools.package-data]
+algophony_bench = ["schemas/*.schema.json"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

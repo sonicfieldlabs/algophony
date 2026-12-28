@@ -9,7 +9,7 @@ Standalone pip-installable SDK, two-phase anti-priming evaluation harness, and d
 pip install -e packages/algophony-bench
 
 # Optional extras
-pip install -e "packages/algophony-bench[api]"     # Gemini 2.5 + OpenAI gpt-audio-1.5
+pip install -e "packages/algophony-bench[api]"     # Gemini 3.8 Flash, 3.5 Flash-Lite + OpenAI gpt-audio-1.5
 pip install -e "packages/algophony-bench[hf]"      # Open Audio LLMs (Qwen2.5-Omni, Gemma-3n, Audio Flamingo 3, ...)
 pip install -e "packages/algophony-bench[probes]"  # CLAP, BioLingual, Perch/BirdNET probes
 pip install -e "packages/algophony-bench[judge]"   # Stage 2 cross-family grounded LLM judge
@@ -17,6 +17,12 @@ pip install -e "packages/algophony-bench[dev]"     # pytest
 ```
 
 ## Quickstart
+
+For Hub access install `huggingface-hub` or the `hf` extra. Set `HF_TOKEN` and use
+`algophony-bench download --split dev --revision <commit-sha>`. The returned
+`dev/manifest.jsonl` serves as both the clip manifest and the open key.
+The blind `eval_public` split requires sealed grading. Use `diagnostic` separately.
+See the protocol for the `--prompt-variant v1_neutral_analyst` ablation.
 
 ```bash
 # 1. Run deterministic mock evaluation (offline smoke / CI)
@@ -45,7 +51,7 @@ algophony-bench export-leaderboard --track1 runs/score_track1.json \
 
 - **Track 1 (`Algophony-Listen`)** — Co-primary axes **Epistemic Authenticity Index (`EAI`)** and **Listening Grounding Index (`LGI`)** plus unified **Algophony Listening Index (`ALI`)**, incorporating all red-teamed safeguards:
   - Strict refusal/parse-failure zero-credit penalty (`BS = 1.0`, exact `p_synthetic == 0.50` ties broken against the model).
-  - Murphy-patched Calibration (`S_cal = 0.5 * (S_prob + S_rel)` when `S_prob > 0`, `0` on zero probabilistic skill) plus `ECE_10` and `OCE`.
+  - Murphy-patched Calibration (`S_cal = sqrt(S_prob * S_rel)` when `S_prob > 0`, `0` on zero probabilistic skill) plus `ECE_10` and `OCE`.
   - Gaming-patched Chance-Adjusted Faithful Reasoning (`S_faith = max(0, 2 * FA_bal - 1)`), ensuring an always-`REAL` captioner scores `S_faith == 0.0` and `EAI == 0.0`.
   - Mutually exclusive, collectively exhaustive 6-way failure-mode diagnostics summing strictly to `1.0`.
 - **Track 2 (`Algophony-Synth`)** — Two-sided Indistinguishability (`IND_m = 100 * (1 - |2 * AUROC - 1|)`), blind human Ecological World-Fidelity (`EWF_m`), Hautus-corrected SDT (`d'`, `c`), explicit `HYPER_REAL` flagging (`d' < -0.25`), crossed clip x rater cluster-bootstrap 95% CIs, Krippendorff's alpha, and Bradley-Terry / Elo anchored at `REAL = 1500`.

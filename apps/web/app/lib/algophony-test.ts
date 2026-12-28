@@ -134,7 +134,29 @@ export interface ShortcutAuditSummary {
   gate1_auroc_threshold?: number;
   gate1_ba_threshold?: number;
   gate2_passed?: boolean | null;
+  gate2_max_cross_class_sim?: number | null;
+  gate2_max_cross_split_sim?: number | null;
+  /** Legacy exports used this name for cross-class similarity only. */
   gate2_max_cross_sim?: number | null;
+  allow_audit_fail_override?: boolean | null;
+}
+
+export function getAuditBadge(audit: ShortcutAuditSummary, isPreview: boolean) {
+  if (isPreview) return { tone: "preview", label: "SCHEMA PREVIEW", detail: null };
+  if (audit.gate1_passed === false || audit.gate2_passed === false || audit.allow_audit_fail_override === true) {
+    return {
+      tone: "flagged",
+      label: "CALIBRATION PILOT — GATE 1/2 AUDIT FLAGGED",
+      detail: "A shortcut check failed or was overridden. Audio cues or similar clips may inflate scores. Use these results for calibration only.",
+    };
+  }
+  if (audit.gate0_passed === true && audit.gate1_passed === true && audit.gate2_passed === true) {
+    return { tone: "live", label: "LIVE QUALIFIED", detail: null };
+  }
+  if (audit.gate0_passed === false) {
+    return { tone: "flagged", label: "GATE 0 AUDIT FLAGGED", detail: "The audio container check failed." };
+  }
+  return { tone: "pending", label: "AUDIT INCOMPLETE", detail: "Qualification requires a pass for all three gates." };
 }
 
 export interface DatasetSummary {
@@ -330,6 +352,15 @@ export function parseAlgophonyTestLeaderboard(
   if (!isRecord(ds.signal_channel) || !isRecord(ds.shortcut_audit) || !isRecord(ds.contamination_strata)) {
     return null;
   }
+  const audit = ds.shortcut_audit;
+  for (const key of ["gate0_passed", "gate1_passed", "gate2_passed", "allow_audit_fail_override"]) {
+    if (audit[key] != null && typeof audit[key] !== "boolean") return null;
+  }
+  const crossClass = "gate2_max_cross_class_sim" in audit
+    ? audit.gate2_max_cross_class_sim
+    : audit.gate2_max_cross_class_similarity ?? audit.gate2_max_cross_sim ?? null;
+  const crossSplit = audit.gate2_max_cross_split_sim ?? audit.gate2_max_cross_split_similarity ?? null;
+  if (!isNullableNumber(crossClass) || !isNullableNumber(crossSplit)) return null;
   if (
     !Array.isArray(raw.track1_models) ||
     !Array.isArray(raw.track2_generators) ||
@@ -343,9 +374,18 @@ export function parseAlgophonyTestLeaderboard(
 
   const isIllustrativePreview = options.forcePreview ? true : raw.is_illustrative_preview;
 
+  const leaderboard = raw as unknown as AlgophonyTestLeaderboard;
   return {
-    ...(raw as unknown as AlgophonyTestLeaderboard),
+    ...leaderboard,
     is_illustrative_preview: isIllustrativePreview,
+    dataset_summary: {
+      ...leaderboard.dataset_summary,
+      shortcut_audit: {
+        ...leaderboard.dataset_summary.shortcut_audit,
+        gate2_max_cross_class_sim: crossClass,
+        gate2_max_cross_split_sim: crossSplit,
+      },
+    },
   };
 }
 

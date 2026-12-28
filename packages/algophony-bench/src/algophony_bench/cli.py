@@ -17,6 +17,7 @@ from algophony_bench.contracts import (
     validate_submission_file,
 )
 from algophony_bench.dataset import download_hf_dataset, load_evaluation_split
+from algophony_bench.prompts import PROMPT_VARIANTS
 from algophony_bench.runners import create_runner, run_evaluation
 from algophony_bench.scoring.gap import compute_coupled_gap
 from algophony_bench.scoring.leaderboard import build_leaderboard_export
@@ -37,7 +38,7 @@ def _write_json(path: str | Path | None, payload: Any) -> None:
 def _cmd_download(args: argparse.Namespace) -> int:
     manifest = download_hf_dataset(
         repo_id=args.repo,
-        config_name=args.version,
+        revision=args.revision,
         split=args.split,
         out_dir=args.out_dir,
         token=args.token,
@@ -62,12 +63,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.backend in {"hf", "hf_audio_llm", "open"} and args.quantization:
         runner_kwargs["quantization"] = args.quantization
 
+    if args.backend == "openai":
+        runner_kwargs.update(base_url=args.base_url, api_key_env=args.api_key_env)
+    elif args.base_url or args.api_key_env:
+        raise ValueError("--base-url and --api-key-env require --backend openai")
     runner = create_runner(args.backend, model=args.model, **runner_kwargs)
     manifest = run_evaluation(
         runner,
         clips,
         out_path=args.out,
         compact=args.compact,
+        variant=args.prompt_variant,
         resume=args.resume,
         flip_fraction=args.flip_fraction,
         dataset_manifest_meta=manifest_meta,
@@ -250,9 +256,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # download
-    p_dl = sub.add_parser("download", help="Download a benchmark split from Hugging Face Datasets")
+    p_dl = sub.add_parser("download", help="Download a benchmark split from Hugging Face Hub")
     p_dl.add_argument("--repo", default="sonicfieldlabs/algophony-bench")
-    p_dl.add_argument("--version", default="v0.1")
+    p_dl.add_argument("--revision", "--version", help="Hub dataset commit SHA, tag or branch")
     p_dl.add_argument("--split", default="eval_public")
     p_dl.add_argument("--out-dir", default="./algophony_data")
     p_dl.add_argument("--token", default=None)
@@ -266,9 +272,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["mock", "gemini", "openai", "hf_audio_llm", "mlx_audio_llm", "probes"],
     )
     p_run.add_argument("--model", default=None, help="Registry model ID, HF repo ID, or mock archetype")
+    p_run.add_argument("--base-url", help="OpenAI-compatible Chat Completions API root")
+    p_run.add_argument("--api-key-env", help="Environment variable holding the gateway key")
     p_run.add_argument("--manifest", required=True, help="Path to split manifest.json, JSONL, or audio directory")
     p_run.add_argument("--split", default=None)
     p_run.add_argument("--out", required=True, help="Output submission JSONL path")
+    p_run.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default="v0_canonical")
     p_run.add_argument("--compact", action="store_true", help="Use compact single-pass prompt variant")
     p_run.add_argument("--resume", action="store_true", default=False, help="Resume append-only JSONL checkpoint")
     p_run.add_argument("--flip-fraction", type=float, default=0.20, help="Fraction of clips for order-flip audit")

@@ -4,6 +4,7 @@ export const OPAQUE_ITEM_ID_REGEX = /^[a-z0-9_-]{6,64}$/;
 export const MIN_PLAYBACK_RATIO = 0.8;
 export const RECOMMENDED_MAX_PLAYS = 2;
 export const DEFAULT_SESSION_SIZE = 20;
+export const RESEARCH_CONSENT_VERSION = "1.0";
 export const DEFAULT_CLIP_DURATION_SEC = 10;
 
 export const LISTENER_COHORTS = [
@@ -255,6 +256,7 @@ export type HumanResponseRecord = z.infer<typeof HumanResponseSchema>;
 
 export const StartSessionRequestSchema = z.object({
   consent_accepted: z.literal(true),
+  research_sharing_consent: z.boolean().default(false),
   cohort: z.enum(LISTENER_COHORTS),
   playback_device: z.enum(PLAYBACK_DEVICES),
   headphone_check_passed: z.boolean(),
@@ -285,6 +287,7 @@ export const SubmitResponseRequestSchema = z.object({
 
 export const StartPairwiseRequestSchema = z.object({
   consent_accepted: z.literal(true),
+  research_sharing_consent: z.boolean().default(false),
   cohort: z.enum(LISTENER_COHORTS),
   playback_device: z.enum(PLAYBACK_DEVICES),
   headphone_check_passed: z.boolean(),

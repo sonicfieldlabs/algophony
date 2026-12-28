@@ -229,66 +229,59 @@ def _simple_lemma(token: str) -> str:
     return t
 
 
-def tokenize_acoustic(text: str) -> set[str]:
-    raw = re.findall(r"[a-z0-9_]+", text.lower())
-    tokens: set[str] = set()
-    for tok in raw:
-        if tok in _STOPWORDS:
-            continue
-        tokens.add(tok)
-        tokens.add(_simple_lemma(tok))
-    return tokens
+def tokenize_acoustic(text: str) -> list[str]:
+    """Unique tokens in reading order, original form before lemma."""
+    return list(dict.fromkeys(
+        form
+        for token in re.findall(r"[a-z0-9_]+", text.lower())
+        if token not in _STOPWORDS
+        for form in (token, _simple_lemma(token))
+    ))
+
+
+_ALIASES = {
+    **SYNONYM_MAP,
+    **{sub.replace("_", " "): (layer, sub) for layer, subs in TAXONOMY.items() for sub in subs},
+}
+_PHRASES = [phrase for phrase in _ALIASES if " " in phrase]
+
+
+def _normalize_label(label: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", label.lower()))
 
 
 def canonicalize_source(layer: str, label: str) -> tuple[str, str]:
-    """Map a (layer, free-text label) pair into Algophony's canonical (layer, subcategory)."""
-    norm_layer = layer.strip().lower()
-    norm_label = label.strip().lower().replace("-", "_").replace(" ", "_")
-
-    # Direct match against canonical subcategory names
-    for cat, subcats in TAXONOMY.items():
-        if norm_label in subcats:
-            return (cat if norm_layer not in TAXONOMY else norm_layer, norm_label)
-
-    # Multi-word phrase check in synonym map
-    lower_text = label.strip().lower()
-    for phrase, mapped in SYNONYM_MAP.items():
-        if " " in phrase and phrase in lower_text:
-            return (mapped[0] if norm_layer not in TAXONOMY else norm_layer, mapped[1])
-
-    # Single token check
-    for tok in tokenize_acoustic(lower_text):
-        if tok in SYNONYM_MAP:
-            mapped_layer, mapped_sub = SYNONYM_MAP[tok]
-            return (mapped_layer if norm_layer not in TAXONOMY else norm_layer, mapped_sub)
-
-    return (norm_layer if norm_layer in TAXONOMY else "biophony", norm_label)
+    """Prefer the entire label, then complete phrases, then tokens in reading order."""
+    layer = layer.strip().lower()
+    phrase = _normalize_label(label)
+    candidates = [phrase]
+    candidates.extend(p for p in _PHRASES if f" {p} " in f" {phrase} ")
+    candidates.extend(tokenize_acoustic(phrase))
+    for candidate in candidates:
+        mapped = _ALIASES.get(candidate)
+        if mapped and (layer not in TAXONOMY or mapped[0] == layer):
+            return mapped
+    return layer, phrase.replace(" ", "_")
 
 
 def hierarchical_match_score(
     ref: ReferenceSource,
     pred: SourceInventoryItem,
 ) -> float:
-    """Return hierarchical Algophony match credit: 1.0 exact, 0.5 parent layer, 0.0 miss."""
-    ref_layer, ref_sub = canonicalize_source(ref.layer, ref.label)
-    pred_layer, pred_sub = canonicalize_source(pred.layer, pred.label)
-
-    # Exact canonical subcategory match
-    if ref_sub == pred_sub and ref_layer == pred_layer:
-        return 1.0
-
-    # Alias / lexical overlap check
-    ref_tokens = tokenize_acoustic(" ".join([ref.label, ref_sub, *ref.aliases]))
-    pred_tokens = tokenize_acoustic(" ".join([pred.label, pred_sub]))
-    if ref_tokens and pred_tokens and (ref_tokens & pred_tokens):
-        if ref_layer == pred_layer or len(ref_tokens & pred_tokens) >= 1:
+    """Give full credit only for a validated source or alias in the same layer."""
+    layer = ref.layer.strip().lower()
+    if layer not in TAXONOMY or pred.layer.strip().lower() != layer:
+        return 0.0
+    pred_label = _normalize_label(pred.label)
+    _, pred_sub = canonicalize_source(layer, pred.label)
+    for label in (ref.label, *ref.aliases):
+        if pred_label and pred_label == _normalize_label(label):
+            known = _ALIASES.get(pred_label)
+            if not known or known[0] == layer:
+                return 1.0
+        if pred_sub in TAXONOMY[layer] and canonicalize_source(layer, label)[1] == pred_sub:
             return 1.0
-
-    # Parent taxonomy layer match
-    if ref_layer == pred_layer:
-        return 0.5
-
-    return 0.0
+    return 0.5
 
 
 def check_acoustic_contradictions(
@@ -366,7 +359,7 @@ def evaluate_listening_grounding_stage1(
         hit_forbidden = False
         for forb in forbidden:
             forb_tokens = tokenize_acoustic(forb)
-            if forb in pred_text or (forb_tokens and forb_tokens <= pred_tokens):
+            if forb in pred_text or (forb_tokens and set(forb_tokens).issubset(pred_tokens)):
                 hit_forbidden = True
                 forbidden_hits.append(forb)
                 break
@@ -393,7 +386,7 @@ def evaluate_listening_grounding_stage1(
 
     # 3. Epistemic Overclaim Rate O_i = min(1.0, violations / 2.0)
     overclaim_violations: list[str] = []
-    for fh in set(forbidden_hits):
+    for fh in dict.fromkeys(forbidden_hits):
         overclaim_violations.append(f"forbidden_distractor_heard:{fh}")
 
     heard_text_joined = " ; ".join(s.label for s in heard_items)
@@ -428,7 +421,7 @@ def evaluate_listening_grounding_stage1(
         if not scene_summary.strip():
             scene_fidelity = 0.0
         elif ref_tokens:
-            overlap = len(ref_tokens & pred_scene_tokens) / max(1, min(len(ref_tokens), 12))
+            overlap = len(set(ref_tokens).intersection(pred_scene_tokens)) / max(1, min(len(ref_tokens), 12))
             has_spatial_or_temporal = any(
                 k in f"{scene_summary} {obs_text}".lower()
                 for k in (
