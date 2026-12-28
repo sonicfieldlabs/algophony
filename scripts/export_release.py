@@ -21,6 +21,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from .prepare_public_export import runtime_artifact
+else:
+    from prepare_public_export import runtime_artifact
+
 
 SECRET_PATTERNS = [
     re.compile(r"ALGOPHONY_ELEVENLABS_API_KEY\s*=\s*\S{5,}"),
@@ -44,7 +49,7 @@ AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".aiff", ".aif", ".ogg"}
 def check_secrets(project_root: Path) -> list[str]:
     """Scan text files for potential secrets."""
     locations = []
-    skip_dirs = {".git", "node_modules", "__pycache__", ".next", "dist", "build"}
+    skip_dirs = {".git", ".venv", ".algophony", ".algophony-studio", "node_modules", "__pycache__", ".next", "dist", "build"}
 
     for path in project_root.rglob("*"):
         if path.is_dir():
@@ -85,7 +90,7 @@ def check_secrets(project_root: Path) -> list[str]:
 def check_private_paths(project_root: Path) -> list[str]:
     """Scan public text files for private file paths."""
     errors = []
-    skip_dirs = {".git", "node_modules", "__pycache__", ".next", "dist", "build"}
+    skip_dirs = {".git", ".venv", ".algophony", ".algophony-studio", "node_modules", "__pycache__", ".next", "dist", "build"}
     text_suffixes = {".md", ".mdx", ".txt", ".json", ".jsonl", ".csv", ".ts", ".tsx", ".py", ".js", ".mjs", ".yml", ".yaml"}
 
     for path in project_root.rglob("*"):
@@ -118,6 +123,13 @@ def check_public_export_data_policy(project_root: Path) -> list[str]:
     if not marker.exists():
         return errors
 
+    for path in project_root.rglob("*"):
+        rel = path.relative_to(project_root)
+        if any(p in {".git", ".venv", "node_modules", "__pycache__"} for p in rel.parts):
+            continue
+        if path.is_file() and runtime_artifact(rel.as_posix()):
+            errors.append(f"Public export contains private runtime data: {rel}")
+
     forbidden_globs = [
         "atlas/prompts/*.jsonl",
         "generations/metadata/*.jsonl",
@@ -130,12 +142,13 @@ def check_public_export_data_policy(project_root: Path) -> list[str]:
     ]
     for pattern in forbidden_globs:
         for path in project_root.glob(pattern):
-            if path.is_file() and path.name not in {".gitkeep", "README.md"}:
+            if path.is_file() and path.name not in {".gitkeep", "README.md", ".DS_Store"}:
                 errors.append(f"Public export contains local corpus data: {path.relative_to(project_root)}")
 
+    skip_audio_dirs = {".git", ".venv", ".algophony", ".algophony-studio", "node_modules"}
     for ext in AUDIO_EXTENSIONS:
         for path in project_root.rglob(f"*{ext}"):
-            if ".git" in path.parts:
+            if any(part in skip_audio_dirs for part in path.parts):
                 continue
             if path.name != ".gitkeep":
                 errors.append(f"Public export contains audio binary: {path.relative_to(project_root)}")

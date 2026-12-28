@@ -3,15 +3,15 @@ import { stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import path from "node:path";
+import { getDataRoot } from "../../lib/data";
 
-const DATA_ROOT = process.env.ALGOPHONY_DATA_ROOT
-  ? path.resolve(/* turbopackIgnore: true */ process.env.ALGOPHONY_DATA_ROOT)
-  : path.resolve(/* turbopackIgnore: true */ process.cwd(), "../..");
-
-const SEARCH_DIRS = [
-  path.join(DATA_ROOT, "generations", "audio"),
-  path.join(DATA_ROOT, "uploads", "audio"),
-];
+function getSearchDirs(): string[] {
+  const dataRoot = getDataRoot();
+  return [
+    path.join(dataRoot, "generations", "audio"),
+    path.join(dataRoot, "uploads", "audio"),
+  ];
+}
 
 const MIME: Record<string, string> = {
   wav: "audio/wav",
@@ -42,7 +42,7 @@ function isInside(parent: string, child: string): boolean {
 }
 
 async function findAudioFile(id: string): Promise<{ filePath: string; size: number } | null> {
-  for (const dir of SEARCH_DIRS) {
+  for (const dir of getSearchDirs()) {
     for (const ext of EXTENSIONS) {
       // Audio is supplied at runtime and must stay outside the compiled server bundle.
       const candidate = path.join(/* turbopackIgnore: true */ dir, `${id}.${ext}`);

@@ -15,6 +15,7 @@
     "supports_loop": true,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_source_internal",
     "status": "available",
     "status_reason": "ready"
   },
@@ -34,6 +35,7 @@
     "supports_loop": true,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_source_internal",
     "status": "available",
     "status_reason": "ready"
   },
@@ -55,6 +57,7 @@
     "supports_loop": true,
     "supports_seed": false,
     "default_parameters": {},
+    "openness": "closed_api",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: ALGOPHONY_ELEVENLABS_API_KEY"
   },
@@ -78,6 +81,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_weights_local",
     "status": "not_installed",
     "status_reason": "Missing optional package(s): audiocraft, torch, torchaudio. Install requirements-local-audio.txt and optionally set ALGOPHONY_AUDIOGEN_MODEL_PATH."
   },
@@ -103,6 +107,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_weights_local",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: ALGOPHONY_MOSS_SFX_TRUST_REMOTE_CODE"
   },
@@ -127,6 +132,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_weights_local",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: ALGOPHONY_MOSS_SFX_MLX_MODEL_PATH, ALGOPHONY_MOSS_SFX_MLX_SCRIPT"
   },
@@ -150,6 +156,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_weights_local",
     "status": "not_installed",
     "status_reason": "Missing optional package(s): stable_audio_tools, torch, torchaudio. Install requirements-local-audio.txt, set ALGOPHONY_HF_TOKEN if needed, and accept model terms."
   },
@@ -162,18 +169,94 @@
     "class_name": "StableAudio25StabilityAdapter",
     "version": "stable-audio-2.5",
     "license_status": "Stability API generated output - review Stability API terms before publication",
-    "install_hint": "Set ALGOPHONY_STABILITY_API_KEY and ALGOPHONY_STABLE_AUDIO_25_ENDPOINT.",
+    "install_hint": "Set ALGOPHONY_STABILITY_API_KEY. Optionally override ALGOPHONY_STABLE_AUDIO_25_ENDPOINT.",
     "env_requirements": [
-      "ALGOPHONY_STABILITY_API_KEY",
-      "ALGOPHONY_STABLE_AUDIO_25_ENDPOINT"
+      "ALGOPHONY_STABILITY_API_KEY"
     ],
     "optional_dependencies": [],
     "max_duration_seconds": 190,
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "closed_api",
     "status": "configured_missing_key",
-    "status_reason": "Missing configuration: ALGOPHONY_STABILITY_API_KEY, ALGOPHONY_STABLE_AUDIO_25_ENDPOINT"
+    "status_reason": "Missing configuration: ALGOPHONY_STABILITY_API_KEY"
+  },
+  {
+    "provider_id": "stable_audio_3_stability_api",
+    "name": "Stable Audio 3.0 Stability API",
+    "type": "ml_model",
+    "runtime": "api",
+    "module": "workers.adapters.stable_audio_25_stability",
+    "class_name": "StableAudio3StabilityAdapter",
+    "version": "stable-audio-3.0",
+    "license_status": "Stability API generated output - review Stability API terms before publication",
+    "install_hint": "Set ALGOPHONY_STABILITY_API_KEY. Optionally override ALGOPHONY_STABLE_AUDIO_3_ENDPOINT.",
+    "env_requirements": [
+      "ALGOPHONY_STABILITY_API_KEY"
+    ],
+    "optional_dependencies": [],
+    "max_duration_seconds": 360,
+    "supports_loop": false,
+    "supports_seed": true,
+    "default_parameters": {},
+    "openness": "closed_api",
+    "status": "configured_missing_key",
+    "status_reason": "Missing configuration: ALGOPHONY_STABILITY_API_KEY"
+  },
+  {
+    "provider_id": "stable_audio_3_local",
+    "name": "Stable Audio 3 Local",
+    "type": "ml_model",
+    "runtime": "local",
+    "module": "workers.adapters.stable_audio_3_local",
+    "class_name": "StableAudio3LocalAdapter",
+    "version": "stabilityai/stable-audio-3-medium",
+    "license_status": "Stable Audio 3 open-weights output - Stability AI Community License; verify upstream terms",
+    "install_hint": "Install stable-audio-3 + torch + torchaudio (CUDA) or set ALGOPHONY_SA3_MLX_BIN for Apple Silicon MLX.",
+    "env_requirements": [],
+    "optional_dependencies": [
+      "stable_audio_3",
+      "torch",
+      "torchaudio"
+    ],
+    "max_duration_seconds": 380,
+    "supports_loop": false,
+    "supports_seed": true,
+    "default_parameters": {
+      "steps": 8,
+      "cfg_scale": 1.0,
+      "mode": "text_to_audio"
+    },
+    "openness": "open_weights_local",
+    "status": "not_installed",
+    "status_reason": "Missing optional package(s): stable_audio_3, torch, torchaudio. Install stable-audio-3 + torch + torchaudio (CUDA) or set ALGOPHONY_SA3_MLX_BIN for Apple Silicon MLX."
+  },
+  {
+    "provider_id": "stable_audio_3_mlx",
+    "name": "Stable Audio 3 MLX",
+    "type": "ml_model",
+    "runtime": "local",
+    "module": "workers.adapters.stable_audio_3_local",
+    "class_name": "StableAudio3MLXAdapter",
+    "version": "stabilityai/stable-audio-3-medium",
+    "license_status": "Stable Audio 3 open-weights MLX output - Stability AI Community License; verify upstream terms",
+    "install_hint": "Install Stability-AI/stable-audio-3 optimized/mlx on macOS arm64 and set ALGOPHONY_SA3_MLX_BIN.",
+    "env_requirements": [
+      "ALGOPHONY_SA3_MLX_BIN"
+    ],
+    "optional_dependencies": [],
+    "max_duration_seconds": 380,
+    "supports_loop": false,
+    "supports_seed": true,
+    "default_parameters": {
+      "steps": 8,
+      "cfg_scale": 1.0,
+      "mode": "text_to_audio"
+    },
+    "openness": "open_weights_local",
+    "status": "configured_missing_key",
+    "status_reason": "Missing configuration: ALGOPHONY_SA3_MLX_BIN"
   },
   {
     "provider_id": "stable_audio_25_fal",
@@ -193,6 +276,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "closed_api",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: FAL_KEY"
   },
@@ -214,6 +298,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "closed_api",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: REPLICATE_API_TOKEN"
   },
@@ -239,6 +324,7 @@
     "default_parameters": {
       "steps": 25
     },
+    "openness": "open_weights_local",
     "status": "not_installed",
     "status_reason": "Missing optional package(s): tangoflux, torch, torchaudio. Install requirements-local-audio.txt and optionally set ALGOPHONY_TANGOFLUX_MODEL_PATH."
   },
@@ -261,6 +347,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_code_hosted",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: ALGOPHONY_AUDIOGEN_HF_ENDPOINT, ALGOPHONY_HF_TOKEN"
   },
@@ -283,6 +370,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_code_hosted",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: ALGOPHONY_MOSS_SFX_HF_ENDPOINT, ALGOPHONY_HF_TOKEN"
   },
@@ -305,6 +393,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_code_hosted",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: ALGOPHONY_STABLE_AUDIO_OPEN_HF_ENDPOINT, ALGOPHONY_HF_TOKEN"
   },
@@ -327,6 +416,7 @@
     "supports_loop": false,
     "supports_seed": true,
     "default_parameters": {},
+    "openness": "open_code_hosted",
     "status": "configured_missing_key",
     "status_reason": "Missing configuration: ALGOPHONY_TANGOFLUX_HF_ENDPOINT, ALGOPHONY_HF_TOKEN"
   }

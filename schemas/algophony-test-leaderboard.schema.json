@@ -1,0 +1,335 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://algophony.sonicfieldlabs.org/schemas/algophony-test-leaderboard.schema.json",
+  "title": "The Algophony Test Dual-Track Leaderboard Export",
+  "description": "Canonical JSON contract for Track 1 (Algophony-Listen), Track 2 (Algophony-Synth), and Coupled Human-vs-Machine Gap leaderboard exports.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "benchmark_version",
+    "is_illustrative_preview",
+    "generated_at",
+    "dataset_summary",
+    "track1_models",
+    "track2_generators",
+    "coupled_gaps"
+  ],
+  "properties": {
+    "release_tier": { "type": ["string", "null"], "minLength": 1 },
+    "provisional_grounding": { "type": ["boolean", "null"] },
+    "schema_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "benchmark_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "is_illustrative_preview": {
+      "type": "boolean",
+      "description": "True when displaying illustrative archetype previews rather than live scored benchmark runs."
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "preview_notice": {
+      "type": ["string", "null"],
+      "description": "Optional explanatory banner notice when is_illustrative_preview is true."
+    },
+    "dataset_summary": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "split",
+        "total_clips",
+        "real_clips",
+        "synthetic_clips",
+        "diagnostic_controls",
+        "signal_channel",
+        "shortcut_audit",
+        "contamination_strata"
+      ],
+      "properties": {
+        "release_tier": { "type": ["string", "null"], "minLength": 1 },
+        "provisional_grounding": { "type": ["boolean", "null"] },
+        "split": { "type": "string" },
+        "total_clips": { "type": "integer", "minimum": 0 },
+        "real_clips": { "type": "integer", "minimum": 0 },
+        "synthetic_clips": { "type": "integer", "minimum": 0 },
+        "diagnostic_controls": { "type": "integer", "minimum": 0 },
+        "signal_channel": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "sample_rate_hz",
+            "channels",
+            "duration_s",
+            "hpf_hz",
+            "lpf_hz",
+            "fade_ms",
+            "target_lufs",
+            "lufs_tolerance_lu",
+            "pair_match_tolerance_lu",
+            "true_peak_max_dbtp",
+            "bit_depth"
+          ],
+          "properties": {
+            "sample_rate_hz": { "type": "integer" },
+            "channels": { "type": "integer" },
+            "duration_s": { "type": "number" },
+            "hpf_hz": { "type": "number" },
+            "lpf_hz": { "type": "number" },
+            "fade_ms": { "type": "number" },
+            "target_lufs": { "type": "number" },
+            "lufs_tolerance_lu": { "type": "number" },
+            "pair_match_tolerance_lu": { "type": "number" },
+            "true_peak_max_dbtp": { "type": "number" },
+            "bit_depth": { "type": "integer" }
+          }
+        },
+        "shortcut_audit": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "gate0_passed",
+            "gate1_passed",
+            "gate1_pooled_auroc",
+            "gate1_worst_generator_auroc",
+            "gate1_worst_generator",
+            "gate1_pooled_ba"
+          ],
+          "properties": {
+            "gate0_passed": { "type": ["boolean", "null"] },
+            "gate1_passed": { "type": ["boolean", "null"] },
+            "gate1_pooled_auroc": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+            "gate1_worst_generator_auroc": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+            "gate1_worst_generator": { "type": ["string", "null"] },
+            "gate1_pooled_ba": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+            "gate2_passed": { "type": ["boolean", "null"] },
+            "allow_audit_fail_override": { "type": ["boolean", "null"] },
+            "gate2_max_cross_sim": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0, "description": "Legacy cross-class cosine maximum." },
+            "gate2_max_cross_class_sim": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 },
+            "gate2_max_cross_split_sim": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 }
+          }
+        },
+        "contamination_strata": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "low_exposure_public",
+            "public_bioacoustic_archive",
+            "freesound_public",
+            "unseen_private_owned"
+          ],
+          "properties": {
+            "low_exposure_public": { "type": "integer", "minimum": 0 },
+            "public_bioacoustic_archive": { "type": "integer", "minimum": 0 },
+            "freesound_public": { "type": "integer", "minimum": 0 },
+            "unseen_private_owned": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "track1_models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "model_id",
+          "model_name",
+          "provider_openness",
+          "akouo_apparatus",
+          "ALI",
+          "EAI",
+          "LGI",
+          "ba",
+          "auroc",
+          "s_disc",
+          "bs",
+          "s_prob",
+          "ece_10",
+          "s_rel",
+          "s_cal",
+          "oce",
+          "fa_bal",
+          "s_faith",
+          "s_listen",
+          "coverage",
+          "refusal_rate",
+          "order_flip_rate",
+          "failure_modes",
+          "strata_auroc"
+        ],
+        "properties": {
+          "model_id": { "type": "string", "minLength": 1 },
+          "provisional_grounding": { "type": ["boolean", "null"] },
+          "model_name": { "type": "string", "minLength": 1 },
+          "provider_openness": {
+            "type": "string",
+            "enum": [
+              "open_source_internal",
+              "open_weights_local",
+              "open_code_hosted",
+              "closed_api"
+            ]
+          },
+          "akouo_apparatus": { "type": ["string", "object"] },
+          "ALI": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "EAI": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "LGI": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "ba": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "auroc": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "s_disc": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "bs": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "s_prob": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "ece_10": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "s_rel": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "s_cal": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "oce": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "fa_bal": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "s_faith": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "s_listen": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "coverage": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "refusal_rate": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "order_flip_rate": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+          "failure_modes": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "faithful_hit",
+              "lucky_confabulation",
+              "self_contradiction",
+              "coherent_miss",
+              "hallucinated_miss",
+              "refusal_or_parse_fail"
+            ],
+            "properties": {
+              "faithful_hit": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "lucky_confabulation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "self_contradiction": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "coherent_miss": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "hallucinated_miss": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "refusal_or_parse_fail": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+            }
+          },
+          "strata_auroc": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": [
+              "low_exposure_public",
+              "public_bioacoustic_archive",
+              "freesound_public",
+              "unseen_private_owned"
+            ],
+            "properties": {
+              "low_exposure_public": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+              "public_bioacoustic_archive": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+              "freesound_public": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+              "unseen_private_owned": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 }
+            }
+          }
+        }
+      }
+    },
+    "track2_generators": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "generator_id",
+          "generator_name",
+          "provider_openness",
+          "cohort",
+          "n_clips",
+          "n_ratings",
+          "ASI",
+          "IND",
+          "EWF",
+          "fool_rate",
+          "auroc_human",
+          "d_prime",
+          "criterion_c",
+          "hyper_real_flag",
+          "ci95_asi",
+          "spatial_coherence_norm",
+          "ecological_plausibility_norm",
+          "krippendorff_alpha",
+          "elo_rating",
+          "delta_elo"
+        ],
+        "properties": {
+          "generator_id": { "type": "string", "minLength": 1 },
+          "generator_name": { "type": "string", "minLength": 1 },
+          "provider_openness": {
+            "type": "string",
+            "enum": [
+              "open_source_internal",
+              "open_weights_local",
+              "open_code_hosted",
+              "closed_api"
+            ]
+          },
+          "cohort": { "type": "string" },
+          "n_clips": { "type": "integer", "minimum": 0 },
+          "n_ratings": { "type": "integer", "minimum": 0 },
+          "ASI": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "IND": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "EWF": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+          "fool_rate": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "auroc_human": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "d_prime": { "type": "number" },
+          "criterion_c": { "type": "number" },
+          "hyper_real_flag": { "type": "boolean" },
+          "ci95_asi": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number" }
+          },
+          "spatial_coherence_norm": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "ecological_plausibility_norm": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "krippendorff_alpha": { "type": ["number", "null"] },
+          "elo_rating": { "type": ["number", "null"] },
+          "delta_elo": { "type": ["number", "null"] }
+        }
+      }
+    },
+    "coupled_gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "model_id",
+          "model_name",
+          "generator_id",
+          "generator_name",
+          "human_cohort",
+          "delta_d_prime_hm",
+          "delta_auroc_hm",
+          "item_spearman_rho",
+          "cue_jsd",
+          "expertise_gap_d_prime",
+          "self_recognition_delta"
+        ],
+        "properties": {
+          "model_id": { "type": "string", "minLength": 1 },
+          "model_name": { "type": "string", "minLength": 1 },
+          "generator_id": { "type": "string", "minLength": 1 },
+          "generator_name": { "type": "string", "minLength": 1 },
+          "human_cohort": { "type": "string" },
+          "delta_d_prime_hm": { "type": "number" },
+          "delta_auroc_hm": { "type": "number" },
+          "item_spearman_rho": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 },
+          "cue_jsd": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+          "expertise_gap_d_prime": { "type": ["number", "null"] },
+          "self_recognition_delta": { "type": ["number", "null"] }
+        }
+      }
+    }
+  }
+}

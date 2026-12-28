@@ -109,7 +109,7 @@ def scenario_bad_model_coverage(root: Path) -> None:
 SCENARIOS = [
     ("suite schema mismatch", scenario_suite_schema_mismatch, "Benchmark suite"),
     ("path hygiene", scenario_absolute_path, "storage_uri"),
-    ("report quality", scenario_bad_report, "empty heard"),
+    ("report quality", scenario_bad_report, "empty evidentiary and uncertainty buckets"),
     ("score variance", scenario_constant_score, "constant across benchmark"),
     ("model coverage", scenario_bad_model_coverage, "zero ML generations"),
 ]

@@ -8,13 +8,20 @@ is known — no ML model, no training data bias.
 This replaces Scaper for MVP since Scaper requires a sample library.
 """
 
+from __future__ import annotations
+
 import hashlib
-from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
 
 from .base import GenerationAdapter
+
+
+def _deterministic_seed(*parts: str) -> int:
+    digest = hashlib.sha256("::".join(parts).encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
 
 
 class SyntheticBaselineAdapter(GenerationAdapter):
@@ -24,15 +31,26 @@ class SyntheticBaselineAdapter(GenerationAdapter):
     model_version = "procedural-synth-v0.1.1"
     license_status = "MIT procedural generation / no external samples"
 
-    def __init__(self, storage_dir: str = "generations/audio", sample_rate: int = 44100):
-        self.storage_dir = Path(storage_dir)
+    def __init__(
+        self,
+        storage_dir: str = "generations/audio",
+        sample_rate: int = 44100,
+        provider_config: dict | None = None,
+        **kwargs: Any,
+    ):
+        super().__init__(storage_dir=storage_dir, provider_config=provider_config, **kwargs)
         self.sample_rate = sample_rate
 
     def generate(self, prompt_record: dict, generation_params: dict) -> dict:
         """Generate a synthetic baseline soundscape."""
         duration = generation_params.get("duration_seconds", prompt_record.get("duration_target", 30))
         variant = generation_params.get("variant", "A")
-        seed = generation_params.get("seed", hash(prompt_record["prompt_id"] + variant) % (2**31))
+        raw_seed = generation_params.get("seed")
+        seed = (
+            int(raw_seed)
+            if raw_seed is not None
+            else _deterministic_seed(str(prompt_record["prompt_id"]), str(variant), "synth_baseline")
+        )
 
         rng = np.random.RandomState(seed)
         sr = self.sample_rate

@@ -1,0 +1,228 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   Algophony Track 2 — Blind Acoustic Listening Laboratory
+   Warm Mineral Dark-Room Palette (default) + Warm Limestone Light Room
+   Zero visual clutter, zero acoustic-tell leaks, generous focus on listening.
+   ============================================================================ */
+
+:root,
+[data-theme="dark"] {
+  --lab-bg: #0d0e11;
+  --lab-bg-glow: radial-gradient(
+    ellipse 70% 45% at 50% 0%,
+    rgba(212, 155, 84, 0.065),
+    transparent 70%
+  );
+  --lab-surface: #14161b;
+  --lab-surface-raised: #1a1d24;
+  --lab-surface-hover: #21252e;
+  --lab-border: #2a2e38;
+  --lab-border-subtle: #1e2129;
+
+  --lab-ink: #edeae2;
+  --lab-ink-secondary: #aba89f;
+  --lab-ink-muted: #7f7d76;
+
+  --lab-accent: #d49b54;
+  --lab-accent-hover: #e5b472;
+  --lab-accent-soft: rgba(212, 155, 84, 0.13);
+  --lab-accent-border: rgba(212, 155, 84, 0.42);
+  --lab-accent-ink: #11100d;
+
+  --lab-real: #6ba583;
+  --lab-real-soft: rgba(107, 165, 131, 0.14);
+  --lab-real-border: rgba(107, 165, 131, 0.45);
+
+  --lab-synth: #d49b54;
+  --lab-synth-soft: rgba(212, 155, 84, 0.14);
+  --lab-synth-border: rgba(212, 155, 84, 0.45);
+
+  --lab-danger: #d87061;
+  --lab-danger-soft: rgba(216, 112, 97, 0.13);
+
+  --lab-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 12px 32px -12px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --lab-bg: #f6f4ef;
+  --lab-bg-glow: radial-gradient(
+    ellipse 70% 45% at 50% 0%,
+    rgba(154, 101, 35, 0.06),
+    transparent 70%
+  );
+  --lab-surface: #fcfbf8;
+  --lab-surface-raised: #f1eee7;
+  --lab-surface-hover: #e9e5dc;
+  --lab-border: #d7d2c6;
+  --lab-border-subtle: #e7e3da;
+
+  --lab-ink: #18181b;
+  --lab-ink-secondary: #4e4d48;
+  --lab-ink-muted: #737067;
+
+  --lab-accent: #9a6523;
+  --lab-accent-hover: #7c4f18;
+  --lab-accent-soft: rgba(154, 101, 35, 0.1);
+  --lab-accent-border: rgba(154, 101, 35, 0.38);
+  --lab-accent-ink: #fdfbf7;
+
+  --lab-real: #2d6b4d;
+  --lab-real-soft: rgba(45, 107, 77, 0.1);
+  --lab-real-border: rgba(45, 107, 77, 0.38);
+
+  --lab-synth: #9a6523;
+  --lab-synth-soft: rgba(154, 101, 35, 0.1);
+  --lab-synth-border: rgba(154, 101, 35, 0.38);
+
+  --lab-danger: #b44336;
+  --lab-danger-soft: rgba(180, 67, 54, 0.1);
+
+  --lab-shadow: 0 1px 3px rgba(24, 24, 27, 0.05), 0 10px 26px -10px rgba(24, 24, 27, 0.08);
+  color-scheme: light;
+}
+
+@theme {
+  --color-lab-bg: var(--lab-bg);
+  --color-lab-surface: var(--lab-surface);
+  --color-lab-surface-raised: var(--lab-surface-raised);
+  --color-lab-surface-hover: var(--lab-surface-hover);
+  --color-lab-border: var(--lab-border);
+  --color-lab-border-subtle: var(--lab-border-subtle);
+  --color-lab-ink: var(--lab-ink);
+  --color-lab-ink-secondary: var(--lab-ink-secondary);
+  --color-lab-ink-muted: var(--lab-ink-muted);
+  --color-lab-accent: var(--lab-accent);
+  --color-lab-accent-hover: var(--lab-accent-hover);
+  --color-lab-accent-soft: var(--lab-accent-soft);
+  --color-lab-accent-border: var(--lab-accent-border);
+  --color-lab-accent-ink: var(--lab-accent-ink);
+  --color-lab-real: var(--lab-real);
+  --color-lab-real-soft: var(--lab-real-soft);
+  --color-lab-real-border: var(--lab-real-border);
+  --color-lab-synth: var(--lab-synth);
+  --color-lab-synth-soft: var(--lab-synth-soft);
+  --color-lab-synth-border: var(--lab-synth-border);
+  --color-lab-danger: var(--lab-danger);
+  --color-lab-danger-soft: var(--lab-danger-soft);
+
+  --font-sans: var(--font-inter, "Inter"), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono, "JetBrains Mono"), ui-monospace, monospace;
+  --font-editorial: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  background-color: var(--lab-bg);
+  background-image: var(--lab-bg-glow);
+  background-attachment: fixed;
+  color: var(--lab-ink);
+  font-family: var(--font-sans);
+  min-height: 100vh;
+}
+
+.lab-card {
+  background: var(--lab-surface);
+  border: 1px solid var(--lab-border-subtle);
+  border-radius: 16px;
+  box-shadow: var(--lab-shadow);
+}
+
+.lab-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--lab-ink-muted);
+}
+
+.lab-editorial {
+  font-family: var(--font-editorial);
+  letter-spacing: -0.015em;
+}
+
+.lab-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--lab-ink-secondary);
+  background: var(--lab-surface-raised);
+  border: 1px solid var(--lab-border);
+  border-radius: 5px;
+}
+
+/* Tactile scrubber range input */
+input[type="range"].lab-scrubber {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--lab-border);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].lab-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--lab-accent);
+  border: 2px solid var(--lab-surface);
+  box-shadow: 0 0 0 1px var(--lab-accent-border);
+  transition: transform 0.12s ease;
+}
+
+input[type="range"].lab-scrubber::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+input[type="range"].lab-scrubber::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--lab-accent);
+  border: 2px solid var(--lab-surface);
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--lab-accent);
+  outline-offset: 2px;
+}
+
+@keyframes lab-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-lab-in {
+  animation: lab-fade-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

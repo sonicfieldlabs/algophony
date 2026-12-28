@@ -8,12 +8,9 @@ import crypto from "node:crypto";
 import { promisify } from "node:util";
 import { authorizeStudio } from "../../lib/studio-auth";
 import { tryAcquireStudioSlot, releaseStudioSlot } from "../../lib/concurrency";
+import { getDataRoot, resolveDataPath, resolveScriptPath } from "../../lib/data";
 
 const execFileAsync = promisify(execFile);
-
-const REPO_ROOT = path.resolve(process.cwd(), "../..");
-const UPLOADS_AUDIO = path.join(REPO_ROOT, "uploads", "audio");
-const SCRIPTS_DIR = path.join(REPO_ROOT, "scripts");
 
 const ALLOWED_EXT = new Set(["wav", "mp3", "flac", "aiff", "aif", "ogg"]);
 const ALLOWED_SOURCE_TYPES = new Set([
@@ -88,10 +85,12 @@ export async function POST(req: NextRequest) {
     const suffix = crypto.randomBytes(3).toString("hex").toUpperCase();
     const audioId = `UPL-${ts}-UPLOAD-${suffix}`;
 
-    if (!existsSync(UPLOADS_AUDIO)) {
-      await mkdir(UPLOADS_AUDIO, { recursive: true });
+    const dataRoot = getDataRoot();
+    const uploadsAudioDir = resolveDataPath("uploads", "audio");
+    if (!existsSync(uploadsAudioDir)) {
+      await mkdir(uploadsAudioDir, { recursive: true });
     }
-    const audioPath = path.join(UPLOADS_AUDIO, `${audioId}.${ext}`);
+    const audioPath = path.join(uploadsAudioDir, `${audioId}.${ext}`);
     const buffer = Buffer.from(await file.arrayBuffer());
     await writeFile(audioPath, buffer);
 
@@ -121,8 +120,8 @@ export async function POST(req: NextRequest) {
     try {
       await execFileAsync(
         "python3",
-        [path.join(SCRIPTS_DIR, "studio_generate.py"), "--analyze-upload", tmpIn, tmpOut],
-        { cwd: REPO_ROOT, timeout: 30_000 },
+        [resolveScriptPath("studio_generate.py"), "--analyze-upload", tmpIn, tmpOut],
+        { cwd: dataRoot, timeout: 30_000, env: { ...process.env, ALGOPHONY_DATA_ROOT: dataRoot } },
       );
     } catch (execErr) {
       console.error("[upload] analysis subprocess failed:", execErr);

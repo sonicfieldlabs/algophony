@@ -13,13 +13,20 @@ Each uses fundamentally different synthesis strategies, making the
 comparison methodologically meaningful even without ML models.
 """
 
+from __future__ import annotations
+
 import hashlib
-from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
 
 from .base import GenerationAdapter
+
+
+def _deterministic_seed(*parts: str) -> int:
+    digest = hashlib.sha256("::".join(parts).encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
 
 
 class SpectralFMAdapter(GenerationAdapter):
@@ -29,15 +36,26 @@ class SpectralFMAdapter(GenerationAdapter):
     model_version = "spectral-fm-v0.1.1"
     license_status = "MIT procedural generation / no external samples"
 
-    def __init__(self, storage_dir: str = "generations/audio", sample_rate: int = 44100):
-        self.storage_dir = Path(storage_dir)
+    def __init__(
+        self,
+        storage_dir: str = "generations/audio",
+        sample_rate: int = 44100,
+        provider_config: dict | None = None,
+        **kwargs: Any,
+    ):
+        super().__init__(storage_dir=storage_dir, provider_config=provider_config, **kwargs)
         self.sample_rate = sample_rate
 
     def generate(self, prompt_record: dict, generation_params: dict) -> dict:
         """Generate using FM synthesis and granular techniques."""
         duration = generation_params.get("duration_seconds", prompt_record.get("duration_target", 30))
         variant = generation_params.get("variant", "A")
-        seed = generation_params.get("seed", hash(prompt_record["prompt_id"] + variant + "fm") % (2**31))
+        raw_seed = generation_params.get("seed")
+        seed = (
+            int(raw_seed)
+            if raw_seed is not None
+            else _deterministic_seed(str(prompt_record["prompt_id"]), str(variant), "spectral_fm")
+        )
 
         rng = np.random.RandomState(seed)
         sr = self.sample_rate
@@ -56,8 +74,7 @@ class SpectralFMAdapter(GenerationAdapter):
             # Complex organic FM texture
             carrier_freq = rng.uniform(100, 300)
             mod_depth = rng.uniform(50, 300)
-            fm = np.sin(2 * np.pi * (carrier_freq + mod_depth * np.sin(2 * np.pi * mod_freq * t)) * t / sr * 2 * np.pi)
-            # Avoid the cumulative phase issue — use instantaneous frequency
+            # Use cumulative instantaneous phase to avoid phase drift
             phase = np.cumsum(2 * np.pi * (carrier_freq + mod_depth * np.sin(2 * np.pi * mod_freq * t)) / sr)
             fm = np.sin(phase) * 0.15
             # Second FM layer

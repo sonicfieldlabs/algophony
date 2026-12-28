@@ -56,19 +56,35 @@ class StableAudio25FalAdapter(GenerationAdapter):
         response_url = data.get("response_url")
         result = data
         if status_url or response_url:
+            poll_interval = float(generation_params.get("poll_interval_seconds", 2.0))
             deadline = time.time() + float(generation_params.get("timeout_seconds", 600))
             while time.time() < deadline:
-                poll_url = response_url or status_url
+                poll_url = status_url or response_url
                 poll = requests.get(poll_url, headers={"Authorization": f"Key {self.api_key}"}, timeout=120)
                 if poll.status_code >= 400:
                     raise GenerationError("api_error", f"fal poll HTTP {poll.status_code}: {poll.text[:300]}")
                 result = poll.json()
                 status = str(result.get("status", "")).upper()
-                if response_url or status in ("COMPLETED", "SUCCEEDED"):
+                if status in ("COMPLETED", "SUCCEEDED"):
+                    if response_url and poll_url != response_url:
+                        final = requests.get(
+                            response_url,
+                            headers={"Authorization": f"Key {self.api_key}"},
+                            timeout=120,
+                        )
+                        if final.status_code >= 400:
+                            raise GenerationError(
+                                "api_error",
+                                f"fal response fetch HTTP {final.status_code}: {final.text[:300]}",
+                            )
+                        result = final.json()
                     break
-                if status in ("FAILED", "ERROR"):
+                if status in ("FAILED", "ERROR", "CANCELED", "CANCELLED"):
                     raise GenerationError("api_error", f"fal generation failed: {result}")
-                time.sleep(2)
+                if not status and (result.get("audio") or result.get("audio_url") or result.get("output")):
+                    break
+                if poll_interval > 0:
+                    time.sleep(poll_interval)
             else:
                 raise GenerationError("timeout", "fal generation timed out.")
 

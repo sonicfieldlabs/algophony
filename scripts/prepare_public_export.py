@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import os
 import re
 import shutil
 import subprocess
@@ -23,8 +24,11 @@ INCLUDE_ROOTS = [
     "apps",
     "atlas/taxonomies",
     "docs",
+    "notebooks",
+    "packages",
     "schemas",
     "scripts",
+    "spaces",
     "studio",
     "workers",
 ]
@@ -39,6 +43,9 @@ INCLUDE_FILES = [
     "requirements-cloud.txt",
     "requirements-local-audio.txt",
     "requirements-local-macos-mlx.txt",
+    "benchmark/DATASET_CARD.md",
+    "benchmark/exports/algophony-test-leaderboard.json",
+    "benchmark/exports/algophony-test-leaderboard.preview.json",
     "benchmark/exports/provider-status.json",
 ]
 
@@ -56,7 +63,11 @@ EXCLUDE_PATTERNS = [
     "**/node_modules/**",
     "**/dist/**",
     "**/build/**",
+    "**/*.egg-info/**",
     "**/*.log",
+    ".algophony/**",
+    "apps/blind-listen/.blind-listen-data/**",
+    "apps/blind-listen/.demo-bundle/**",
     "apps/web/.algophony-bench/**",
     "studio/.algophony-studio/**",
     "studio/ref/**",
@@ -103,39 +114,58 @@ README_TEXT = {
 }
 
 PRIVATE_PATH_PATTERNS = [
-    "/" + "Users" + "/",
-    "/" + "home" + "/",
-    "C:" + "\\Users\\",
+    re.compile(re.escape("/" + "Users" + "/") + r"\w+/"),
+    re.compile(re.escape("/" + "home" + "/") + r"\w+/"),
+    re.compile(re.escape("C:" + "\\Users\\") + r"\w+\\"),
 ]
 
 
-def rel(path: Path, root: Path) -> str:
-    return path.relative_to(root).as_posix()
+def runtime_artifact(rel_path: str) -> bool:
+    """Deny private runtime data even when accidentally committed or in a source archive."""
+    parts = rel_path.replace("\\", "/").casefold().split("/")
+    name = parts[-1]
+    return (
+        any(p in {".data", ".algophony", ".algophony-studio", ".blind-listen-data", "sealed", ".sealed", "test_hidden"}
+            for p in parts)
+        or (name.startswith(".env") and name != ".env.example")
+        or fnmatch.fnmatch(name, "*.env*.local*")
+        or ".jsonl" in name
+        or name.startswith(("key_eval", "key_test", "answer_key", "answer-key", "sealed_key", "sealed-key",
+                            "shortcut_audit_report."))
+        or name.endswith((".key", ".pem", ".enc"))
+    )
 
 
 def excluded(rel_path: str) -> bool:
-    return any(fnmatch.fnmatch(rel_path, pattern) for pattern in EXCLUDE_PATTERNS)
+    return runtime_artifact(rel_path) or any(fnmatch.fnmatch(rel_path, pattern) for pattern in EXCLUDE_PATTERNS)
 
 
-def copy_path(src: Path, dst: Path, root: Path, dry_run: bool, copied: list[str]) -> None:
-    if src.is_dir():
-        for child in sorted(src.rglob("*")):
-            if child.is_dir():
-                continue
-            copy_path(child, dst, root, dry_run, copied)
-        return
+def export_paths(root: Path) -> list[str]:
+    """Use the index as the allowlist. Archives may reuse a prior export inventory."""
+    root = root.resolve()
+    if (root / ".git").exists():
+        result = subprocess.run(
+            ["git", "ls-files", "--cached", "-z", "--", *INCLUDE_ROOTS, *INCLUDE_FILES],
+            cwd=root, capture_output=True, check=True,
+        )
+        names = {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+    else:
+        inventory = root / ".algophony-export-files"
+        if not inventory.is_file() or inventory.is_symlink():
+            raise ValueError("No Git index or export inventory. Refusing to sweep untracked files.")
+        names = set(inventory.read_text(encoding="utf-8").splitlines())
 
-    rel_path = rel(src, root)
-    if excluded(rel_path):
-        return
-    if not src.exists():
-        return
-    copied.append(rel_path)
-    if dry_run:
-        return
-    target = dst / rel_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, target)
+    paths = []
+    for name in sorted(names):
+        if name not in INCLUDE_FILES and not any(name.startswith(folder + "/") for folder in INCLUDE_ROOTS):
+            continue
+        src = root / name
+        if excluded(name) or ".." in Path(name).parts or len(name.splitlines()) != 1 or not name.isprintable():
+            continue
+        if not src.is_file() or src.resolve() != src:
+            continue
+        paths.append(name)
+    return paths
 
 
 def sanitize_text_files(out_dir: Path, dry_run: bool) -> list[str]:
@@ -149,7 +179,8 @@ def sanitize_text_files(out_dir: Path, dry_run: bool) -> list[str]:
         except Exception:
             continue
         updated = text
-        updated = re.sub(r"/U[s]ers/[^/\s]+/", "$HOME/", updated)
+        # A regex alternation between home-directory prefixes is not a username.
+        updated = re.sub(r"/U[s]ers/(?!\|/)[^/\s]+/", "$HOME/", updated)
         if updated != text:
             changed.append(path.relative_to(out_dir).as_posix())
             if not dry_run:
@@ -165,7 +196,7 @@ def validate_no_private_paths(out_dir: Path) -> list[str]:
             continue
         text = path.read_text(errors="ignore")
         for pattern in PRIVATE_PATH_PATTERNS:
-            if pattern in text:
+            if pattern.search(text):
                 errors.append(path.relative_to(out_dir).as_posix())
                 break
     return errors
@@ -207,7 +238,12 @@ def main() -> int:
     root = Path(__file__).resolve().parent.parent
     out_dir = Path(args.out).resolve() if args.out else root.parent / "algophony-public-release"
 
-    copied: list[str] = []
+    if out_dir == root or out_dir in root.parents:
+        parser.error("Output directory cannot contain the source tree.")
+    try:
+        copied = export_paths(root)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
     if not args.dry_run:
         if out_dir.exists():
             if not args.force:
@@ -215,11 +251,6 @@ def main() -> int:
                 return 2
             shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True)
-
-    for rel_root in INCLUDE_ROOTS:
-        copy_path(root / rel_root, out_dir, root, args.dry_run, copied)
-    for rel_file in INCLUDE_FILES:
-        copy_path(root / rel_file, out_dir, root, args.dry_run, copied)
 
     if args.dry_run:
         print(f"Would export {len(copied)} files to {out_dir}")
@@ -229,6 +260,11 @@ def main() -> int:
             print(f"  ... {len(copied) - 200} more")
         return 0
 
+    for name in copied:
+        target = out_dir / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, target)
+    (out_dir / ".algophony-export-files").write_text("\n".join(copied) + "\n", encoding="utf-8")
     write_public_markers(out_dir, args.dry_run)
     changed = sanitize_text_files(out_dir, args.dry_run)
     private_path_errors = validate_no_private_paths(out_dir)

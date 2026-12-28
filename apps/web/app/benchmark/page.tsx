@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { getSuite, getReports, getGenerations } from "../lib/data";
 
 export default function BenchmarkPage() {
@@ -33,6 +34,10 @@ export default function BenchmarkPage() {
       )}
       <div className="notice-card">
         This suite is currently labeled as a procedural pilot. It should not be presented as an ML model leaderboard until ML generations are added.
+        For the dual-track Acousmatic Turing Test protocol (Audio LLMs vs. blind humans on matched real &amp; synthetic soundscapes), open the{" "}
+        <Link href="/algophony-test" style={{ textDecoration: "underline", fontWeight: 600 }}>
+          Algophony Test Observatory
+        </Link>.
       </div>
       <div className="compare-grid">
         <div className="detail-section">

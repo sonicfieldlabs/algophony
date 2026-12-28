@@ -25,6 +25,8 @@ load_project_env()
 DEFAULT_PROVIDER_CHAIN = (
     "el_sfx,"
     "stable_audio_3_stability_api,"
+    "stable_audio_3_mlx,"
+    "stable_audio_3_local,"
     "stable_audio_25_stability_api,"
     "stable_audio_25_fal,"
     "stable_audio_25_replicate,"
@@ -184,6 +186,36 @@ PROVIDER_REGISTRY: dict[str, ProviderSpec] = {
         max_duration_seconds=360,
         supports_seed=True,
     ),
+    "stable_audio_3_local": ProviderSpec(
+        provider_id="stable_audio_3_local",
+        name="Stable Audio 3 Local",
+        type="ml_model",
+        runtime="local",
+        module="workers.adapters.stable_audio_3_local",
+        class_name="StableAudio3LocalAdapter",
+        version="stabilityai/stable-audio-3-medium",
+        license_status="Stable Audio 3 open-weights output - Stability AI Community License; verify upstream terms",
+        install_hint="Install stable-audio-3 + torch + torchaudio (CUDA) or set ALGOPHONY_SA3_MLX_BIN for Apple Silicon MLX.",
+        optional_dependencies=["stable_audio_3", "torch", "torchaudio"],
+        max_duration_seconds=380,
+        supports_seed=True,
+        default_parameters={"steps": 8, "cfg_scale": 1.0, "mode": "text_to_audio"},
+    ),
+    "stable_audio_3_mlx": ProviderSpec(
+        provider_id="stable_audio_3_mlx",
+        name="Stable Audio 3 MLX",
+        type="ml_model",
+        runtime="local",
+        module="workers.adapters.stable_audio_3_local",
+        class_name="StableAudio3MLXAdapter",
+        version="stabilityai/stable-audio-3-medium",
+        license_status="Stable Audio 3 open-weights MLX output - Stability AI Community License; verify upstream terms",
+        install_hint="Install Stability-AI/stable-audio-3 optimized/mlx on macOS arm64 and set ALGOPHONY_SA3_MLX_BIN.",
+        env_requirements=["ALGOPHONY_SA3_MLX_BIN"],
+        max_duration_seconds=380,
+        supports_seed=True,
+        default_parameters={"steps": 8, "cfg_scale": 1.0, "mode": "text_to_audio"},
+    ),
     "stable_audio_25_fal": ProviderSpec(
         provider_id="stable_audio_25_fal",
         name="Stable Audio 2.5 fal",
@@ -308,6 +340,10 @@ ALIASES = {
     "stable_audio_3": "stable_audio_3_stability_api",
     "stable_audio_30": "stable_audio_3_stability_api",
     "stable_audio_3_api": "stable_audio_3_stability_api",
+    "sa3_local": "stable_audio_3_local",
+    "sa3_mlx": "stable_audio_3_mlx",
+    "stable_audio_3_medium": "stable_audio_3_local",
+    "stable_audio_3_small_sfx": "stable_audio_3_local",
     "stable_25_fal": "stable_audio_25_fal",
     "stable_25_replicate": "stable_audio_25_replicate",
     "tango_flux": "tangoflux_local",
@@ -418,6 +454,21 @@ def provider_status(provider_id: str) -> dict[str, Any]:
         if missing_paths:
             record["status"] = "configured_missing_key"
             record["status_reason"] = f"Missing existing path(s): {', '.join(missing_paths)}"
+            return record
+
+    if key == "stable_audio_3_mlx":
+        if platform.system() != "Darwin" or platform.machine() != "arm64":
+            record["status"] = "not_installed"
+            record["status_reason"] = "Stable Audio 3 MLX provider requires macOS arm64."
+            return record
+        if not _path_env_exists("ALGOPHONY_SA3_MLX_BIN"):
+            record["status"] = "configured_missing_key"
+            record["status_reason"] = "Missing existing path: ALGOPHONY_SA3_MLX_BIN"
+            return record
+        return record
+
+    if key == "stable_audio_3_local":
+        if _path_env_exists("ALGOPHONY_SA3_MLX_BIN"):
             return record
 
     if spec.runtime == "local":

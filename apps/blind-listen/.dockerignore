@@ -1,0 +1,9 @@
+node_modules
+.next
+.demo-bundle
+.data
+.env
+.env.local
+coverage
+.DS_Store
+*.log

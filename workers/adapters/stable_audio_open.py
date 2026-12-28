@@ -65,19 +65,27 @@ class StableAudioOpenAdapter(GenerationAdapter):
         audio_id = self.build_audio_id(prompt_record["prompt_id"], variant)
         sample_rate = int(model_config.get("sample_rate", 44100))
         sample_size = int(sample_rate * duration)
+        seed = generation_params.get("seed")
+        if seed is not None:
+            seed = int(seed)
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
         conditioning = [{"prompt": prompt_text, "seconds_start": 0, "seconds_total": duration}]
+        gen_kwargs = {
+            "steps": int(generation_params.get("steps", 100)),
+            "cfg_scale": float(generation_params.get("cfg_scale", 7)),
+            "conditioning": conditioning,
+            "sample_size": sample_size,
+            "sigma_min": float(generation_params.get("sigma_min", 0.3)),
+            "sigma_max": float(generation_params.get("sigma_max", 500)),
+            "device": self.device,
+        }
+        if seed is not None:
+            gen_kwargs["seed"] = seed
         try:
             with torch.no_grad():
-                audio = generate_diffusion_cond(
-                    model,
-                    steps=int(generation_params.get("steps", 100)),
-                    cfg_scale=float(generation_params.get("cfg_scale", 7)),
-                    conditioning=conditioning,
-                    sample_size=sample_size,
-                    sigma_min=float(generation_params.get("sigma_min", 0.3)),
-                    sigma_max=float(generation_params.get("sigma_max", 500)),
-                    device=self.device,
-                )
+                audio = generate_diffusion_cond(model, **gen_kwargs)
         except RuntimeError as e:
             raise GenerationError("resource_error", f"Stable Audio Open generation failed: {e}") from e
         except Exception as e:
@@ -91,8 +99,14 @@ class StableAudioOpenAdapter(GenerationAdapter):
             variant=variant,
             duration=duration,
             storage_uri=self.relative_storage_uri(audio_id, "wav"),
-            parameters={"model_id": self.model_id, "duration_seconds": duration, "sample_rate": sample_rate, "device": self.device},
-            seed=generation_params.get("seed"),
+            parameters={
+                "model_id": self.model_id,
+                "duration_seconds": duration,
+                "sample_rate": sample_rate,
+                "device": self.device,
+                "seed": seed,
+            },
+            seed=seed,
             sha256=sha256,
             file_format="wav",
         )

@@ -149,12 +149,17 @@ const CLAIM_COLORS: Record<string, string> = {
 
 /* ---------- component ---------- */
 
-export default function PlaygroundPage({ playgroundToken = "" }: { playgroundToken?: string }) {
+export default function PlaygroundPage({ tokenRequired = false }: { tokenRequired?: boolean }) {
+  /* operator session token (kept strictly in browser memory, never SSR-serialized) */
+  const [operatorToken, setOperatorToken] = useState("");
+  const [showTokenInput, setShowTokenInput] = useState(tokenRequired);
+
   const authHeaders = useCallback(
     (extra?: Record<string, string>): Record<string, string> => {
-      return { ...(playgroundToken ? { "x-playground-token": playgroundToken } : {}), ...(extra || {}) };
+      const trimmed = operatorToken.trim();
+      return { ...(trimmed ? { "x-playground-token": trimmed } : {}), ...(extra || {}) };
     },
-    [playgroundToken],
+    [operatorToken],
   );
 
   /* state — mode */
@@ -271,8 +276,13 @@ export default function PlaygroundPage({ playgroundToken = "" }: { playgroundTok
 
       const data = await resp.json();
 
-      if (!data.ok) {
-        setError(data.error || "Generation failed.");
+      if (!resp.ok || !data.ok) {
+        if (resp.status === 401) {
+          setShowTokenInput(true);
+          setError("Unauthorized: enter your operator ALGOPHONY_PLAYGROUND_TOKEN above and retry.");
+        } else {
+          setError(data.error || "Generation failed.");
+        }
         setGenerating(false);
         return;
       }
@@ -284,7 +294,7 @@ export default function PlaygroundPage({ playgroundToken = "" }: { playgroundTok
     } finally {
       setGenerating(false);
     }
-  }, [promptText, category, providerId, duration, loop, seed, intendedSources, forbiddenSources]);
+  }, [authHeaders, promptText, category, providerId, duration, loop, seed, intendedSources, forbiddenSources]);
 
   /* upload handler */
   const handleUpload = useCallback(async () => {
@@ -307,8 +317,13 @@ export default function PlaygroundPage({ playgroundToken = "" }: { playgroundTok
       const resp = await fetch("/api/upload", { method: "POST", body: formData, headers: authHeaders() });
       const data = await resp.json();
 
-      if (data.error) {
-        setError(data.error);
+      if (!resp.ok || data.error) {
+        if (resp.status === 401) {
+          setShowTokenInput(true);
+          setError("Unauthorized: enter your operator ALGOPHONY_PLAYGROUND_TOKEN above and retry.");
+        } else {
+          setError(data.error || "Upload failed.");
+        }
       } else {
         setUploadResult(data);
         setStep(2); // jump to listen step in listen mode
@@ -359,6 +374,45 @@ export default function PlaygroundPage({ playgroundToken = "" }: { playgroundTok
           Interactive generation & listening workbench
         </p>
       </div>
+
+      {/* operator session auth (token never embedded in SSR HTML) */}
+      {(tokenRequired || showTokenInput) && (
+        <div className="pg-panel" style={{ padding: "16px 20px", marginBottom: 20 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 8 }}>
+            <span className="pg-label" style={{ marginBottom: 0 }}>
+              Operator Session Token {tokenRequired ? "(Required)" : "(Optional)"}
+            </span>
+            <span className="badge" style={{ background: operatorToken.trim().length >= 32 ? "rgba(18,183,106,0.12)" : "rgba(247,144,9,0.12)", color: operatorToken.trim().length >= 32 ? "var(--green)" : "var(--amber)" }}>
+              {operatorToken.trim().length >= 32 ? "Session token active" : "Token not set"}
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <input
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              className="pg-input"
+              style={{ flex: "1 1 320px", fontFamily: "var(--font-mono)", fontSize: 13 }}
+              value={operatorToken}
+              onChange={(e) => setOperatorToken(e.target.value)}
+              placeholder="Paste ALGOPHONY_PLAYGROUND_TOKEN (kept in memory only; sent via x-playground-token)"
+              aria-label="Operator Playground Token"
+            />
+            {operatorToken && (
+              <button
+                type="button"
+                className="pg-btn pg-btn-ghost"
+                onClick={() => setOperatorToken("")}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <span className="pg-hint">
+            Stored strictly in browser session state and transmitted as an <code>x-playground-token</code> header on generation and upload requests. Never embedded in SSR HTML.
+          </span>
+        </div>
+      )}
 
       {/* mode toggle */}
       <div className="pg-mode-toggle">

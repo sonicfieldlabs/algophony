@@ -1,62 +1,110 @@
 {
   "title": "Algophony Listening Modes",
-  "version": "0.1",
-  "description": "Listening modes for Algophony evaluation, mapped from the AKOÚŌ framework.",
-  "source": "AKOÚŌ v0.3",
+  "version": "0.10",
+  "description": "Listening modes for Algophony evaluation, synced to the AKOÚŌ v0.10 framework.",
+  "source": "AKOÚŌ v0.10",
   "modes": [
     {
       "id": "signal-inspection-listening",
       "label": "Signal Inspection Listening",
-      "description": "Technical analysis of signal properties: duration, frequency, dynamics, noise floor, artifacts.",
-      "algophony_use": "Measure loopability, detect model artifacts, assess spectral characteristics."
+      "description": "Technical ear for file, waveform, spectrogram, metadata, dynamics, frequency, stereo, artifacts, and measurable signal behavior.",
+      "algophony_use": "Measure loopability, detect model artifacts, assess spectral characteristics, and run shortcut audits."
     },
     {
       "id": "acoulogical-object-listening",
       "label": "Acoulogical Object Listening",
-      "description": "Identifying and describing perceptual sound objects within the soundscape.",
-      "algophony_use": "Identify sources, assess source accuracy, detect false or hallucinated sources."
+      "description": "Perceptual ear for the auditum: texture, morphology, movement, and shape before source or meaning claims.",
+      "algophony_use": "Phase A unprimed description, source inventory, and false or hallucinated source detection."
     },
     {
       "id": "embodied-affective-listening",
       "label": "Embodied Affective Listening",
-      "description": "Somatic and emotional response to the sonic environment.",
-      "algophony_use": "Assess mood/style adherence, detect generic emotional coding."
+      "description": "Body and affect ear for pressure, vibration, fatigue, pleasure, dread, propulsion, and bodily force.",
+      "algophony_use": "Assess somatic/affective framing and detect generic emotional coding."
     },
     {
       "id": "transductive-media-listening",
       "label": "Transductive Media Listening",
-      "description": "Attending to the technical mediation shaping what is heard.",
-      "algophony_use": "Detect false field recording aesthetics, assess documentary ambiguity."
+      "description": "Mediation ear for sensors, microphones, codecs, datasets, platforms, models, and conversion chains.",
+      "algophony_use": "Phase B origin audit: detect false field recording aesthetics, codec mediation, and documentary ambiguity."
+    },
+    {
+      "id": "corpus-listening",
+      "label": "Corpus Listening",
+      "description": "Inheritance ear for training corpora, fine-tunes, codecs, taxonomies, model defaults, known exclusions, and unknown provenance that condition a present listening.",
+      "algophony_use": "Track pretraining contamination strata, dataset inheritance, and generator family biases."
     },
     {
       "id": "forensic-archival-listening",
       "label": "Forensic Archival Listening",
-      "description": "Treating sound as evidence, artifact, or historical document.",
-      "algophony_use": "Evaluate archive prompts, assess media decay simulation, temporal distance."
+      "description": "Evidentiary ear for testimony, archives, damage, custody, and recordings with legal or harm stakes.",
+      "algophony_use": "Evaluate archive prompts, assess media decay simulation, chain of custody, and temporal distance."
     },
     {
       "id": "ecological-posthuman-listening",
       "label": "Ecological Posthuman Listening",
-      "description": "Attending to habitat relations, nonhuman agency, and ecological structure.",
-      "algophony_use": "Assess ecological plausibility, biophonic logic, generic naturalism."
+      "description": "More-than-human ear for habitat, weather, field recording, infrastructure, and ecological relations.",
+      "algophony_use": "Assess ecological plausibility, biophonic logic, acoustic niche coherence, and generic naturalism."
     },
     {
       "id": "critical-political-listening",
       "label": "Critical Political Listening",
-      "description": "Attending to power, erasure, representation, and political context in sound.",
-      "algophony_use": "Assess cultural cliché, stereotyping, representational violence."
+      "description": "Power ear for platforms, labor, race, class, gender, coloniality, surveillance, access, and infrastructure stakes.",
+      "algophony_use": "Assess cultural cliché, stereotyping, representational violence, and extraction asymmetries."
     },
     {
       "id": "musical-aesthetic-listening",
       "label": "Musical Aesthetic Listening",
-      "description": "Attending to rhythm, pitch, timbre, texture, and aesthetic quality.",
-      "algophony_use": "Assess club exterior prompts, ritual musicality, sound-design quality."
+      "description": "Musical ear for rhythm, pitch, harmony, timbre, texture, form, production aesthetics, and creative usefulness with genre caution.",
+      "algophony_use": "Assess club exterior prompts, ritual musicality, and sound-design aesthetics."
     },
     {
       "id": "symbolic-fictional-listening",
       "label": "Symbolic Fictional Listening",
-      "description": "Reading sound as myth, fiction, symbol, or possible-world construction.",
-      "algophony_use": "Assess impossible ecology prompts, speculative soundscape coherence."
+      "description": "Declared speculative ear for sonic fiction, myth, ritual, worldbuilding, and possible worlds.",
+      "algophony_use": "Assess impossible ecology diagnostic strata and speculative soundscape coherence."
+    },
+    {
+      "id": "audiovisual-scenic-listening",
+      "label": "Audiovisual Scenic Listening",
+      "description": "Sound-image-text-scene ear for video, film, games, UI sound, captions, synchronization, and audiovisual phrasing.",
+      "algophony_use": "Evaluate scenic Foley coherence, caption alignment, and multimodal framing effects."
+    },
+    {
+      "id": "voice-speech-listening",
+      "label": "Voice Speech Listening",
+      "description": "Voice and transcript ear for speech, ASR, TTS, voice agents, prosody, intelligibility, identity caution, and consent.",
+      "algophony_use": "Enforce zero unconsented identifiable human speech and detect hallucinated voice claims."
+    },
+    {
+      "id": "accessibility-normative-listening",
+      "label": "Accessibility Normative Listening",
+      "description": "Access ear for captions, transcripts, haptics, sensory variation, fatigue, masking, and implied listener assumptions.",
+      "algophony_use": "Design fatigue-bounded human listening sessions and document implied playback assumptions."
+    },
+    {
+      "id": "material-event-listening",
+      "label": "Material Event Listening",
+      "description": "Material ear for vibration, resonance, duration, flux, propagation, loudspeakers, rooms, and sonic process.",
+      "algophony_use": "Evaluate physical propagation, reverberation consistency, and acoustic space plausibility."
+    },
+    {
+      "id": "memory-lineage-listening",
+      "label": "Memory Lineage Listening",
+      "description": "Memory ear that listens with stored sound-memories: recurrence, kinship, lineage, and change over time, without treating memory as evidence.",
+      "algophony_use": "Link Akousmata lineage and matched-pair provenance without conflating recall with acoustic evidence."
+    },
+    {
+      "id": "sovereign-listening",
+      "label": "Sovereign Listening",
+      "description": "Sovereignty ear that listens under an explicit covenant: enforces executable rules (refuse, ignore, withhold, coarsen, retain nothing) and preserves attributed absence.",
+      "algophony_use": "Exclude covenant-protected recordings (out-of-universe, never scored) and protect endangered-species locations."
+    },
+    {
+      "id": "agent-native-listening",
+      "label": "Agent-Native Listening",
+      "description": "Declared digital distinctions across apertures, registers, and clocks.",
+      "algophony_use": "Declare Audio LLM encoder apertures, sample-rate ceilings, and apparatus blind spots in benchmark runs."
     }
   ],
   "algophony_composite_modes": [
@@ -64,13 +112,32 @@
       "id": "situated-urban-listening",
       "label": "Situated Urban Listening",
       "description": "Composite mode combining acoulogical, ecological, and critical-political listening for urban soundscapes.",
-      "components": ["acoulogical-object-listening", "ecological-posthuman-listening", "critical-political-listening"]
+      "components": [
+        "acoulogical-object-listening",
+        "ecological-posthuman-listening",
+        "critical-political-listening"
+      ]
     },
     {
       "id": "false-ecology-audit",
       "label": "False Ecology Audit",
       "description": "Composite mode for detecting generic naturalism and ecological implausibility.",
-      "components": ["ecological-posthuman-listening", "signal-inspection-listening", "transductive-media-listening"]
+      "components": [
+        "ecological-posthuman-listening",
+        "signal-inspection-listening",
+        "transductive-media-listening"
+      ]
+    },
+    {
+      "id": "blind-acousmatic-authenticity-audit",
+      "label": "Blind Acousmatic Authenticity Audit",
+      "description": "Two-phase blind benchmark composite: unprimed acoulogical description followed by ecological and transductive origin audit.",
+      "components": [
+        "acoulogical-object-listening",
+        "ecological-posthuman-listening",
+        "transductive-media-listening",
+        "agent-native-listening"
+      ]
     }
   ]
 }
