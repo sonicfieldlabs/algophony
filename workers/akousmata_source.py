@@ -331,6 +331,12 @@ def ancestry(akousma_id: str, *, store=None) -> list[str]:
             store.close()
 
 
+def _evaluation_json(payload: dict[str, Any]) -> str:
+    # Python equality conflates true with 1 and false with 0, including
+    # inside lists and objects. Compare the serialized JSON values instead.
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[str, Any]:
     """Append evaluation results as a non-destructive ``evaluation`` overlay
     surfaced under ``effective_record()["extensions"]["algophony.eval"]``.
@@ -352,10 +358,10 @@ def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[
             raise KeyError(f"akousma not found: {akousma_id}")
         previous = (current.get("extensions") or {}).get("algophony.eval")
         values = {k: v for k, v in payload.items() if k != "evaluated_at"}
-        if isinstance(previous, dict) and "evaluated_at" in previous and (
-            {k: v for k, v in previous.items() if k != "evaluated_at"} == values
-        ):
-            return current
+        if isinstance(previous, dict) and "evaluated_at" in previous:
+            prior_values = {k: v for k, v in previous.items() if k != "evaluated_at"}
+            if _evaluation_json(prior_values) == _evaluation_json(values):
+                return current
         stamped = {
             **values,
             "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

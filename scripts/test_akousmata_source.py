@@ -8,6 +8,7 @@ without the earworm checkout); in the Sonic Field monorepo layout the sibling
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sys
 import tempfile
@@ -226,6 +227,58 @@ class AkousmataSourceTests(unittest.TestCase):
         self.store.append_overlay(cid, kind="annotation", payload={"akousmata_curation": {"tags_set": ["changed"]}})
         found = akousmata_source.load_akousmata(tag="changed", limit=1, store=self.store)
         self.assertEqual([r["akousma_id"] for r in found], [cid])
+
+    def test_evaluation_retries_preserve_nested_json_types(self):
+        rid = self.child["akousma_id"]
+        initial = self.store.record_sha256(rid)
+        for count, value in enumerate((True, 1, False, 0), start=1):
+            akousmata_source.write_eval(rid, {"score": [{"result": value}], "suite": "x"}, store=self.store)
+            result = akousmata_source.write_eval(
+                rid, {"suite": "x", "score": [{"result": value}]}, store=self.store,
+            )
+            stored = result["extensions"]["algophony.eval"]["score"][0]["result"]
+            self.assertIs(type(stored), type(value))
+            self.assertEqual(stored, value)
+            self.assertEqual(len(self.store.list_overlays(rid, kind="evaluation")), count)
+        self.assertEqual(self.store.record_sha256(rid), initial)
+
+    @unittest.skipUnless(HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_export_checks_current_release_for_the_requested_audience(self):
+        root = Path(self.tmp.name)
+        audio = b"retained clip"
+        digest = hashlib.sha256(audio).hexdigest()
+        rec = akousma.new_akousma(
+            audio={"asset_id": "clip", "uri": self.store.put_audio(audio), "content_hash": "sha256:" + digest},
+            originating_app="oida",
+        )
+        rec["created_at"] = "2020-01-01T00:00:00Z"
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        opts = {
+            "store": self.store, "target_projection": "redacted", "include_audio": True,
+            "media_release_audience": "research", "media_release_authority": "steward",
+        }
+        sent = akousmata_source.export_eval_auditum(rid, **opts)
+        grant = root / "grant.auditum"
+        grant.write_bytes(sent)
+        bundle = root / "unpacked"
+        auditum.unpack(grant, bundle)
+        summary = import_auditum(self.store, sent)["summary"]
+        self.assertEqual(summary["media"][0]["status"], "embedded")
+        auditum.append_layer(bundle, {
+            "kind": "governance", "subtype": "media_release", "authority": "steward",
+            "media_releases": [{
+                "genesis_id": summary["genesis_id"], "media_sha256": digest, "audience": "research",
+                "authorized_by": "steward", "basis": "withdrawn", "revoked": True,
+            }],
+        }, created_at="2020-01-02T00:00:00Z")
+        withdrawal = auditum.pack(bundle, root / "withdrawal.auditum").read_bytes()
+        import_auditum(self.store, withdrawal)
+        with self.assertRaisesRegex(ValueError, "revoked"):
+            akousmata_source.export_eval_auditum(rid, **opts)
+        self.assertTrue(akousmata_source.export_eval_auditum(
+            rid, **{**opts, "media_release_audience": "another-recipient"},
+        ))
 
     def test_relation_targets_and_effective_removal(self):
         cid, pid = self.child["akousma_id"], self.parent["akousma_id"]
