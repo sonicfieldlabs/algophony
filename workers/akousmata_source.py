@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -412,13 +413,36 @@ def related(akousma_id: str, rel_type: str | None = None, *, store=None) -> list
                 if not kind or not target or (rel_type is not None and rel_type != kind):
                     continue
                 if source == akousma_id:
-                    edges.append({"type": kind, "akousma_id": target, "direction": "outgoing"})
+                    edge: dict[str, Any] = {"type": kind, "akousma_id": target, "direction": "outgoing"}
+                    if "source_time_range_ms" in rel:
+                        edge["source_time_range_ms"] = list(rel["source_time_range_ms"])
+                    if "target_time_range_ms" in rel:
+                        edge["target_time_range_ms"] = list(rel["target_time_range_ms"])
+                    edges.append(edge)
                 elif target == akousma_id:
-                    edges.append({"type": kind, "akousma_id": source, "direction": "incoming"})
+                    edge = {"type": kind, "akousma_id": source, "direction": "incoming"}
+                    if "source_time_range_ms" in rel:
+                        edge["source_time_range_ms"] = list(rel["source_time_range_ms"])
+                    if "target_time_range_ms" in rel:
+                        edge["target_time_range_ms"] = list(rel["target_time_range_ms"])
+                    edges.append(edge)
         return edges
     finally:
         if owns:
             store.close()
+
+
+def _validate_time_range_ms(name: str, value: list[float] | tuple[float, float] | None) -> list[float] | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in value)
+        or float(value[0]) > float(value[1])
+    ):
+        raise ValueError(f"{name} must be a [start_ms, end_ms] pair of non-negative finite numbers with start <= end")
+    return [float(value[0]), float(value[1])]
 
 
 def add_relation(
@@ -427,14 +451,19 @@ def add_relation(
     target_akousma_id: str,
     note: str | None = None,
     *,
+    source_time_range_ms: list[float] | tuple[float, float] | None = None,
+    target_time_range_ms: list[float] | tuple[float, float] | None = None,
     store=None,
 ) -> dict[str, Any]:
     """Append a typed kinship link as a non-destructive ``relation`` overlay
-    (e.g. ``compares_with`` between the members of an evaluation batch).
+    (e.g. ``compares_with`` between the members of an evaluation batch,
+    optionally scoped to sub-clip millisecond ranges for Auditum v1.0-draft2).
 
-    Both records must exist and be distinct. Retrying the same type and
-    target preserves the original note. Requires py-akousma >= 0.12.
+    Both records must exist and be distinct. Retrying the same type, target,
+    and time ranges preserves the original note. Requires py-akousma >= 0.12.
     """
+    src_range = _validate_time_range_ms("source_time_range_ms", source_time_range_ms)
+    tgt_range = _validate_time_range_ms("target_time_range_ms", target_time_range_ms)
     lib = _akousma()
     if not hasattr(lib, "relation"):
         raise AkousmataUnavailable("py-akousma >= 0.2 is required for typed relations")
@@ -456,10 +485,17 @@ def add_relation(
             raise KeyError(f"akousma not found: {akousma_id}")
         relations = (effective.get("lineage") or {}).get("relations") or []
         if not any(
-            rel.get("target_akousma_id") == target_akousma_id and rel.get("type") == rel_type
+            rel.get("target_akousma_id") == target_akousma_id
+            and rel.get("type") == rel_type
+            and rel.get("source_time_range_ms") == src_range
+            and rel.get("target_time_range_ms") == tgt_range
             for rel in relations
         ):
             rel_obj = lib.relation(rel_type, target_akousma_id, note)
+            if src_range is not None:
+                rel_obj["source_time_range_ms"] = src_range
+            if tgt_range is not None:
+                rel_obj["target_time_range_ms"] = tgt_range
             store.append_overlay(
                 akousma_id,
                 kind="relation",
@@ -486,6 +522,7 @@ def export_eval_auditum(
     media_release_authority: str | None = None,
     media_release_basis: str | None = None,
     strip_audiences: list[str] | None = None,
+    approved_features: list[str] | None = None,
     authority: str | None = None,
 ) -> Path | bytes:
     """Export an akousma encounter and its additive evaluation/relation
@@ -516,6 +553,9 @@ def export_eval_auditum(
             )
         ):
             raise ValueError("Audio export requires an explicit non-local audience")
+        extra_kwargs: dict[str, Any] = {}
+        if approved_features is not None:
+            extra_kwargs["approved_features"] = approved_features
         exported = export_auditum(
             store, akousma_id, output_path=output_path, projection=target_projection,
             include_audio=include_audio, local_only=False,
@@ -523,6 +563,7 @@ def export_eval_auditum(
             media_release_authority=media_release_authority,
             media_release_basis=media_release_basis, authority=authority,
             strip_audiences=sorted({"owner_local", *(strip_audiences or [])}),
+            **extra_kwargs,
         )
         return Path(output_path) if output_path is not None else exported["archive_bytes"]
     finally:

@@ -529,6 +529,105 @@ class AkousmataSourceTests(unittest.TestCase):
         # Canonical stored record remained immutable throughout
         self.assertEqual(self.store.record_sha256(cid), sha_before)
 
+    @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_draft2_subclip_relation_overlay_and_embedding_export(self):
+        space = {
+            "model": "clap-laion-htsat",
+            "revision": "a" * 40,
+            "preprocessing_sha256": "d" * 64,
+            "dimensions": 4,
+            "pooling": "mean",
+            "metric": "cosine",
+        }
+        vec = [0.5, 0.5, 0.5, 0.5]
+        rec = akousma.new_akousma(
+            audio={"asset_id": "emb_eval_1", "duration_seconds": 5.0},
+            originating_app="germ",
+            summary="metallic resonance take",
+            location={"lat": 6.2442, "lon": -75.5812, "label": "private-studio", "source": "gps"},
+            extensions={"akousmata.app": {"embedding": {"space": space, "vector": vec}}},
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        pid = self.parent["akousma_id"]
+        sha_before = self.store.record_sha256(rid)
+
+        with self.assertRaises(ValueError):
+            akousmata_source.add_relation(
+                rid, "compares_with", pid, source_time_range_ms=[500.0, 100.0], store=self.store,
+            )
+
+        akousmata_source.add_relation(
+            rid,
+            "compares_with",
+            pid,
+            note="onset comparison",
+            source_time_range_ms=[100.0, 2500.0],
+            target_time_range_ms=[500.0, 2900.0],
+            store=self.store,
+        )
+        # Idempotent retry with identical sub-clip ranges keeps a single overlay.
+        akousmata_source.add_relation(
+            rid,
+            "compares_with",
+            pid,
+            note="duplicate note ignored",
+            source_time_range_ms=[100.0, 2500.0],
+            target_time_range_ms=[500.0, 2900.0],
+            store=self.store,
+        )
+        self.assertEqual(len(self.store.list_overlays(rid, kind="relation")), 1)
+        self.assertEqual(
+            akousmata_source.related(rid, "compares_with", store=self.store),
+            [{
+                "type": "compares_with",
+                "akousma_id": pid,
+                "direction": "outgoing",
+                "source_time_range_ms": [100.0, 2500.0],
+                "target_time_range_ms": [500.0, 2900.0],
+            }],
+        )
+
+        # Redacted governed export without approved_features strips private fields AND unapproved .f32 blobs,
+        # while preserving the sub-clip relation ranges on the annotation layer.
+        redacted_path = Path(self.tmp.name) / "redacted.auditum"
+        akousmata_source.export_eval_auditum(
+            rid, output_path=redacted_path, store=self.store, target_projection="redacted", include_audio=False,
+        )
+        self.assertTrue(auditum.verify(redacted_path, verify_signatures=False).ok)
+        self.assertEqual(auditum.extract_embeddings(redacted_path), [])
+        red_container = auditum.load_container(redacted_path)
+        self.assertNotIn(b"private-studio", red_container.manifest_raw + b"".join(red_container.payloads.values()))
+        rel_layers = [
+            json.loads(red_container.payloads[p])
+            for p, e in red_container.manifest["entries"].items()
+            if e["role"] == "layer" and json.loads(red_container.payloads[p]).get("annotation_type") == "relation"
+        ]
+        self.assertEqual(len(rel_layers), 1)
+        self.assertEqual(rel_layers[0]["relations"][0]["source_time_range_ms"], [100.0, 2500.0])
+        self.assertEqual(rel_layers[0]["relations"][0]["target_time_range_ms"], [500.0, 2900.0])
+
+        # With explicit host-approved embedding SHA-256, redacted export preserves the float32 vector
+        # while still stripping private disclosures.
+        ref, _, _ = auditum.build_embedding_feature(vec, space, reidentification_risk="medium")
+        approved_path = Path(self.tmp.name) / "approved-emb.auditum"
+        akousmata_source.export_eval_auditum(
+            rid,
+            output_path=approved_path,
+            store=self.store,
+            target_projection="redacted",
+            include_audio=False,
+            approved_features=[ref["sha256"]],
+        )
+        self.assertTrue(auditum.verify(approved_path, verify_signatures=False).ok)
+        extracted = auditum.extract_embeddings(approved_path)
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0].space, space)
+        self.assertEqual(list(extracted[0].vector), vec)
+        app_container = auditum.load_container(approved_path)
+        self.assertNotIn(b"private-studio", app_container.manifest_raw + b"".join(app_container.payloads.values()))
+        self.assertEqual(self.store.record_sha256(rid), sha_before)
+
     def test_find_by_hash_and_verify(self):
         first = akousma.new_akousma(
             audio={"asset_id": "h1", "content_hash": "sha256:dupe"}, originating_app="oida",
