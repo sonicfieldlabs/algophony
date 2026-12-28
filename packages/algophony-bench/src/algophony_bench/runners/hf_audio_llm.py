@@ -37,7 +37,7 @@ def detect_gpu_tier() -> dict[str, Any]:
         }
 
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return {"device": "mps", "gpu_name": "Apple Silicon MPS", "vram_gb": 16.0, "tier": "MPS", "recommended_quantization": "fp16"}
+        return {"device": "mps", "gpu_name": "Apple Silicon MPS", "vram_gb": 24.0, "tier": "MPS", "recommended_quantization": "bf16"}
 
     return {"device": "cpu", "gpu_name": None, "vram_gb": 0.0, "tier": "CPU", "recommended_quantization": "none"}
 
@@ -49,7 +49,7 @@ class HFAudioLLMRunner(BaseAudioRunner):
       - Qwen/Qwen2.5-Omni-3B & 7B (Thinker-only via `enable_audio_output=False` / Thinker class)
       - Qwen/Qwen2-Audio-7B-Instruct
       - google/gemma-3n-E4B-it
-      - nvidia/audio-flamingo-3
+      - nvidia/audio-flamingo-3 & nvidia/audio-flamingo-3-hf
       - mispeech/MiDashengLM-7B
       - DeSTA-ntu/DeSTA2.5-Audio-Llama-3.1-8B
       - microsoft/Phi-4-multimodal-instruct
@@ -64,8 +64,10 @@ class HFAudioLLMRunner(BaseAudioRunner):
         *,
         quantization: str = "auto",  # "auto" | "none" | "bf16" | "fp16" | "4bit" | "8bit"
         thinker_only: bool | None = None,
-        max_new_tokens: int = 768,
-        device_map: str = "auto",
+        max_new_tokens: int = 512,
+        device_map: str | dict[str, str] = "auto",
+        local_model_path: str | None = None,
+        local_files_only: bool = False,
     ) -> None:
         spec = resolve_model_spec(model)
         if spec.backend != "hf_audio_llm":
@@ -79,6 +81,8 @@ class HFAudioLLMRunner(BaseAudioRunner):
         self.thinker_only = spec.thinker_only if thinker_only is None else thinker_only
         self.max_new_tokens = max_new_tokens
         self.device_map = device_map
+        self.local_model_path = local_model_path
+        self.local_files_only = local_files_only
         self._model: Any = None
         self._processor: Any = None
         self._gpu_info = detect_gpu_tier()
@@ -98,6 +102,8 @@ class HFAudioLLMRunner(BaseAudioRunner):
     def _resolved_quantization(self) -> str:
         if self.quantization != "auto":
             return self.quantization
+        if self._gpu_info.get("tier") == "MPS":
+            return "bf16"
         vram = float(self._gpu_info.get("vram_gb", 0.0))
         if vram > 0 and vram < self.spec.min_vram_gb:
             return "4bit"
@@ -116,6 +122,11 @@ class HFAudioLLMRunner(BaseAudioRunner):
         }
         return cfg
 
+    def _resolved_device_map(self) -> str | dict[str, str]:
+        if self.device_map == "auto" and self._gpu_info.get("tier") == "MPS":
+            return {"": "mps"}
+        return self.device_map
+
     def _ensure_loaded(self) -> tuple[Any, Any]:
         if self._model is not None and self._processor is not None:
             return self._model, self._processor
@@ -131,8 +142,9 @@ class HFAudioLLMRunner(BaseAudioRunner):
 
         quant = self._resolved_quantization()
         load_kwargs: dict[str, Any] = {
-            "device_map": self.device_map,
+            "device_map": self._resolved_device_map(),
             "trust_remote_code": self.spec.trust_remote_code,
+            "local_files_only": self.local_files_only,
         }
         if quant == "4bit":
             from transformers import BitsAndBytesConfig  # type: ignore[import-not-found]
@@ -147,35 +159,63 @@ class HFAudioLLMRunner(BaseAudioRunner):
 
             load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
         elif quant == "bf16":
-            load_kwargs["torch_dtype"] = torch.bfloat16
+            load_kwargs["dtype"] = torch.bfloat16
         elif quant == "fp16":
-            load_kwargs["torch_dtype"] = torch.float16
+            load_kwargs["dtype"] = torch.float16
 
         hf_id = self.spec.hf_or_api_id
-        self._processor = AutoProcessor.from_pretrained(hf_id, trust_remote_code=self.spec.trust_remote_code)
+        source_path = self.local_model_path or hf_id
+        self._processor = AutoProcessor.from_pretrained(
+            source_path,
+            trust_remote_code=self.spec.trust_remote_code,
+            local_files_only=self.local_files_only,
+        )
 
         # Model-family specific loaders (Thinker-only saves ~2-4 GB VRAM on Omni models)
         if "Qwen2.5-Omni" in hf_id and self.thinker_only and hasattr(transformers, "Qwen2_5OmniThinkerForConditionalGeneration"):
             cls = getattr(transformers, "Qwen2_5OmniThinkerForConditionalGeneration")
-            self._model = cls.from_pretrained(hf_id, **load_kwargs)
+            self._model = cls.from_pretrained(source_path, **load_kwargs)
+        elif "audio-flamingo-3" in hf_id.lower() and hasattr(transformers, "AudioFlamingo3ForConditionalGeneration"):
+            cls = getattr(transformers, "AudioFlamingo3ForConditionalGeneration")
+            self._model = cls.from_pretrained(source_path, **load_kwargs)
         elif "Qwen2-Audio" in hf_id and hasattr(transformers, "Qwen2AudioForConditionalGeneration"):
             cls = getattr(transformers, "Qwen2AudioForConditionalGeneration")
-            self._model = cls.from_pretrained(hf_id, **load_kwargs)
+            self._model = cls.from_pretrained(source_path, **load_kwargs)
         elif "gemma-3n" in hf_id.lower() and hasattr(transformers, "AutoModelForImageTextToText"):
             cls = getattr(transformers, "AutoModelForImageTextToText")
-            self._model = cls.from_pretrained(hf_id, **load_kwargs)
+            self._model = cls.from_pretrained(source_path, **load_kwargs)
         else:
             try:
-                self._model = AutoModelForCausalLM.from_pretrained(hf_id, **load_kwargs)
+                self._model = AutoModelForCausalLM.from_pretrained(source_path, **load_kwargs)
             except ValueError:
                 from transformers import AutoModelForSeq2SeqLM  # type: ignore[import-not-found]
 
-                self._model = AutoModelForSeq2SeqLM.from_pretrained(hf_id, **load_kwargs)
+                self._model = AutoModelForSeq2SeqLM.from_pretrained(source_path, **load_kwargs)
 
         if hasattr(self._model, "disable_talker") and self.thinker_only:
             self._model.disable_talker()
         self._model.eval()
         return self._model, self._processor
+
+    def _resolve_eos_token_ids(self, model: Any, processor: Any) -> list[int] | None:
+        ids: list[int] = []
+        tok = getattr(processor, "tokenizer", None)
+        if tok is not None:
+            if getattr(tok, "eos_token_id", None) is not None:
+                ids.append(int(tok.eos_token_id))
+            for special in ("<|im_end|>", "<|endoftext|>", "<end_of_turn>"):
+                tid = tok.convert_tokens_to_ids(special)
+                if isinstance(tid, int) and tid >= 0 and tid != getattr(tok, "unk_token_id", -1):
+                    ids.append(tid)
+        gen_cfg = getattr(model, "generation_config", None)
+        if gen_cfg is not None and getattr(gen_cfg, "eos_token_id", None) is not None:
+            raw_eos = gen_cfg.eos_token_id
+            if isinstance(raw_eos, int):
+                ids.append(raw_eos)
+            elif isinstance(raw_eos, (list, tuple)):
+                ids.extend(int(x) for x in raw_eos if isinstance(x, int))
+        dedup = list(dict.fromkeys(ids))
+        return dedup or None
 
     def _load_audio_mono(self, clip: EvaluationClip) -> tuple[Any, int]:
         if clip.audio_path is None or not clip.audio_path.exists():
@@ -200,46 +240,132 @@ class HFAudioLLMRunner(BaseAudioRunner):
         import torch  # type: ignore[import-not-found]
 
         model, processor = self._ensure_loaded()
-        wav, sr = self._load_audio_mono(clip)
+        hf_id = self.spec.hf_or_api_id
 
-        conversation = [
-            {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "audio", "audio": wav},
-                    {"type": "text", "text": user_prompt},
-                ],
-            },
-        ]
-
-        if hasattr(processor, "apply_chat_template"):
-            prompt_text = processor.apply_chat_template(
-                conversation, add_generation_prompt=True, tokenize=False
-            )
-            inputs = processor(
-                text=prompt_text,
-                audios=[wav],
-                sampling_rate=sr,
+        if "audio-flamingo-3" in hf_id.lower():
+            if clip.audio_path is None or not clip.audio_path.exists():
+                raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
+            conversation = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio", "path": str(clip.audio_path)},
+                        {"type": "text", "text": f"{system_prompt}\n\n{user_prompt}"},
+                    ],
+                }
+            ]
+            inputs = processor.apply_chat_template(
+                conversation,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=True,
                 return_tensors="pt",
-                padding=True,
             )
+        elif "Qwen2.5-Omni" in hf_id:
+            if clip.audio_path is None or not clip.audio_path.exists():
+                raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
+            conversation = [
+                {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio", "audio": str(clip.audio_path)},
+                        {"type": "text", "text": user_prompt},
+                    ],
+                },
+            ]
+            try:
+                from qwen_omni_utils import process_mm_info  # type: ignore[import-not-found]
+
+                audios, images, videos = process_mm_info(conversation, use_audio_in_video=False)
+                prompt_text = processor.apply_chat_template(
+                    conversation, add_generation_prompt=True, tokenize=False
+                )
+                inputs = processor(
+                    text=prompt_text,
+                    audio=audios,
+                    images=images,
+                    videos=videos,
+                    return_tensors="pt",
+                    padding=True,
+                )
+            except ImportError:
+                wav, sr = self._load_audio_mono(clip)
+                prompt_text = processor.apply_chat_template(
+                    conversation, add_generation_prompt=True, tokenize=False
+                )
+                inputs = processor(
+                    text=prompt_text,
+                    audio=[wav],
+                    sampling_rate=sr,
+                    return_tensors="pt",
+                    padding=True,
+                )
         else:
-            inputs = processor(
-                text=f"{system_prompt}\n\n{user_prompt}",
-                audios=[wav],
-                sampling_rate=sr,
-                return_tensors="pt",
-            )
+            wav, sr = self._load_audio_mono(clip)
+            conversation = [
+                {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio", "audio": wav},
+                        {"type": "text", "text": user_prompt},
+                    ],
+                },
+            ]
+            if hasattr(processor, "apply_chat_template"):
+                prompt_text = processor.apply_chat_template(
+                    conversation, add_generation_prompt=True, tokenize=False
+                )
+                try:
+                    inputs = processor(
+                        text=prompt_text,
+                        audio=[wav],
+                        sampling_rate=sr,
+                        return_tensors="pt",
+                        padding=True,
+                    )
+                except TypeError:
+                    inputs = processor(
+                        text=prompt_text,
+                        audios=[wav],
+                        sampling_rate=sr,
+                        return_tensors="pt",
+                        padding=True,
+                    )
+            else:
+                inputs = processor(
+                    text=f"{system_prompt}\n\n{user_prompt}",
+                    audios=[wav],
+                    sampling_rate=sr,
+                    return_tensors="pt",
+                )
 
-        inputs = {k: v.to(model.device) if hasattr(v, "to") else v for k, v in inputs.items()}
-        with torch.no_grad():
-            gen_ids = model.generate(
-                **inputs,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,
-            )
-        input_len = inputs["input_ids"].shape[-1] if "input_ids" in inputs else 0
+        model_dtype = getattr(model, "dtype", None)
+        moved_inputs: dict[str, Any] = {}
+        for k, v in inputs.items():
+            if hasattr(v, "to"):
+                if model_dtype is not None and hasattr(v, "is_floating_point") and v.is_floating_point():
+                    moved_inputs[k] = v.to(device=model.device, dtype=model_dtype)
+                else:
+                    moved_inputs[k] = v.to(device=model.device)
+            else:
+                moved_inputs[k] = v
+
+        gen_kwargs: dict[str, Any] = {
+            "max_new_tokens": self.max_new_tokens,
+            "do_sample": False,
+        }
+        eos_ids = self._resolve_eos_token_ids(model, processor)
+        if eos_ids:
+            gen_kwargs["eos_token_id"] = eos_ids
+
+        with torch.inference_mode():
+            gen_ids = model.generate(**moved_inputs, **gen_kwargs)
+        if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache") and str(model.device).startswith("mps"):
+            torch.mps.empty_cache()
+
+        input_len = moved_inputs["input_ids"].shape[-1] if "input_ids" in moved_inputs else 0
         out_tokens = gen_ids[:, input_len:] if input_len else gen_ids
         return processor.batch_decode(out_tokens, skip_special_tokens=True)[0].strip()
 

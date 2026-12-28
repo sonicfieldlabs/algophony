@@ -260,7 +260,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", help="Evaluate an audio model using the two-phase anti-priming protocol")
-    p_run.add_argument("--backend", required=True, choices=["mock", "gemini", "openai", "hf_audio_llm", "probes"])
+    p_run.add_argument(
+        "--backend",
+        required=True,
+        choices=["mock", "gemini", "openai", "hf_audio_llm", "mlx_audio_llm", "probes"],
+    )
     p_run.add_argument("--model", default=None, help="Registry model ID, HF repo ID, or mock archetype")
     p_run.add_argument("--manifest", required=True, help="Path to split manifest.json, JSONL, or audio directory")
     p_run.add_argument("--split", default=None)

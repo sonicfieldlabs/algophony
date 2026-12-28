@@ -179,7 +179,13 @@ def score_track1_listen(
     failure_counts: dict[str, int] = {k: 0 for k in FAILURE_MODE_KEYS}
     per_item_details: list[dict[str, Any]] = []
 
-    # Stratified buckets
+    # Stratified buckets — map synthetic_generated items to their matched real partner's
+    # contamination stratum via matched_pair_id so per-stratum AUROC reflects matched pairs.
+    real_pair_to_stratum: dict[str, str] = {
+        r.matched_pair_id: r.contamination_stratum
+        for r in primary_refs
+        if r.binary_label == 0 and r.matched_pair_id and r.contamination_stratum in CONTAMINATION_STRATA
+    }
     strata_pairs: dict[str, tuple[list[int], list[float], list[int], list[float]]] = defaultdict(
         lambda: ([], [], [], [])
     )
@@ -293,7 +299,15 @@ def score_track1_listen(
         failure_counts[fmode] += 1
 
         # Stratified accumulators
-        sy, ss, sc, sfa = strata_pairs[ref.contamination_stratum]
+        eff_stratum = ref.contamination_stratum
+        if (
+            y_true == 1
+            and eff_stratum not in CONTAMINATION_STRATA
+            and ref.matched_pair_id
+            and ref.matched_pair_id in real_pair_to_stratum
+        ):
+            eff_stratum = real_pair_to_stratum[ref.matched_pair_id]
+        sy, ss, sc, sfa = strata_pairs[eff_stratum]
         sy.append(y_true)
         ss.append(auroc_score)
         sc.append(1 if is_correct else 0)

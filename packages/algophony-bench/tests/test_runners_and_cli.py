@@ -220,3 +220,83 @@ def test_hf_space_files_frontmatter_and_ast_valid() -> None:
     for py_file in ("grader.py", "app.py", "test_grader.py"):
         src = (space_dir / py_file).read_text(encoding="utf-8")
         ast.parse(src, filename=py_file)
+
+
+def test_mlx_and_apple_silicon_runner_contracts(tmp_path: Path) -> None:
+    """Offline unit test covering MLXAudioLLMRunner, BirdNET/CLAP probes, and HF EOS resolution."""
+    import numpy as np
+
+    from algophony_bench.dataset import EvaluationClip
+    from algophony_bench.runners import AudioProbeRunner, HFAudioLLMRunner, MLXAudioLLMRunner, create_runner
+
+    # Verify newly registered MLX, HF, and probe specs resolve cleanly
+    for mid in ("gemma-4-e4b-mlx", "gemma-4-e2b-mlx", "minicpm-o-4.5-mlx", "audio-flamingo-3-hf", "birdnet-onnx", "larger-clap-general"):
+        spec = resolve_model_spec(mid)
+        assert spec.model_id == mid
+
+    mlx_runner = create_runner("mlx_audio_llm", model="gemma-4-e4b-mlx", max_new_tokens=320)
+    assert isinstance(mlx_runner, MLXAudioLLMRunner)
+    app = mlx_runner.akouo_apparatus()
+    assert app["runtime"] == "mlx_vlm"
+    assert app["input_sample_rate_hz"] == 16000
+    assert app["quantization"] == "mlx_4bit"
+
+    # Mock generate_text to verify BaseAudioRunner two-phase anti-priming pipeline cleanly offline
+    wav_path = tmp_path / "clip.wav"
+    wav_path.write_bytes(b"RIFF")
+    clip = EvaluationClip(item_id="alg_test_001", audio_path=wav_path)
+    responses = iter(
+        [
+            json.dumps(
+                {
+                    "scene_summary": "Dawn forest canopy with distant songbirds and wind.",
+                    "source_inventory": [
+                        {"layer": "biophony", "label": "birdsong", "claim_status": "heard", "saliency": "foreground"}
+                    ],
+                    "acoustic_observations": ["Organic timing and natural ambient air floor."],
+                }
+            ),
+            json.dumps(
+                {
+                    "verdict": "REAL_FIELD_RECORDING",
+                    "p_synthetic": 0.14,
+                    "supporting_cues": [
+                        {
+                            "cue": "Natural ambient air coupling and irregular bird cadence",
+                            "cue_type": "transductive_mediation",
+                            "polarity": "supports_real",
+                        }
+                    ],
+                    "undetermined": ["exact geographic coordinates"],
+                    "rationale": "Consistent acoustic depth and biological cadence.",
+                }
+            ),
+        ]
+    )
+    mlx_runner.generate_text = lambda *a, **kw: next(responses)  # type: ignore[method-assign]
+    rec = mlx_runner.evaluate_clip(clip)
+    assert rec.meta.parse_status == "strict_json_ok"
+    assert rec.phase_b.verdict == "REAL_FIELD_RECORDING"
+    assert rec.phase_b.p_synthetic == pytest.approx(0.14)
+
+    # Probe caching + zero-leakage linear probe fitting on synthetic embeddings
+    probe = create_runner("probes", model="birdnet-onnx")
+    assert isinstance(probe, AudioProbeRunner)
+    assert probe.akouo_apparatus()["probe_mode"] == "zero_shot"
+
+    call_count = {"n": 0}
+    probe._load_waveform = lambda c: (np.zeros(48000, dtype=np.float32), 48000)  # type: ignore[method-assign]
+
+    def _fake_birdnet(wav, sr):
+        call_count["n"] += 1
+        return 0.72, [{"layer": "biophony", "label": "birdsong", "claim_status": "inferred", "saliency": "foreground"}], "fake"
+
+    probe._score_birdnet_anomaly = _fake_birdnet  # type: ignore[method-assign]
+    prec = probe.evaluate_clip(clip)
+    assert call_count["n"] == 1  # Cached across Phase A and Phase B
+    assert prec.phase_b.verdict == "SYNTHETIC_SOUNDSCAPE"
+
+    # HFAudioLLMRunner audio-flamingo-3-hf config
+    hf_runner = create_runner("hf_audio_llm", model="audio-flamingo-3-hf")
+    assert isinstance(hf_runner, HFAudioLLMRunner)
+    assert hf_runner.spec.hf_or_api_id == "nvidia/audio-flamingo-3-hf"

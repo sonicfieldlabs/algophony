@@ -17,34 +17,51 @@ function makeTempRoot(): string {
 }
 
 test("bundled algophony-test-leaderboard.preview.json parses cleanly and is marked illustrative preview", () => {
+  const emptyDataRoot = makeTempRoot();
+  try {
+    const loaded = loadAlgophonyTestLeaderboard({ dataRoot: emptyDataRoot, codeRoot: REPO_ROOT });
+    assert.ok(loaded, "expected bundled preview leaderboard to load");
+    assert.equal(loaded.source, "preview");
+    assert.equal(loaded.data.is_illustrative_preview, true);
+    assert.equal(loaded.data.track1_models.length, 5);
+    assert.equal(loaded.data.track2_generators.length, 5);
+    assert.ok(loaded.data.coupled_gaps.length >= 4);
+
+    // Verify gaming stress test archetype obeys patched #13 guarantees: EAI == 0, S_faith == 0
+    const captioner = loaded.data.track1_models.find(
+      (m) => m.model_id === "archetype-always-real-captioner",
+    );
+    assert.ok(captioner, "expected Always-Real Audio Captioner archetype");
+    assert.equal(captioner.EAI, 0);
+    assert.equal(captioner.s_faith, 0);
+
+    // Verify HYPER_REAL flag is set strictly on d' < -0.25 generator
+    const hyperReal = loaded.data.track2_generators.filter((g) => g.hyper_real_flag);
+    assert.equal(hyperReal.length, 1);
+    assert.ok(hyperReal[0].d_prime < -0.25);
+
+    // Verify signal channel matches reconciled 32 kHz mono / 10.0s / 30Hz-14kHz spec
+    const sc = loaded.data.dataset_summary.signal_channel;
+    assert.equal(sc.sample_rate_hz, 32000);
+    assert.equal(sc.channels, 1);
+    assert.equal(sc.duration_s, 10.0);
+    assert.equal(sc.hpf_hz, 30);
+    assert.equal(sc.lpf_hz, 14000);
+  } finally {
+    fs.rmSync(emptyDataRoot, { recursive: true, force: true });
+  }
+});
+
+test("repo live algophony-test-leaderboard.json loads with source=live and is_illustrative_preview=false", () => {
   const loaded = loadAlgophonyTestLeaderboard({ dataRoot: REPO_ROOT, codeRoot: REPO_ROOT });
-  assert.ok(loaded, "expected bundled preview leaderboard to load");
-  assert.equal(loaded.source, "preview");
-  assert.equal(loaded.data.is_illustrative_preview, true);
-  assert.equal(loaded.data.track1_models.length, 5);
-  assert.equal(loaded.data.track2_generators.length, 5);
-  assert.ok(loaded.data.coupled_gaps.length >= 4);
-
-  // Verify gaming stress test archetype obeys patched #13 guarantees: EAI == 0, S_faith == 0
-  const captioner = loaded.data.track1_models.find(
-    (m) => m.model_id === "archetype-always-real-captioner",
-  );
-  assert.ok(captioner, "expected Always-Real Audio Captioner archetype");
-  assert.equal(captioner.EAI, 0);
-  assert.equal(captioner.s_faith, 0);
-
-  // Verify HYPER_REAL flag is set strictly on d' < -0.25 generator
-  const hyperReal = loaded.data.track2_generators.filter((g) => g.hyper_real_flag);
-  assert.equal(hyperReal.length, 1);
-  assert.ok(hyperReal[0].d_prime < -0.25);
-
-  // Verify signal channel matches reconciled 32 kHz mono / 10.0s / 30Hz-14kHz spec
-  const sc = loaded.data.dataset_summary.signal_channel;
-  assert.equal(sc.sample_rate_hz, 32000);
-  assert.equal(sc.channels, 1);
-  assert.equal(sc.duration_s, 10.0);
-  assert.equal(sc.hpf_hz, 30);
-  assert.equal(sc.lpf_hz, 14000);
+  assert.ok(loaded, "expected live repo leaderboard export to load");
+  assert.equal(loaded.source, "live");
+  assert.equal(loaded.data.is_illustrative_preview, false);
+  assert.equal(loaded.data.benchmark_version, "0.1.0");
+  assert.ok(loaded.data.track1_models.length >= 5);
+  assert.equal(loaded.data.dataset_summary.split, "eval_public");
+  assert.equal(loaded.data.dataset_summary.total_clips, 100);
+  assert.equal(loaded.data.dataset_summary.signal_channel.sample_rate_hz, 32000);
 });
 
 test("preview fallback unconditionally enforces is_illustrative_preview=true even if preview file tampers with flag", () => {

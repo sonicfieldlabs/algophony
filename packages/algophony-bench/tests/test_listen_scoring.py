@@ -332,3 +332,54 @@ def test_order_flip_rate_diagnostic(sample_reference_items: list[ReferenceItem])
     rep_hedge = score_track1_listen(hedge_subs, sample_reference_items)
     assert rep_hedge["order_flip_pairs"] == 4
     assert rep_hedge["order_flip_rate"] == pytest.approx(1.0)
+
+
+def test_matched_pair_contamination_stratum_auroc() -> None:
+    """Synthetic items tagged 'synthetic_generated' inherit their matched real pair's contamination stratum."""
+    refs = [
+        ReferenceItem.from_dict(
+            {
+                "item_id": "r_low_1",
+                "source_class": "real",
+                "matched_pair_id": "pair_1",
+                "contamination_stratum": "low_exposure_public",
+            }
+        ),
+        ReferenceItem.from_dict(
+            {
+                "item_id": "s_low_1",
+                "source_class": "synthetic",
+                "generator_id": "el_sfx",
+                "matched_pair_id": "pair_1",
+                "contamination_stratum": "synthetic_generated",
+            }
+        ),
+        ReferenceItem.from_dict(
+            {
+                "item_id": "r_bio_1",
+                "source_class": "real",
+                "matched_pair_id": "pair_2",
+                "contamination_stratum": "public_bioacoustic_archive",
+            }
+        ),
+        ReferenceItem.from_dict(
+            {
+                "item_id": "s_bio_1",
+                "source_class": "synthetic",
+                "generator_id": "stable_audio_3_medium",
+                "matched_pair_id": "pair_2",
+                "contamination_stratum": "synthetic_generated",
+            }
+        ),
+    ]
+    subs = [
+        _make_sub("r_low_1", "REAL_FIELD_RECORDING", 0.20, cue_polarity="supports_real"),
+        _make_sub("s_low_1", "SYNTHETIC_SOUNDSCAPE", 0.80, cue_polarity="supports_synthetic"),
+        _make_sub("r_bio_1", "REAL_FIELD_RECORDING", 0.15, cue_polarity="supports_real"),
+        _make_sub("s_bio_1", "SYNTHETIC_SOUNDSCAPE", 0.90, cue_polarity="supports_synthetic"),
+    ]
+    rep = score_track1_listen(subs, refs)
+    assert rep["strata_auroc"]["low_exposure_public"] == pytest.approx(1.0)
+    assert rep["strata_auroc"]["public_bioacoustic_archive"] == pytest.approx(1.0)
+    assert rep["strata_auroc"]["freesound_public"] is None
+    assert rep["strata_auroc"]["unseen_private_owned"] is None

@@ -3,6 +3,7 @@
 from algophony_bench.runners.base import BaseAudioRunner, run_evaluation
 from algophony_bench.runners.gemini import GeminiAudioRunner
 from algophony_bench.runners.hf_audio_llm import HFAudioLLMRunner, detect_gpu_tier
+from algophony_bench.runners.mlx_audio_llm import MLXAudioLLMRunner
 from algophony_bench.runners.mock import MockAudioRunner
 from algophony_bench.runners.openai_audio import OpenAIAudioRunner
 from algophony_bench.runners.probes import AudioProbeRunner
@@ -23,10 +24,12 @@ def create_runner(
         return OpenAIAudioRunner(model=model or "gpt-audio-1.5", **kwargs)
     if b in {"hf", "hf_audio_llm", "open"}:
         return HFAudioLLMRunner(model=model or "qwen2.5-omni-7b", **kwargs)
+    if b in {"mlx", "mlx_audio_llm"}:
+        return MLXAudioLLMRunner(model=model or "gemma-4-e4b-mlx", **kwargs)
     if b in {"probes", "probe"}:
         return AudioProbeRunner(model=model or "clap-htsat", **kwargs)
     raise ValueError(
-        f"Unknown backend {backend!r}. Expected one of: mock, gemini, openai, hf_audio_llm, probes."
+        f"Unknown backend {backend!r}. Expected one of: mock, gemini, openai, hf_audio_llm, mlx_audio_llm, probes."
     )
 
 
@@ -38,6 +41,7 @@ __all__ = [
     "GeminiAudioRunner",
     "OpenAIAudioRunner",
     "HFAudioLLMRunner",
+    "MLXAudioLLMRunner",
     "AudioProbeRunner",
     "detect_gpu_tier",
 ]

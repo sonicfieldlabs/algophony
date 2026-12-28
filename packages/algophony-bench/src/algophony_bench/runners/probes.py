@@ -42,6 +42,9 @@ class AudioProbeRunner(BaseAudioRunner):
         *,
         linear_weights: np.ndarray | None = None,
         linear_bias: float = 0.0,
+        local_files_only: bool = False,
+        local_model_path: str | None = None,
+        temperature: float = 1.0,
     ) -> None:
         spec = resolve_model_spec(model)
         if spec.backend != "probes":
@@ -53,14 +56,71 @@ class AudioProbeRunner(BaseAudioRunner):
         self.provider_openness = spec.provider_openness
         self.linear_weights = linear_weights
         self.linear_bias = linear_bias
+        self.local_files_only = local_files_only
+        self.local_model_path = local_model_path
+        self.temperature = max(1e-4, float(temperature))
         self._clap_model: Any = None
         self._clap_processor: Any = None
         self._perch_session: Any = None
+        self._birdnet_session: Any = None
+        self._clip_cache: dict[str, tuple[float, list[dict[str, str]], str]] = {}
 
     def akouo_apparatus(self) -> dict[str, Any]:
         app = self.spec.akouo_apparatus()
-        app["probe_mode"] = "linear_probe" if self.linear_weights is not None else "zero_shot"
+        app["probe_mode"] = "dev_linear_probe" if self.linear_weights is not None else "zero_shot"
         return app
+
+    def extract_embedding(self, clip: EvaluationClip) -> np.ndarray:
+        """Extract a fixed-dimensional audio embedding for zero-leakage dev-split linear probing."""
+        wav, sr = self._load_waveform(clip)
+        if self.model_id == "birdnet-onnx":
+            logits, _ = self._run_birdnet_windows(wav, sr)
+            # Summary features from 6,522-species BirdNET logits (mean/max/std/entropy)
+            mean_l = np.mean(logits, axis=0)
+            return mean_l.astype(np.float32)
+        if self.model_id == "perch-bioacoustic":
+            raise NotImplementedError("Use Perch ONNX session directly for embedding extraction.")
+        import torch  # type: ignore[import-not-found]
+
+        model, proc = self._ensure_clap()
+        inputs = self._build_clap_inputs(proc, texts=["sound"], wav=wav, sr=sr)
+        with torch.no_grad():
+            outputs = model(**inputs)
+            return outputs.audio_embeds[0].cpu().numpy().astype(np.float32)
+
+    def fit_linear_probe(
+        self,
+        dev_clips: list[EvaluationClip],
+        dev_labels: list[int],
+        *,
+        c_reg: float = 1.0,
+    ) -> dict[str, Any]:
+        """Fit an L2-regularized logistic probe STRICTLY on dev clips (zero eval leakage)."""
+        if len(dev_clips) != len(dev_labels) or len(dev_clips) < 4:
+            raise ValueError("fit_linear_probe requires >=4 paired (dev_clips, dev_labels).")
+        from sklearn.linear_model import LogisticRegression  # type: ignore[import-not-found]
+
+        feats = np.stack([self.extract_embedding(c) for c in dev_clips], axis=0)
+        y = np.asarray(dev_labels, dtype=np.int64)
+        clf = LogisticRegression(C=c_reg, max_iter=1000, random_state=42)
+        clf.fit(feats, y)
+        self.linear_weights = clf.coef_[0].astype(np.float64)
+        self.linear_bias = float(clf.intercept_[0])
+        self._clip_cache.clear()
+        return {
+            "n_dev_clips": len(dev_clips),
+            "n_dev_real": int(np.sum(y == 0)),
+            "n_dev_synthetic": int(np.sum(y == 1)),
+            "embedding_dim": int(feats.shape[1]),
+            "c_reg": c_reg,
+        }
+
+    def _build_clap_inputs(self, proc: Any, *, texts: list[str], wav: np.ndarray, sr: int) -> Any:
+        """Handle both transformers 4.x (`audios=`) and 4.50+/5.x (`audio=`) ClapProcessor APIs."""
+        try:
+            return proc(text=texts, audio=[wav], sampling_rate=sr, return_tensors="pt", padding=True)
+        except TypeError:
+            return proc(text=texts, audios=[wav], sampling_rate=sr, return_tensors="pt", padding=True)
 
     def _load_waveform(self, clip: EvaluationClip) -> tuple[np.ndarray, int]:
         if clip.audio_path is None or not clip.audio_path.exists():
@@ -90,31 +150,34 @@ class AudioProbeRunner(BaseAudioRunner):
             raise RuntimeError(
                 "CLAP/BioLingual probe requires `transformers` (`pip install \"algophony-bench[hf,probes]\"`)."
             ) from exc
-        self._clap_processor = ClapProcessor.from_pretrained(self.spec.hf_or_api_id)
-        self._clap_model = ClapModel.from_pretrained(self.spec.hf_or_api_id)
+        src = self.local_model_path or self.spec.hf_or_api_id
+        self._clap_processor = ClapProcessor.from_pretrained(src, local_files_only=self.local_files_only)
+        self._clap_model = ClapModel.from_pretrained(src, local_files_only=self.local_files_only)
         self._clap_model.eval()
         return self._clap_model, self._clap_processor
 
-    def _score_clap_zero_shot(self, wav: np.ndarray, sr: int) -> tuple[float, list[dict[str, str]]]:
+    def _score_clap_zero_shot(self, wav: np.ndarray, sr: int) -> tuple[float, list[dict[str, str]], str]:
         import torch  # type: ignore[import-not-found]
 
         model, proc = self._ensure_clap()
         texts = list(REAL_ZERO_SHOT_PROMPTS) + list(SYNTH_ZERO_SHOT_PROMPTS) + [p[1] for p in LAYER_PROMPTS.values()]
-        inputs = proc(text=texts, audios=[wav], sampling_rate=sr, return_tensors="pt", padding=True)
+        inputs = self._build_clap_inputs(proc, texts=texts, wav=wav, sr=sr)
         with torch.no_grad():
             outputs = model(**inputs)
             audio_emb = outputs.audio_embeds[0].cpu().numpy()
             if self.linear_weights is not None:
                 logit = float(np.dot(audio_emb, self.linear_weights) + self.linear_bias)
                 p_syn = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit))))
+                note = f"Dev-fitted linear probe on {self.model_name} 512-d audio embedding (logit={logit:.3f})."
             else:
                 logits = outputs.logits_per_audio[0].cpu().numpy()
                 n_r = len(REAL_ZERO_SHOT_PROMPTS)
                 n_s = len(SYNTH_ZERO_SHOT_PROMPTS)
                 real_score = float(np.mean(logits[:n_r]))
                 synth_score = float(np.mean(logits[n_r : n_r + n_s]))
-                diff = max(-20.0, min(20.0, synth_score - real_score))
+                diff = max(-20.0, min(20.0, (synth_score - real_score) / self.temperature))
                 p_syn = 1.0 / (1.0 + math.exp(-diff))
+                note = f"Zero-shot contrastive cosine logit delta={synth_score - real_score:+.3f} (real={real_score:.2f}, synth={synth_score:.2f})."
 
             layer_logits = outputs.logits_per_audio[0].cpu().numpy()[len(REAL_ZERO_SHOT_PROMPTS) + len(SYNTH_ZERO_SHOT_PROMPTS) :]
             top_idx = np.argsort(-layer_logits)[:3]
@@ -128,9 +191,74 @@ class AudioProbeRunner(BaseAudioRunner):
                 }
                 for rank, i in enumerate(top_idx)
             ]
-        return float(p_syn), detected
+        return float(p_syn), detected, note
 
-    def _score_perch_anomaly(self, wav: np.ndarray, sr: int) -> tuple[float, list[dict[str, str]]]:
+    def _run_birdnet_windows(self, wav: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
+        """Run BirdNET v2.4 ONNX across 3s windows (144,000 samples @ 48 kHz)."""
+        try:
+            import onnxruntime as ort  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "BirdNET ONNX probe requires `onnxruntime` (`pip install \"algophony-bench[probes]\"`)."
+            ) from exc
+
+        win_len = 3 * sr  # 144,000 @ 48 kHz
+        windows = [wav[i : i + win_len] for i in range(0, max(1, len(wav) - win_len + 1), win_len)]
+        if not windows or len(windows[0]) < win_len:
+            padded = np.pad(wav, (0, max(0, win_len - len(wav))))[:win_len]
+            windows = [padded]
+        batch = np.stack([w[:win_len] for w in windows], axis=0).astype(np.float32)
+
+        if self._birdnet_session is None:
+            if self.local_model_path:
+                onnx_path = self.local_model_path
+            else:
+                from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+                onnx_path = hf_hub_download(
+                    repo_id=self.spec.hf_or_api_id,
+                    filename="birdnet.onnx",
+                    local_files_only=self.local_files_only,
+                )
+            self._birdnet_session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+
+        in_name = self._birdnet_session.get_inputs()[0].name
+        logits = self._birdnet_session.run(None, {in_name: batch})[0]
+        shifted = logits - np.max(logits, axis=1, keepdims=True)
+        probs = np.exp(shifted)
+        probs = probs / np.sum(probs, axis=1, keepdims=True)
+        norm_ent = float(
+            np.mean(-np.sum(probs * np.log(np.maximum(probs, 1e-12)), axis=1) / math.log(max(2, probs.shape[1])))
+        )
+        return logits, norm_ent
+
+    def _score_birdnet_anomaly(self, wav: np.ndarray, sr: int) -> tuple[float, list[dict[str, str]], str]:
+        """Compute BirdNET 6,522-species bioacoustic specificity vs diffuse synthetic naturalism."""
+        logits, norm_ent = self._run_birdnet_windows(wav, sr)
+        mean_logits = np.mean(logits, axis=0)
+        max_sigmoid = float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(np.max(logits)))))))
+
+        if self.linear_weights is not None:
+            logit = float(np.dot(mean_logits, self.linear_weights) + self.linear_bias)
+            p_syn = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit))))
+            note = f"Dev-fitted linear probe on BirdNET 6,522-species logit profile (max_species_prob={max_sigmoid:.3f}, norm_entropy={norm_ent:.3f})."
+        else:
+            # Bioacoustic hypothesis: real recordings trigger sharper species activations (higher max_sigmoid,
+            # lower normalized species entropy), while generic synthetic naturalism produces flatter distributions.
+            p_syn = float(max(0.05, min(0.95, 0.5 * norm_ent + 0.5 * (1.0 - max_sigmoid))))
+            note = f"BirdNET 6,522-species bioacoustic profile: max_species_prob={max_sigmoid:.3f}, norm_entropy={norm_ent:.3f}."
+
+        if max_sigmoid >= 0.35:
+            detected = [
+                {"layer": "biophony", "label": "birdsong", "claim_status": "inferred", "saliency": "foreground"},
+            ]
+        else:
+            detected = [
+                {"layer": "geophony", "label": "ambient_background", "claim_status": "undetermined", "saliency": "background"},
+            ]
+        return p_syn, detected, note
+
+    def _score_perch_anomaly(self, wav: np.ndarray, sr: int) -> tuple[float, list[dict[str, str]], str]:
         """Compute Perch ONNX embedding / species-logit entropy anomaly score (5s windows @ 32 kHz)."""
         try:
             import onnxruntime as ort  # type: ignore[import-not-found]
@@ -147,9 +275,16 @@ class AudioProbeRunner(BaseAudioRunner):
             windows = [padded]
 
         if self._perch_session is None:
-            from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+            if self.local_model_path:
+                onnx_path = self.local_model_path
+            else:
+                from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
-            onnx_path = hf_hub_download(repo_id=self.spec.hf_or_api_id, filename="model.onnx")
+                onnx_path = hf_hub_download(
+                    repo_id=self.spec.hf_or_api_id,
+                    filename="model.onnx",
+                    local_files_only=self.local_files_only,
+                )
             self._perch_session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
 
         in_name = self._perch_session.get_inputs()[0].name
@@ -169,12 +304,14 @@ class AudioProbeRunner(BaseAudioRunner):
             mean_emb = np.mean(embs, axis=0)
             logit = float(np.dot(mean_emb, self.linear_weights) + self.linear_bias)
             p_syn = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit))))
+            note = f"Dev-fitted Perch linear probe (mean_species_entropy={float(np.mean(entropies)):.3f})."
         else:
             # Higher normalized species entropy -> diffuse generic naturalism -> higher p_synthetic
             p_syn = float(max(0.05, min(0.95, float(np.mean(entropies)))))
+            note = f"Perch normalized species-logit entropy={float(np.mean(entropies)):.3f}."
 
         detected = [{"layer": "biophony", "label": "birdsong", "claim_status": "inferred", "saliency": "foreground"}]
-        return p_syn, detected
+        return p_syn, detected, note
 
     def generate_text(
         self,
@@ -185,11 +322,18 @@ class AudioProbeRunner(BaseAudioRunner):
         phase: str,
         order_flipped: bool = False,
     ) -> str:
-        wav, sr = self._load_waveform(clip)
-        if self.model_id == "perch-bioacoustic":
-            p_syn, sources = self._score_perch_anomaly(wav, sr)
-        else:
-            p_syn, sources = self._score_clap_zero_shot(wav, sr)
+        cached = self._clip_cache.get(clip.item_id)
+        if cached is None:
+            wav, sr = self._load_waveform(clip)
+            if self.model_id == "perch-bioacoustic":
+                cached = self._score_perch_anomaly(wav, sr)
+            elif self.model_id == "birdnet-onnx":
+                cached = self._score_birdnet_anomaly(wav, sr)
+            else:
+                cached = self._score_clap_zero_shot(wav, sr)
+            self._clip_cache[clip.item_id] = cached
+
+        p_syn, sources, note = cached
 
         # Avoid exact 0.50 tie
         if math.isclose(p_syn, 0.5, abs_tol=1e-6):
@@ -199,7 +343,7 @@ class AudioProbeRunner(BaseAudioRunner):
         phase_a = {
             "scene_summary": f"Embedding probe ({self.model_name}) acoustic profile with top inferred layers: {', '.join(s['label'] for s in sources)}.",
             "source_inventory": sources,
-            "acoustic_observations": [f"Contrastive embedding score p_synthetic={p_syn:.4f}."],
+            "acoustic_observations": [note],
         }
         if phase == "phase_a":
             return json.dumps(phase_a)
@@ -209,13 +353,13 @@ class AudioProbeRunner(BaseAudioRunner):
             "p_synthetic": round(p_syn, 6),
             "supporting_cues": [
                 {
-                    "cue": f"Embedding probe similarity score ({p_syn:.3f}) for {self.model_name}",
+                    "cue": f"Embedding probe similarity score ({p_syn:.3f}) for {self.model_name}: {note}",
                     "cue_type": "signal_artifact",
                     "polarity": "supports_synthetic" if verdict == "SYNTHETIC_SOUNDSCAPE" else "supports_real",
                 }
             ],
             "undetermined": ["fine-grained ecological causality (non-generative encoder probe)"],
-            "rationale": f"Encoder probe calibrated probability p_synthetic={p_syn:.4f}.",
+            "rationale": f"Encoder probe calibrated probability p_synthetic={p_syn:.4f}. {note}",
         }
         if phase == "compact":
             return json.dumps({"phase_a": phase_a, "phase_b": phase_b})
