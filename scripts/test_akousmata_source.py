@@ -20,6 +20,14 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+# One silent 48 kHz Opus frame in a streaming WebM container.
+_WEBM = base64.b64decode(
+    "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZwH/////////FUmpZpUq17GDD0"
+    "JATYCETGF2ZldBhExhdmYWVK5r7a4BAAAAAAAAZNeBAXPFiAAAAAAAAAABnIEAIrWcg3VuZIiBAIaG"
+    "QV9PUFVTVqqDYy6gVruEBMS0AIOBAiPjg4QBMS0A4ZGfgQG1iEDncAAAAAAAYmSBEGOik09wdXNIZW"
+    "FkAQE4AYC7AAAAAAAfQ7Z1oeeBAKOHgQAAgPj//qCToYeBABUA+P/+m4EIdaKEALmmCw=="
+)
+
 _SIBLING_PKG = REPO_ROOT.parent / "earworm" / "packages" / "py-akousma"
 if _SIBLING_PKG.exists():
     sys.path.insert(0, str(_SIBLING_PKG))
@@ -257,6 +265,8 @@ class AkousmataSourceTests(unittest.TestCase):
         capture = {
             "wav_base64": base64.b64encode(audio).decode(),
             "audio_base64": base64.b64encode(b"second private clip").decode(),
+            "webm_base64": base64.b64encode(_WEBM).decode(),
+            "attachment": base64.urlsafe_b64encode(_WEBM).decode(),
         }
         rec["extensions"]["capture"] = capture
         rid = self.store.put(rec)
@@ -264,6 +274,7 @@ class AkousmataSourceTests(unittest.TestCase):
             "store": self.store, "target_projection": "redacted", "include_audio": True,
             "media_release_audience": "research", "media_release_authority": "steward",
         }
+
         def check_metadata():
             path = root / "metadata.auditum"
             path.write_bytes(akousmata_source.export_eval_auditum(rid, **{**opts, "include_audio": False}))
@@ -273,7 +284,7 @@ class AkousmataSourceTests(unittest.TestCase):
             for key, encoded in capture.items():
                 self.assertNotIn(key.encode(), contents)
                 self.assertNotIn(encoded.encode(), contents)
-                self.assertNotIn(base64.b64decode(encoded), contents)
+                self.assertNotIn(base64.urlsafe_b64decode(encoded), contents)
             self.assertEqual(self.store.get(rid)["extensions"]["capture"], capture)
 
         check_metadata()
