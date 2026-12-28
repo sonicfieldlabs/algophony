@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from algophony_bench.dataset import EvaluationClip
@@ -21,8 +22,12 @@ class GeminiAudioRunner(BaseAudioRunner):
         api_key: str | None = None,
         max_retries: int = 4,
         retry_backoff_s: float = 2.0,
+        audio_transform: str | None = None,
     ) -> None:
+        super().__init__(audio_transform=audio_transform)
         spec = resolve_model_spec(model)
+        if spec.backend != "gemini":
+            raise ValueError(f"Expected a Gemini model, got {model!r}.")
         self.spec = spec
         self.model_id = spec.model_id
         self.model_name = spec.display_name
@@ -59,21 +64,24 @@ class GeminiAudioRunner(BaseAudioRunner):
         phase: str,
         order_flipped: bool = False,
     ) -> str:
-        if clip.audio_path is None or not clip.audio_path.exists():
-            raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
+        return self.generate_multi_audio(
+            [clip], system_prompt=system_prompt, user_prompt=user_prompt, phase=phase,
+        )
 
+    def generate_multi_audio(
+        self, clips: Sequence[EvaluationClip], *, system_prompt: str, user_prompt: str, phase: str,
+    ) -> str:
+        client = self._get_client()
         from google.genai import types  # type: ignore[import-not-found]
 
-        client = self._get_client()
-        audio_bytes = clip.audio_path.read_bytes()
-        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
+        parts = [types.Part.from_bytes(data=self.audio_bytes(clip), mime_type="audio/wav") for clip in clips]
 
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
             try:
                 response = client.models.generate_content(
                     model=self.spec.hf_or_api_id,
-                    contents=[audio_part, user_prompt],
+                    contents=[*parts, user_prompt],
                     config=types.GenerateContentConfig(
                         system_instruction=system_prompt,
                         temperature=0.0,
@@ -85,4 +93,4 @@ class GeminiAudioRunner(BaseAudioRunner):
                 last_err = exc
                 if attempt + 1 < self.max_retries:
                     time.sleep(self.retry_backoff_s * (2**attempt))
-        raise RuntimeError(f"Gemini request failed for {clip.item_id} ({phase}): {last_err}") from last_err
+        raise RuntimeError(f"Gemini request failed for {clips[0].item_id} ({phase}): {last_err}") from last_err

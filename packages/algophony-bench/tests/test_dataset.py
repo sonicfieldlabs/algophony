@@ -6,10 +6,9 @@ from types import SimpleNamespace
 
 import huggingface_hub
 import pytest
-from conftest import write_minimal_wav
-
 from algophony_bench.contracts import load_reference_key
 from algophony_bench.dataset import download_from_hf, load_evaluation_split
+from conftest import write_minimal_wav
 
 
 @pytest.mark.parametrize(
@@ -69,6 +68,7 @@ def test_hub_snapshot_verified_and_pinned(tmp_path, monkeypatch, split):
         return root
 
     def resolve(self, repo, revision, token):
+        assert repo == "sonicfield/algophony-bench"
         assert revision == "pilot" and token == "from-env"
         return SimpleNamespace(sha=sha)
 
@@ -78,6 +78,7 @@ def test_hub_snapshot_verified_and_pinned(tmp_path, monkeypatch, split):
     path = download_from_hf(split=split, out_dir=tmp_path, revision="pilot")
     assert path == manifest and path.read_text() == content
     assert calls[0]["token"] == "from-env" and calls[0]["revision"] == sha
+    assert calls[0]["repo_id"] == "sonicfield/algophony-bench"
     assert calls[0]["repo_type"] == "dataset" and calls[0]["local_dir"] == root
     assert calls[0]["allow_patterns"] == ["SHA256SUMS", f"{split}/manifest.jsonl", f"{split}/audio/*.wav"]
     clips, meta = load_evaluation_split(path)

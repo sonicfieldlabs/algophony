@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from jsonschema import Draft202012Validator
 
@@ -266,6 +267,8 @@ class SubmissionMeta:
     raw_response: str | None
     order_flipped: bool = False
     model_id: str | None = None
+    p_token_synthetic: float | None = None
+    anchor_ids: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -277,6 +280,10 @@ class SubmissionMeta:
         }
         if self.model_id is not None:
             payload["model_id"] = self.model_id
+        if self.p_token_synthetic is not None:
+            payload["p_token_synthetic"] = self.p_token_synthetic
+        if self.anchor_ids is not None:
+            payload["anchor_ids"] = self.anchor_ids
         return payload
 
     @classmethod
@@ -288,6 +295,8 @@ class SubmissionMeta:
             raw_response=data.get("raw_response"),
             order_flipped=bool(data.get("order_flipped", False)),
             model_id=data.get("model_id"),
+            p_token_synthetic=data.get("p_token_synthetic"),
+            anchor_ids=data.get("anchor_ids"),
         )
 
 
@@ -313,6 +322,49 @@ class SubmissionRecord:
             phase_a=PhaseAResponse.from_dict(data.get("phase_a") or {}),
             phase_b=PhaseBResponse.from_dict(data.get("phase_b") or {}),
             meta=SubmissionMeta.from_dict(data.get("meta") or {}),
+        )
+
+
+@dataclass
+class MachinePairwiseRecord:
+    """A single ordered presentation. Ground truth comes only from the reference key."""
+
+    pair_id: str
+    clip_a_id: str
+    clip_b_id: str
+    order_tag: str
+    chosen_real_side: str
+    p_a_real: float | None = None
+    p_token_a_real: float | None = None
+    rationale: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ("pair_id", "clip_a_id", "clip_b_id", "order_tag"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Expected nonempty {name}")
+        if self.clip_a_id == self.clip_b_id:
+            raise ValueError("A pair must contain two distinct clips")
+        if self.chosen_real_side not in ("A", "B", "REFUSED", "PARSE_ERROR"):
+            raise ValueError("Invalid chosen_real_side")
+        for name in ("p_a_real", "p_token_a_real"):
+            p = getattr(self, name)
+            if p is not None and (type(p) not in (float, int) or not 0 <= p <= 1):
+                raise ValueError(f"Expected {name} in [0, 1] or null")
+        if not isinstance(self.meta, dict) or not isinstance(self.rationale, str):
+            raise TypeError("Expected an object for meta and text for rationale")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MachinePairwiseRecord:
+        return cls(
+            pair_id=data["pair_id"], clip_a_id=data["clip_a_id"], clip_b_id=data["clip_b_id"],
+            order_tag=data["order_tag"], chosen_real_side=data["chosen_real_side"],
+            p_a_real=data.get("p_a_real"), p_token_a_real=data.get("p_token_a_real"),
+            rationale=data.get("rationale") or "", meta=data.get("meta", {}),
         )
 
 
@@ -582,6 +634,14 @@ class ReferenceItem:
     audio_path: str | None = None
     sha256: str | None = None
     auxiliary_origin: str | None = None
+    family_id: str | None = None
+    split: str | None = None
+    source_entry_id: str | None = None
+    source_dataset: str | None = None
+    sample_rate_hz: int | None = None
+    n_samples: int | None = None
+    sanitize_metrics: dict[str, Any] | None = None
+    sample_aligned: bool | None = None
 
     @property
     def is_primary_binary(self) -> bool:
@@ -639,6 +699,14 @@ class ReferenceItem:
             audio_path=data.get("audio_path") or data.get("audio_relpath"),
             sha256=data.get("sha256"),
             auxiliary_origin=aux_origin,
+            family_id=data.get("family_id") or data.get("recording_family_id"),
+            split=data.get("split"),
+            source_entry_id=data.get("source_entry_id"),
+            source_dataset=data.get("source_dataset"),
+            sample_rate_hz=data.get("sample_rate_hz"),
+            n_samples=data.get("n_samples"),
+            sanitize_metrics=data.get("sanitize_metrics"),
+            sample_aligned=data.get("sample_aligned"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -657,6 +725,11 @@ class ReferenceItem:
             "audio_path": self.audio_path,
             "sha256": self.sha256,
         }
+        for name in ("family_id", "split", "source_entry_id", "source_dataset",
+                     "sample_rate_hz", "n_samples", "sanitize_metrics", "sample_aligned"):
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = value
         if self.auxiliary_origin is not None:
             payload["auxiliary_origin"] = self.auxiliary_origin
         return payload
@@ -717,7 +790,7 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Invalid JSON at {path}:{line_no}: {exc}") from exc
             if not isinstance(obj, dict):
-                raise ValueError(f"Expected JSON object at {path}:{line_no}")
+                raise ValueError(f"Expected JSON object at {path}:{line_no}")  # noqa: TRY004 - invalid JSONL content
             rows.append(obj)
     return rows
 

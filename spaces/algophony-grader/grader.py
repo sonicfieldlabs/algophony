@@ -97,6 +97,7 @@ class SealedGraderConfig:
 
     @classmethod
     def from_env(cls) -> SealedGraderConfig:
+        """Load one explicit key source. The official Hub repo is sonicfield/algophony-bench-sealed."""
         key_raw = os.environ.get("SEALED_KEY_PATH", "").strip()
         inline = os.environ.get("SEALED_KEY_JSON") or None
         repo = os.environ.get("SEALED_KEY_HF_REPO", "").strip()

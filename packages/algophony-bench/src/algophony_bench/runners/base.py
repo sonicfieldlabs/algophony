@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import abc
 import hashlib
+import io
 import json
+import math
+import tempfile
 import time
-from datetime import datetime, timezone
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
+import numpy as np
+
+from algophony_bench import prompts
 from algophony_bench.contracts import (
+    PhaseAResponse,
+    PhaseBResponse,
     SubmissionMeta,
     SubmissionRecord,
     read_jsonl,
@@ -29,6 +39,76 @@ from algophony_bench.prompts import (
     prompt_template_sha256,
 )
 
+RESAMPLE_16K = "resample_16k_mono"
+
+
+def _validate_transform(audio_transform: str | None) -> None:
+    if audio_transform not in (None, RESAMPLE_16K):
+        raise ValueError(f"Unsupported audio_transform {audio_transform!r}. Expected None or {RESAMPLE_16K!r}.")
+
+
+def load_audio_for_runner(
+    path: str | Path, target_sr: int, audio_transform: str | None = None,
+) -> tuple[np.ndarray, int]:
+    """Decode a WAV as float32 mono. Apply the bandwidth limit *before* encoder resampling."""
+    from scipy.io import wavfile
+    from scipy.signal import resample_poly
+
+    _validate_transform(audio_transform)
+    if target_sr <= 0:
+        raise ValueError("target_sr must be positive")
+    sr, samples = wavfile.read(path)
+    wav = samples.astype(np.float32)
+    if samples.dtype.kind == "u":
+        wav = (wav - 128.0) / 128.0
+    elif samples.dtype.kind == "i":
+        wav /= float(1 << (samples.dtype.itemsize * 8 - 1))
+    if wav.ndim == 2:
+        wav = wav.mean(axis=1)
+    if not wav.size or not np.isfinite(wav).all():
+        raise ValueError("Audio must be nonempty and finite")
+    for rate in ((16000, target_sr) if audio_transform else (target_sr,)):
+        if sr != rate:
+            divisor = math.gcd(sr, rate)
+            wav = resample_poly(wav, rate // divisor, sr // divisor)
+            sr = rate
+    return wav.astype(np.float32, copy=False), sr
+
+
+def _clip_path(clip: EvaluationClip) -> Path:
+    if clip.audio_path is None or not clip.audio_path.is_file():
+        raise FileNotFoundError(f"Audio clip missing for {clip.item_id}: {clip.audio_path}")
+    return clip.audio_path
+
+
+def joint_prompt() -> str:
+    """Use the SDK pair template when available, including with older notebook installs."""
+    if hasattr(prompts, "build_joint_2afc_prompt"):
+        return prompts.build_joint_2afc_prompt()
+    return (
+        "The first audio is Clip A and the second is Clip B. One is a physical field recording "
+        "and one is synthetic. Which clip is the physical field recording? Respond only in JSON "
+        'with "chosen_real_side" ("A" or "B"), "p_a_real" (0 to 1), and "rationale".'
+    )
+
+
+def forced_ab_prompt(reversed_labels: bool) -> str:
+    if hasattr(prompts, "build_forced_ab_prompt"):
+        return prompts.build_forced_ab_prompt(reversed_labels=reversed_labels)
+    real, synth = "physical field recording", "synthetic soundscape"
+    a, b = (synth, real) if reversed_labels else (real, synth)
+    return f"Choose the origin of the audio. A = {a}. B = {b}. Output only A or B."
+
+
+def runner_prompt_sha256(variant: str, *, compact: bool = False) -> str:
+    if variant in {"v3_forced_ab_logprob", "v4_joint_2afc"} and variant not in prompts.PROMPT_VARIANTS:
+        if compact:
+            raise ValueError("Compact mode requires a listening prompt")
+        templates = ([forced_ab_prompt(False), forced_ab_prompt(True)] if variant.startswith("v3")
+                     else [joint_prompt(), joint_prompt()])
+        return hashlib.sha256(json.dumps(templates, separators=(",", ":")).encode()).hexdigest()
+    return prompt_template_sha256(variant, compact=compact)
+
 
 class BaseAudioRunner(abc.ABC):
     """Abstract base class for Track 1 audio-understanding evaluation runners."""
@@ -37,6 +117,85 @@ class BaseAudioRunner(abc.ABC):
     model_name: str = "Unknown Model"
     model_family: str = "unknown"
     provider_openness: str = "open_weights_local"
+    audio_transform: str | None = None
+
+    def __init__(self, *, audio_transform: str | None = None) -> None:
+        _validate_transform(audio_transform)
+        self.audio_transform = audio_transform
+
+    @property
+    def supports_multi_audio(self) -> bool:
+        return getattr(getattr(self, "spec", None), "supports_multi_audio", False)
+
+    @property
+    def supports_logprobs(self) -> bool:
+        return getattr(getattr(self, "spec", None), "supports_logprobs", False)
+
+    def audio_bytes(self, clip: EvaluationClip) -> bytes:
+        path = _clip_path(clip)
+        if self.audio_transform is None:
+            return path.read_bytes()
+        from scipy.io import wavfile
+
+        wav, sr = load_audio_for_runner(path, 16000, self.audio_transform)
+        buf = io.BytesIO()
+        pcm = np.clip(np.rint(wav * 32768.0), -32768, 32767).astype(np.int16)
+        wavfile.write(buf, sr, pcm)
+        return buf.getvalue()
+
+    @contextmanager
+    def audio_path(self, clip: EvaluationClip) -> Iterator[Path]:
+        """Keep transformed files alive only while a path-based processor consumes them."""
+        if self.audio_transform is None:
+            yield _clip_path(clip)
+            return
+        with tempfile.TemporaryDirectory(prefix="algophony-") as tmp:
+            path = Path(tmp) / "clip.wav"
+            path.write_bytes(self.audio_bytes(clip))
+            yield path
+
+    def generate_multi_audio(
+        self, clips: Sequence[EvaluationClip], *, system_prompt: str, user_prompt: str, phase: str,
+    ) -> str:
+        raise NotImplementedError(f"{self.model_id} does not support multi-audio input")
+
+    def evaluate_pair(
+        self, clip_a: EvaluationClip, clip_b: EvaluationClip, pair_id: str, order_tag: str,
+        prompt_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate exactly one ordered presentation without sending IDs or order metadata."""
+        if not self.supports_multi_audio:
+            raise NotImplementedError(f"{self.model_id} does not support multi-audio input")
+        if clip_a.item_id == clip_b.item_id or not pair_id.strip() or not order_tag.strip():
+            raise ValueError("Expected two distinct clips and nonempty pair_id and order_tag")
+        prompt = prompt_text or joint_prompt()
+        raw = self.generate_multi_audio(
+            [clip_a, clip_b], system_prompt="Base your choice on the two audio clips.",
+            user_prompt=prompt, phase="v4_joint_2afc",
+        )
+        parsed, status = extract_json_object(raw)
+        data = parsed or {}
+        side = str(data.get("chosen_real_side", raw)).strip().upper()
+        if side not in {"A", "B", "REFUSED"}:
+            side = "REFUSED" if status == "refused" else "PARSE_ERROR"
+        p = data.get("p_a_real")
+        if side not in {"A", "B"} or type(p) not in (int, float) or not 0 <= p <= 1:
+            p = None
+        return {
+            "pair_id": pair_id, "clip_a_id": clip_a.item_id, "clip_b_id": clip_b.item_id,
+            "order_tag": order_tag, "chosen_real_side": side, "p_a_real": p,
+            "p_token_a_real": None, "rationale": str(data.get("rationale") or ""),
+            "meta": {
+                "model_id": self.model_id, "prompt_variant": "v4_joint_2afc",
+                "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                "audio_transform": self.audio_transform, "raw_response": raw,
+            },
+        }
+
+    def evaluate_forced_ab_logprob(
+        self, clip: EvaluationClip, reversed_labels: bool = False,
+    ) -> dict[str, Any]:
+        raise NotImplementedError(f"{self.model_id} does not support first-token logprobs")
 
     def akouo_apparatus(self) -> dict[str, Any]:
         return {
@@ -68,6 +227,24 @@ class BaseAudioRunner(abc.ABC):
     ) -> SubmissionRecord:
         """Run canonical two-phase anti-priming listening (or compact single-pass) on one clip."""
         t0 = time.perf_counter()
+        if variant == "v3_forced_ab_logprob":
+            if compact:
+                raise ValueError("Compact mode requires a listening prompt")
+            result = self.evaluate_forced_ab_logprob(clip, reversed_labels=order_flipped)
+            probability = result["p_token_synthetic"]
+            if not 0 <= probability <= 1:
+                raise ValueError("Invalid synthetic token probability")
+            verdict = "SYNTHETIC_SOUNDSCAPE" if probability > 0.5 else "REAL_FIELD_RECORDING"
+            return SubmissionRecord(
+                item_id=clip.item_id, phase_a=PhaseAResponse(""),
+                phase_b=PhaseBResponse(verdict=verdict, p_synthetic=probability),
+                meta=SubmissionMeta.from_dict({
+                    "prompt_variant": variant, "parse_status": "token_logprob_ok",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    "raw_response": json.dumps(result, allow_nan=False), "order_flipped": order_flipped,
+                    "model_id": self.model_id, "p_token_synthetic": probability,
+                }),
+            )
         system = phase_a_system_prompt(variant)
 
         if compact:
@@ -147,10 +324,10 @@ def _select_flip_item_ids(clips: Sequence[EvaluationClip], flip_fraction: float)
     """Deterministically select a fraction of item_ids for order/framing flip audit."""
     if flip_fraction <= 0.0 or not clips:
         return set()
-    target_n = max(1, int(round(len(clips) * flip_fraction)))
+    target_n = max(1, round(len(clips) * flip_fraction))
     ranked = sorted(
         clips,
-        key=lambda c: hashlib.sha256(f"order-flip:{c.item_id}".encode("utf-8")).hexdigest(),
+        key=lambda c: hashlib.sha256(f"order-flip:{c.item_id}".encode()).hexdigest(),
     )
     return {c.item_id for c in ranked[:target_n]}
 
@@ -169,14 +346,23 @@ def run_evaluation(
 ) -> dict[str, Any]:
     """Run evaluation over clips with append-only JSONL --resume and 20% order-flip bias audit."""
     variant_name = f"compact_{variant}" if compact else variant
-    template_sha = prompt_template_sha256(variant, compact=compact)
+    template_sha = runner_prompt_sha256(variant, compact=compact)
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    started_at = datetime.now(timezone.utc).isoformat()
+    started_at = datetime.now(UTC).isoformat()
+    manifest_file = (
+        Path(manifest_out_path)
+        if manifest_out_path is not None
+        else out_file.with_suffix(".run_manifest.json")
+    )
 
     completed: set[tuple[str, bool]] = set()
     existing_records: list[dict[str, Any]] = []
     if resume and out_file.exists():
+        if manifest_file.is_file():
+            prior = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if prior.get("audio_transform") != runner.audio_transform:
+                raise ValueError("Cannot resume with a different audio transform.")
         existing_records = read_jsonl(out_file)
         for row in existing_records:
             existing_variant = row.get("meta", {}).get("prompt_variant")
@@ -255,6 +441,7 @@ def run_evaluation(
         "model_family": runner.model_family,
         "provider_openness": runner.provider_openness,
         "akouo_apparatus": runner.akouo_apparatus(),
+        "audio_transform": runner.audio_transform,
         "prompt_variant": variant_name,
         "prompt_template_sha256": template_sha,
         "dataset_manifest_sha256": (dataset_manifest_meta or {}).get("manifest_sha256"),
@@ -272,13 +459,8 @@ def run_evaluation(
         "order_flip_pairs": flip_pairs,
         "order_flip_rate": round(flip_changes / float(flip_pairs), 6) if flip_pairs else None,
         "started_at": started_at,
-        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "completed_at": datetime.now(UTC).isoformat(),
     }
 
-    manifest_file = (
-        Path(manifest_out_path)
-        if manifest_out_path is not None
-        else out_file.with_suffix(".run_manifest.json")
-    )
     manifest_file.write_text(json.dumps(run_manifest, indent=2) + "\n", encoding="utf-8")
     return run_manifest

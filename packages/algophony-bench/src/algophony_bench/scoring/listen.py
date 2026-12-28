@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -14,9 +15,21 @@ from algophony_bench.contracts import (
     SubmissionRecord,
     normalize_provider_openness,
 )
-from algophony_bench.scoring.common import is_half_tie, is_valid_submission, matched_ids
+from algophony_bench.scoring.common import (
+    is_half_tie,
+    is_valid_submission,
+    matched_concordance,
+    matched_ids,
+    primary_submissions,
+    recording_families,
+)
 from algophony_bench.scoring.judge import OfflineDeterministicJudge
-from algophony_bench.scoring.stats import compute_auroc
+from algophony_bench.scoring.stats import (
+    compute_auroc,
+    family_discrimination_ci95,
+    family_mean_ci95,
+    hautus_sdt,
+)
 from algophony_bench.taxonomy import evaluate_listening_grounding_stage1
 
 FAILURE_MODE_KEYS: tuple[str, ...] = (
@@ -90,6 +103,8 @@ def score_track1_listen(
     judge_overrides: Mapping[str, Mapping[str, float]] | None = None,
     model_metadata: Mapping[str, Any] | None = None,
     include_per_item: bool = False,
+    n_bootstrap: int = 400,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Score Track 1 (`Algophony-Listen`) with all 5 red-team mathematical patches.
 
@@ -152,6 +167,7 @@ def score_track1_listen(
     n_exact_half_ties = 0
 
     y_all: list[int] = []
+    correct_all: list[bool] = []
     auroc_scores: list[float] = []
     valid_y: list[int] = []
     valid_p: list[float] = []
@@ -187,6 +203,8 @@ def score_track1_listen(
     offline_used = not judge_overrides
     shared_cards = False
     concordance: list[float] = []
+    families = recording_families(primary_refs)
+    pair_families: list[str] = []
 
     for ref in primary_refs:
         y_true = ref.binary_label
@@ -275,6 +293,7 @@ def score_track1_listen(
 
         fa_i = (1.0 if is_correct else 0.0) * align_i
         y_all.append(y_true)
+        correct_all.append(is_correct)
         auroc_scores.append(auroc_score)
         bs_values.append(bs_i)
         g_listen_values.append(g_listen_i)
@@ -316,14 +335,8 @@ def score_track1_listen(
         if y_true == 1:
             for real in real_by_pair.get(ref.matched_pair_id, ()):
                 shared_cards |= ref.reference_scene_card == real.reference_scene_card
-                real_sub = primary_subs.get(real.item_id)
-                if not is_valid or not is_valid_submission(real_sub):
-                    concordance.append(0.0)
-                else:
-                    assert p_syn is not None and real_sub is not None
-                    p_real = real_sub.phase_b.p_synthetic
-                    assert p_real is not None
-                    concordance.append(0.5 if p_syn == p_real else float(p_syn > p_real))
+                concordance.append(matched_concordance(primary_subs.get(real.item_id), sub))
+                pair_families.append(families[real.item_id])
             gen_key = ref.generator_id or "unknown_generator"
             gen_items[gen_key].append(
                 {
@@ -371,6 +384,12 @@ def score_track1_listen(
     ba = 0.5 * (tpr + tnr)
     auroc_val = compute_auroc(y_all, auroc_scores)
     auroc = 0.5 if auroc_val is None else float(auroc_val)
+    valid_auc = compute_auroc(valid_y, valid_p)
+    sdt = hautus_sdt(tp, n_synth, n_real - tn, n_real)
+    ci_auc, ci_ba = family_discrimination_ci95(
+        y_all, auroc_scores, correct_all, [families[r.item_id] for r in primary_refs], n_bootstrap, seed,
+    )
+    c_pair = round(float(np.mean(concordance)), 6) if concordance else None
     s_disc = 0.5 * (max(0.0, 2.0 * ba - 1.0) + max(0.0, 2.0 * auroc - 1.0))
 
     # ------------------------------------------------------------------
@@ -414,19 +433,17 @@ def score_track1_listen(
     refusal_rate = n_invalid / float(n_total)
 
     # Order-flip bias diagnostic
-    order_flip_rate: float | None = None
-    n_order_pairs = 0
-    if flipped_subs:
-        flips = 0
-        for item_id, fsub in flipped_subs.items():
-            psub = primary_subs.get(item_id)
-            if is_valid_submission(psub) and is_valid_submission(fsub):
-                assert psub is not None
-                n_order_pairs += 1
-                if psub.phase_b.verdict != fsub.phase_b.verdict:
-                    flips += 1
-        if n_order_pairs > 0:
-            order_flip_rate = flips / float(n_order_pairs)
+    flips = 0
+    shifts: list[float] = []
+    for item_id, fsub in flipped_subs.items():
+        psub = primary_subs.get(item_id)
+        if is_valid_submission(psub) and is_valid_submission(fsub):
+            assert psub is not None
+            p, q = psub.phase_b.p_synthetic, fsub.phase_b.p_synthetic
+            assert p is not None and q is not None
+            shifts.append(q - p)
+            flips += int(psub.phase_b.verdict != fsub.phase_b.verdict)
+    n_order_pairs = len(shifts)
 
     # Mutually exclusive failure-mode rates summing strictly to 1.0
     failure_modes = {k: failure_counts[k] / float(n_total) for k in FAILURE_MODE_KEYS}
@@ -520,7 +537,9 @@ def score_track1_listen(
         ),
         "akouo_apparatus": meta_in.get("akouo_apparatus", {}),
         # Co-primary & composite scores (exact #20 synced keys)
-        "C_pair": round(float(np.mean(concordance)), 6) if concordance else None,
+        "C_pair": c_pair,
+        "c_pair": c_pair,
+        "ci95_c_pair": family_mean_ci95(concordance, pair_families, n_bootstrap, seed),
         "n_matched_pairs": len(concordance),
         "provisional_grounding": offline_used or shared_cards or bool(
             meta_in.get("provisional_grounding") or meta_in.get("shared_reference_cards")
@@ -532,6 +551,11 @@ def score_track1_listen(
         "tpr": round(tpr, 6),
         "tnr": round(tnr, 6),
         "auroc": round(auroc, 6),
+        "valid_only_auroc": None if valid_auc is None else round(valid_auc, 6),
+        "d_prime": round(sdt["d_prime"], 6),
+        "criterion_c": round(sdt["criterion_c"], 6),
+        "ci95_auroc": ci_auc,
+        "ci95_ba": ci_ba,
         "s_disc": round(s_disc, 6),
         "bs": round(bs, 6),
         "s_prob": round(s_prob, 6),
@@ -548,7 +572,10 @@ def score_track1_listen(
         "s_listen": round(s_listen, 6),
         "coverage": round(coverage, 6),
         "refusal_rate": round(refusal_rate, 6),
-        "order_flip_rate": None if order_flip_rate is None else round(order_flip_rate, 6),
+        "order_flip_rate": round(flips / n_order_pairs, 6) if shifts else None,
+        "mean_abs_prob_shift": round(math.fsum(map(abs, shifts)) / n_order_pairs, 6) if shifts else None,
+        "signed_prob_shift": round(math.fsum(shifts) / n_order_pairs, 6) if shifts else None,
+        "prob_change_rate": round(sum(d != 0 for d in shifts) / n_order_pairs, 6) if shifts else None,
         "order_flip_pairs": n_order_pairs,
         "failure_modes": failure_modes,
         "failure_mode_counts": failure_counts,
@@ -559,6 +586,7 @@ def score_track1_listen(
         "diagnostic_strata": diagnostic_strata,
         "counts": {
             "n_primary": n_total,
+            "n_recording_families": len(set(families.values())),
             "n_real": n_real,
             "n_synthetic": n_synth,
             "n_valid": n_valid,
@@ -574,4 +602,71 @@ def score_track1_listen(
     }
     if include_per_item:
         result["per_item"] = per_item_details
+    for field in ("prompt_variant", "audio_transform"):
+        if field in meta_in:
+            result[field] = meta_in[field]
     return result
+
+
+def _aligned_control(real: ReferenceItem, control: ReferenceItem) -> bool:
+    """Require an explicit link and reject contradicting source, crop or sample metadata."""
+    if real.sample_aligned is False or control.sample_aligned is False:
+        return False
+    if not (control.matched_pair_id or control.source_entry_id or control.family_id):
+        return False
+    for name in ("matched_pair_id", "source_entry_id", "family_id"):
+        expected = getattr(control, name)
+        if expected and expected != getattr(real, name):
+            return False
+    for name in ("source_dataset", "sample_rate_hz", "n_samples"):
+        a, b = getattr(real, name), getattr(control, name)
+        if a is not None and b is not None and a != b:
+            return False
+    for name in ("crop_start_s", "crop_end_s"):
+        a, b = (real.sanitize_metrics or {}).get(name), (control.sanitize_metrics or {}).get(name)
+        if a is not None and b is not None and a != b:
+            return False
+    return True
+
+
+def score_codec_subtraction(
+    submissions: Sequence[SubmissionRecord | Mapping[str, Any]],
+    ref_items: Sequence[ReferenceItem | Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compare valid single-clip p(S) values within aligned SAME round-trip controls."""
+    refs = [r if isinstance(r, ReferenceItem) else ReferenceItem.from_dict(dict(r)) for r in ref_items]
+    subs = primary_submissions(submissions)
+    scores = {cid: row.phase_b.p_synthetic for cid, row in subs.items() if is_valid_submission(row)}
+    reals = [r for r in refs if r.is_primary_binary and r.source_class == "real"]
+    generated: dict[str, list[ReferenceItem]] = defaultdict(list)
+    for r in refs:
+        if r.is_primary_binary and r.source_class == "synthetic" and r.matched_pair_id:
+            generated[r.matched_pair_id].append(r)
+    controls = [
+        r for r in refs if not r.is_attention_check
+        and r.diagnostic_stratum in {"sa3_same_roundtrip", "same_roundtrip"}
+    ]
+    codec, residual = [], []
+    for control in controls:
+        c = scores.get(control.item_id)
+        if c is None:
+            continue
+        matches = [r for r in reals if _aligned_control(r, control)]
+        if len(matches) != 1:  # Never guess the source crop in a multi-recording family.
+            continue
+        real = matches[0]
+        p = scores.get(real.item_id)
+        if p is None:
+            continue
+        codec.append(c - p)
+        for synth in generated.get(real.matched_pair_id, ()):
+            s = scores.get(synth.item_id)
+            if s is not None:
+                residual.append(s - c)
+    return {
+        "n_controls": len(controls),
+        "n_aligned_controls": len(codec),
+        "n_triples": len(residual),
+        "delta_codec": round(math.fsum(codec) / len(codec), 6) if codec else None,
+        "delta_residual": round(math.fsum(residual) / len(residual), 6) if residual else None,
+    }

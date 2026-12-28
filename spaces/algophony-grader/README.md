@@ -14,7 +14,7 @@ short_description: Dual-track leaderboard and sealed Track 1 grader.
 
 # The Algophony Test — Sealed Submission Grader & Leaderboard Space
 
-Official Hugging Face Space (`sonicfieldlabs/algophony-grader`) hosting:
+The [`sonicfield/algophony-grader` Space](https://huggingface.co/spaces/sonicfield/algophony-grader) grades submissions for [`sonicfield/algophony-bench`](https://huggingface.co/datasets/sonicfield/algophony-bench) and hosts the following views.
 
 1. **Track 1 (`Algophony-Listen`) Public Leaderboard** — Co-primary Epistemic Authenticity (`EAI`) and Listening Grounding (`LGI`), unified `ALI`, calibration (`S_cal`, `ECE_10`, `OCE`), failure-mode diagnostics, and contamination strata.
 2. **Track 2 (`Algophony-Synth`) Blind Human Leaderboard** — Per-generator `ASI`, two-sided `IND`, blind human `EWF`, Fool Rate, Hautus SDT $d'$ & $c$, `HYPER_REAL` warnings, crossed cluster-bootstrap 95% CIs, Krippendorff's $\alpha$, and Bradley-Terry / Elo anchored at `REAL = 1500`.
@@ -25,7 +25,7 @@ Official Hugging Face Space (`sonicfieldlabs/algophony-grader`) hosting:
 
 | Variable | Required | Description |
 |---|---|---|
-| `SEALED_KEY_HF_REPO` and `SEALED_KEY_HF_FILENAME` | Hub option | Private dataset repository and JSONL filename. |
+| `SEALED_KEY_HF_REPO` and `SEALED_KEY_HF_FILENAME` | Hub option | Set `sonicfield/algophony-bench-sealed` and `key_eval_public.jsonl` for the official private key. |
 | `HF_TOKEN` and `SEALED_KEY_SHA256` | Required for Hub | Store a fine-grained read-only token and the independently verified 64-hex file digest as Space secrets. |
 | `SEALED_KEY_JSON` | Inline option | Small JSON array or JSONL key held in a Space secret. |
 | `SEALED_KEY_PATH` | Local option | Private path to the JSONL key outside all public and upload directories. |

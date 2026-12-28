@@ -71,7 +71,7 @@ extra_gated_fields:
   I agree to use the blinded evaluation audio strictly for evaluation and never for model training or distillation: checkbox
 ---
 
-# Dataset Card: The Algophony Test (`sonicfieldlabs/algophony-bench`)
+# Dataset Card: The Algophony Test (`sonicfield/algophony-bench`)
 
 > **Benchmark Canary String:** `ALGOPHONY_TEST_CANARY_V1_DO_NOT_TRAIN_7f4c9a2e-3b18-4d91-a6e0-9c25b841f013`  
 > Do not include audio, manifests, captions, Reference Scene Cards, or ground-truth keys carrying this canary in any model pretraining, post-training, RLHF, or distillation corpus.
@@ -80,7 +80,7 @@ extra_gated_fields:
 
 ## Pilot v0.1 calibration status
 
-The [Pilot v0.1 leaderboard](https://github.com/sonicfieldlabs/algophony/blob/main/benchmark/exports/algophony-test-leaderboard.json) is a calibration run. Gate 0 passed. Gate 1 was blocked (pooled AUROC 0.8825, balanced accuracy 0.7833) and Gate 2 failed (legacy maximum cosine 0.9942). The pilot used an explicit development override. Its scores are provisional and do not establish release readiness or shortcut-free listening.
+The [Pilot v0.1 leaderboard](https://github.com/sonicfieldlabs/algophony/blob/main/benchmark/exports/algophony-test-leaderboard.json) is a calibration run. Gate 0 passed. Gate 1 was blocked (pooled AUROC 0.8825, balanced accuracy 0.7833) and Gate 2 failed its 16 kHz probe. The revised duplicate check passed with maximum cosines of 0.1961 across classes and 0.1810 across splits. The pilot used an explicit development override. Its scores are provisional and do not establish release readiness or shortcut-free listening.
 
 New bundles report the cross-class and cross-split maxima separately. A null maximum means there were no eligible comparisons. The centered temporal, MFCC and mel-contrast descriptor uses a provisional threshold of 0.92. Its cosines are not directly comparable to the pilot’s legacy values or to CLAP/Perch embeddings. The audit records the descriptor, threshold, exact file-hash and session checks, and the result of the 16 kHz mono probe. An enabled probe must pass. A disabled probe cannot qualify a release.
 
@@ -112,14 +112,14 @@ The table describes the target channel for primary clips. The sanitizer verifies
 
 `manifest.json` records the version, release tier, split counts, signal channel, audit summary and any override. `SHA256SUMS` covers the public files, including this card and `ATTRIBUTION_LEDGER.json`.
 
-For each available public split (`dev`, `eval_public`, `diagnostic`), the Hugging Face configuration `<split>_manifest` reads `<split>/manifest.jsonl`. Resolve each row’s `audio_relpath` relative to that manifest. The separate `<split>_audio` configuration reads the WAV files in `<split>/audio/`. Optional `<split>_parquet` configurations read `parquet/<split>-*.parquet` with embedded audio bytes. The generated card lists only configurations present in the bundle. The blind split omits labels and source mappings in every format. Hidden audio and answer keys stay outside the public tree.
+For each available public split (`dev`, `eval_public`, `diagnostic`), the Hugging Face configuration `<split>_manifest` reads `<split>/manifest.jsonl`. Resolve each row’s `audio_relpath` relative to that manifest. The separate `<split>_audio` configuration reads the WAV files in `<split>/audio/`. Optional `<split>_parquet` configurations read `parquet/<split>-*.parquet` with embedded audio bytes. The generated card lists only configurations present in the bundle. The blind split omits labels and source mappings in every format. Hidden audio and answer keys stay outside the public tree. Only the grading service and authorized maintainers need the private `sonicfield/algophony-bench-sealed` dataset.
 
 ### Split targets
 
 | Split | Pilot v0.1 | Full v1.0 | Class Balance | Ground-Truth Visibility |
 | --- | ---: | ---: | --- | --- |
 | `dev` | 20 | **100** | 50% Real / 50% Synthetic | Open (audio + labels + Reference Scene Cards) |
-| `eval_public` | 100 | **300** | 50% Real / 50% Synthetic | Public gated blind audio + **Sealed Answer Key** (scored via `spaces/algophony-grader`) |
+| `eval_public` | 100 | **300** | 50% Real / 50% Synthetic | Public gated blind audio + **Sealed Answer Key** (scored via [`sonicfield/algophony-grader`](https://huggingface.co/spaces/sonicfield/algophony-grader)) |
 | `test_hidden` | — | **200** | 50% Real / 50% Synthetic | Private holdout (never publicly redistributed; `unseen_private_owned` real + held-out generators) |
 | `diagnostic` | +20 | **+60** | Out-of-binary | Quarantined companion strata (`sa3_same_roundtrip`, `impossible_ecology`, procedural controls) |
 
