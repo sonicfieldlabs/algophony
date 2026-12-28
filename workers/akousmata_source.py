@@ -186,6 +186,16 @@ def _is_private_local_uri(uri: str) -> bool:
     return len(uri) >= 3 and uri[1:3] == ":\\"
 
 
+def _finite_non_negative_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return out if math.isfinite(out) and out >= 0.0 else None
+
+
 def build_earworm_trace(record: dict[str, Any]) -> dict[str, Any]:
     """A compact, schema-conformant ``earworm_trace`` bridge for one akousma."""
     provenance = record.get("provenance") or {}
@@ -224,12 +234,15 @@ def build_earworm_trace(record: dict[str, Any]) -> dict[str, Any]:
         uri = audio.get("uri")
         if isinstance(uri, str) and uri and not _is_private_local_uri(uri):
             asset_entry["uri"] = uri
-        if isinstance(audio.get("duration_seconds"), (int, float)) and audio["duration_seconds"] >= 0:
-            asset_entry["duration_seconds"] = float(audio["duration_seconds"])
-        if isinstance(audio.get("sample_rate"), int) and audio["sample_rate"] >= 1:
-            asset_entry["sample_rate"] = audio["sample_rate"]
-        if isinstance(audio.get("channels"), int) and audio["channels"] >= 1:
-            asset_entry["channels"] = audio["channels"]
+        duration = _finite_non_negative_float(audio.get("duration_seconds"))
+        if duration is not None:
+            asset_entry["duration_seconds"] = duration
+        sample_rate = audio.get("sample_rate")
+        if isinstance(sample_rate, int) and not isinstance(sample_rate, bool) and sample_rate >= 1:
+            asset_entry["sample_rate"] = sample_rate
+        channels = audio.get("channels")
+        if isinstance(channels, int) and not isinstance(channels, bool) and channels >= 1:
+            asset_entry["channels"] = channels
         if provenance.get("provenance_id"):
             asset_entry["provenance_id"] = str(provenance["provenance_id"])
         asset_refs.append(asset_entry)
@@ -289,7 +302,7 @@ def akousma_to_prompt_record(record: dict[str, Any]) -> dict[str, Any]:
         "prompt_text": _listening_text(record),
         "summary": record.get("summary"),
         "category": (record.get("tags") or ["uncategorized"])[0],
-        "duration_target": audio.get("duration_seconds"),
+        "duration_target": _finite_non_negative_float(audio.get("duration_seconds")),
         "audio_uri": audio.get("uri"),
         "content_hash": audio.get("content_hash"),
         "originating_app": provenance.get("originating_app"),
@@ -385,20 +398,9 @@ def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[
 def _coerce_valid_time_range_ms(value: Any) -> list[float] | None:
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         return None
-    start, end = value
-    if (
-        isinstance(start, bool)
-        or isinstance(end, bool)
-        or not isinstance(start, (int, float))
-        or not isinstance(end, (int, float))
-    ):
-        return None
-    try:
-        s = float(start)
-        e = float(end)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not (math.isfinite(s) and math.isfinite(e) and 0.0 <= s <= e):
+    s = _finite_non_negative_float(value[0])
+    e = _finite_non_negative_float(value[1])
+    if s is None or e is None or s > e:
         return None
     return [s, e]
 

@@ -114,6 +114,40 @@ class PromptRecordShapeTests(unittest.TestCase):
         # withheld content never exists anywhere in the prompt record
         self.assertNotIn("hello", str(prompt))
 
+    def test_nonfinite_overflow_negative_and_bool_duration_sanitized(self):
+        for bad_duration in (10**500, float("inf"), float("-inf"), float("nan"), -5.0, True, False, "12.0"):
+            with self.subTest(duration=bad_duration):
+                record = {
+                    "akousma_id": "akm_dur_bad",
+                    "audio": {
+                        "asset_id": "a_bad",
+                        "duration_seconds": bad_duration,
+                        "sample_rate": True,
+                        "channels": True,
+                    },
+                    "provenance": {"originating_app": "oida"},
+                    "lineage": {"parent_akousma_ids": []},
+                }
+                prompt = akousmata_source.akousma_to_prompt_record(record)
+                self.assertIsNone(prompt["duration_target"])
+                asset = prompt["earworm_trace"]["asset_refs"][0]
+                self.assertNotIn("duration_seconds", asset)
+                self.assertNotIn("sample_rate", asset)
+                self.assertNotIn("channels", asset)
+
+        valid_record = {
+            "akousma_id": "akm_dur_ok",
+            "audio": {"asset_id": "a_ok", "duration_seconds": 4.5, "sample_rate": 48000, "channels": 2},
+            "provenance": {"originating_app": "oida"},
+            "lineage": {"parent_akousma_ids": []},
+        }
+        prompt_ok = akousmata_source.akousma_to_prompt_record(valid_record)
+        self.assertEqual(prompt_ok["duration_target"], 4.5)
+        asset_ok = prompt_ok["earworm_trace"]["asset_refs"][0]
+        self.assertEqual(asset_ok["duration_seconds"], 4.5)
+        self.assertEqual(asset_ok["sample_rate"], 48000)
+        self.assertEqual(asset_ok["channels"], 2)
+
 
 @unittest.skipUnless(HAVE_AKOUSMA, "akousma package not available")
 class AkousmataSourceTests(unittest.TestCase):
