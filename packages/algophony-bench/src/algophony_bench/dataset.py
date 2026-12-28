@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+import wave
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -34,6 +36,34 @@ def sha256_file(path: str | Path) -> str:
 
 def compute_manifest_sha256(manifest_path: str | Path) -> str:
     return sha256_file(manifest_path)
+
+
+def prepend_dev_anchors(
+    target: EvaluationClip, anchors: Sequence[EvaluationClip], path: Path,
+) -> EvaluationClip:
+    """Create a transient three-part PCM stimulus without altering any source WAV."""
+    if len(anchors) != 2:
+        raise ValueError("Expected exactly two dev anchors")
+    segments = []
+    for clip in [*anchors, target]:
+        if clip.audio_path is None:
+            raise ValueError(f"Missing WAV for {clip.item_id}")
+        with wave.open(str(clip.audio_path), "rb") as wav:
+            if not segments:
+                params = wav.getparams()
+            elif wav.getparams() != params:
+                raise ValueError("V2 requires identical PCM format and duration for anchors and target")
+            pcm = wav.readframes(params.nframes)
+            if not pcm or len(pcm) != params.nframes * params.nchannels * params.sampwidth:
+                raise ValueError(f"Empty or truncated anchor stimulus input for {clip.item_id}")
+            segments.append(pcm)
+    with path.open("xb") as handle, wave.open(handle, "wb") as output:
+        output.setparams(params)
+        output.writeframes(b"".join(segments))
+    return replace(
+        target, audio_path=path, duration_s=3 * params.nframes / params.framerate,
+        sample_rate_hz=params.framerate, channels=params.nchannels, sha256=None, metadata=None,
+    )
 
 
 def _relative_path(value: Any) -> Path:
@@ -89,11 +119,15 @@ def load_evaluation_split(
                 EvaluationClip(
                     item_id=w.stem,
                     audio_path=w,
-                    sha256=sha256_file(w) if verify_checksums else None,
+                    sha256=sha256_file(w),
                 )
                 for w in wavs
             ]
-            return clips, {"source": str(wav_dir), "manifest_sha256": None, "split": split or "local"}
+            contents = json.dumps([(c.item_id, c.sha256) for c in clips], separators=(",", ":"))
+            return clips, {
+                "source": str(wav_dir), "manifest_sha256": hashlib.sha256(contents.encode()).hexdigest(),
+                "split": split or "local",
+            }
         source = _inside(source, manifest_file)
 
     base_dir = source.parent
@@ -205,7 +239,7 @@ def _verify_snapshot(root: Path, split: str) -> Path:
 
 
 def download_from_hf(
-    repo_id: str = "sonicfieldlabs/algophony-bench",
+    repo_id: str = "sonicfield/algophony-bench",
     *,
     revision: str | None = None,
     split: str = "eval_public",

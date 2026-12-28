@@ -3,10 +3,63 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 from scipy.stats import norm, rankdata, spearmanr
+
+
+def family_bootstrap_indices(
+    families: Sequence[str], n_bootstrap: int, seed: int,
+) -> Iterator[np.ndarray]:
+    """Resample whole recording families, retaining multiplicity and every dependent observation."""
+    if n_bootstrap < 0:
+        raise ValueError("n_bootstrap must be non-negative")
+    if len(families) == 0 or not n_bootstrap:
+        return
+    groups: dict[str, list[int]] = {}
+    for i, family in enumerate(families):
+        groups.setdefault(family, []).append(i)
+    blocks = [np.asarray(groups[key]) for key in sorted(groups)]
+    rng = np.random.default_rng(seed)
+    for _ in range(n_bootstrap):
+        draw = rng.integers(len(blocks), size=len(blocks))
+        yield np.concatenate([blocks[i] for i in draw])
+
+
+def _ci95(samples: Sequence[float]) -> list[float] | None:
+    if not samples:
+        return None
+    return [round(float(x), 6) for x in np.percentile(samples, [2.5, 97.5])]
+
+
+def family_mean_ci95(
+    values: Sequence[float], families: Sequence[str], n_bootstrap: int, seed: int,
+) -> list[float] | None:
+    if len(values) != len(families):
+        raise ValueError("Expected one family per observation")
+    data = np.asarray(values)
+    return _ci95([float(data[ix].mean()) for ix in family_bootstrap_indices(families, n_bootstrap, seed)])
+
+
+def family_discrimination_ci95(
+    labels: Sequence[int], scores: Sequence[float], correct: Sequence[bool],
+    families: Sequence[str], n_bootstrap: int, seed: int,
+) -> tuple[list[float] | None, list[float] | None]:
+    """Percentile CIs for penalized AUROC and BA, skipping resamples missing either class."""
+    if not len(labels) == len(scores) == len(correct) == len(families):
+        raise ValueError("Expected one label, score, decision and family per observation")
+    y, s, hits = np.asarray(labels), np.asarray(scores), np.asarray(correct)
+    auc_samples, ba_samples = [], []
+    for ix in family_bootstrap_indices(families, n_bootstrap, seed):
+        auc = compute_auroc(y[ix], s[ix])
+        if auc is None:
+            continue
+        auc_samples.append(auc)
+        positive = y[ix] == 1
+        ba_samples.append(float((hits[ix[positive]].mean() + hits[ix[~positive]].mean()) / 2))
+    return _ci95(auc_samples), _ci95(ba_samples)
 
 
 def compute_auroc(
