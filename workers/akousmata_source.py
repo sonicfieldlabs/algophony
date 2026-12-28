@@ -383,20 +383,24 @@ def write_eval(akousma_id: str, payload: dict[str, Any], *, store=None) -> dict[
 
 
 def _coerce_valid_time_range_ms(value: Any) -> list[float] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    start, end = value
     if (
-        not isinstance(value, (list, tuple))
-        or len(value) != 2
-        or any(
-            isinstance(v, bool)
-            or not isinstance(v, (int, float))
-            or not math.isfinite(v)
-            or v < 0
-            for v in value
-        )
-        or float(value[0]) > float(value[1])
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, (int, float))
+        or not isinstance(end, (int, float))
     ):
         return None
-    return [float(value[0]), float(value[1])]
+    try:
+        s = float(start)
+        e = float(end)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(s) and math.isfinite(e) and 0.0 <= s <= e):
+        return None
+    return [s, e]
 
 
 def _validate_time_range_ms(name: str, value: list[float] | tuple[float, float] | None) -> list[float] | None:

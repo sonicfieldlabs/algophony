@@ -637,6 +637,8 @@ class AkousmataSourceTests(unittest.TestCase):
             [0.0, False],
             [float("nan"), 100.0],
             [0.0, float("inf")],
+            [0, 10**400],
+            [10**400, 10**401],
             [100.0],
             [100.0, 200.0, 300.0],
             "100-200",
@@ -671,6 +673,12 @@ class AkousmataSourceTests(unittest.TestCase):
                 "source_time_range_ms": [True, 200.0],
                 "target_time_range_ms": [50.0, 250.0],
             },
+            {
+                "type": "recurs_with",
+                "target_akousma_id": pid,
+                "source_time_range_ms": [0, 10**400],
+                "target_time_range_ms": [10**400, 10**401],
+            },
         ]
         orig_effective = self.store.effective_record
 
@@ -697,6 +705,7 @@ class AkousmataSourceTests(unittest.TestCase):
                     "direction": "outgoing",
                     "target_time_range_ms": [50.0, 250.0],
                 },
+                {"type": "recurs_with", "akousma_id": pid, "direction": "outgoing"},
             ],
         )
         self.assertEqual(
@@ -710,6 +719,7 @@ class AkousmataSourceTests(unittest.TestCase):
                     "direction": "incoming",
                     "target_time_range_ms": [50.0, 250.0],
                 },
+                {"type": "recurs_with", "akousma_id": cid, "direction": "incoming"},
             ],
         )
 
