@@ -105,14 +105,13 @@ the dev run, then checkpoint each model, prompt and audio condition separately.
 | Component | Contract used here | Integration |
 | --- | --- | --- |
 | [AKOÚŌ](https://github.com/sonicfieldlabs/akouo) | Current `akouo/v0.10` deterministic planner and historical Oída `akouo/v0.9` host profile; `akouo-contract 0.12.1` | Preserve the report's actual producer contract; package versions do not renumber it. |
-| [Earworm](https://github.com/sonicfieldlabs/earworm) | Compact trace bridge; `akousma 0.10.1` | Session provenance and references. This bridge is not a complete canonical record or automatic adoption. |
-| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | Akousmata 0.9.1 | Independent canonical memory owner; batch-source reads and evaluation stamps remain explicit. |
+| [Earworm](https://github.com/sonicfieldlabs/earworm) | Compact trace bridge; `akousma >=0.12.0` (`record_overlays`, sub-clip relations, Auditum bridge) | Session provenance, non-destructive `evaluation`/`relation` overlays (`record_overlays`), and sub-clip relation ranges. This bridge is not a complete canonical record or automatic adoption. |
+| [Akousmata](https://github.com/sonicfieldlabs/akousmata) | `akousmata >=0.11.0`, `auditum >=0.2.0` | Independent canonical memory owner; batch-source reads, non-destructive overlay writes, and governed `.auditum` exports (`export_eval_auditum()` / `--export-auditum`) remain explicit. |
 | [Oída](https://github.com/sonicfieldlabs/oida) | Explicit `oida/gateway/v0.5` and `oida/gateway/v0.6` projections; Oída 0.13.2 and 0.14.0 | Preserve the received contract and attributed claims. Refusals and absent events cannot become listening traces; unknown gateway contracts fail. |
 | [GERM](https://github.com/sonicfieldlabs/germ) | GERM 0.7.0 | Independent downstream generation owner; no engine or checkpoint is selected here. |
 | [ORAM](https://github.com/sonicfieldlabs/oram) | No version pinned | Exported audio can enter datasets and listening workflows; there is no direct runtime dependency. |
 
-These are GitHub releases of 14 and 21 October 2026; none is on PyPI. Each project's
-current release is on [listening.md's Stack page](https://listening.md/stack).
+AKOÚŌ, Oída, and GERM gateway contracts reflect the reviewed October 2026 releases; the optional shared-store overlay and `.auditum` export surface requires `akousma >=0.12.0`, `akousmata >=0.11.0`, and `auditum >=0.2.0`. None is on PyPI; each project's current release is on [listening.md's Stack page](https://listening.md/stack).
 
 Every listening report separates `heard`, `measured`, `inferred`,
 `interpreted`, `speculative`, and `undetermined` claims. Automated reports

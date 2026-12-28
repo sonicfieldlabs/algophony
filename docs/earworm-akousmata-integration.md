@@ -1,7 +1,9 @@
 # Earworm and Akousmata Integration
 
-Reviewed on 21 October 2026 against Akousma 0.10.1, Akousmata 0.9.1, AKOÚŌ 0.12.1
-and Oída 0.13.2 by exact artifact identity. Algophony accepts the two explicit
+Gateway interoperability was reviewed on 21 October 2026 against AKOÚŌ 0.12.1
+and Oída 0.13.2 by exact artifact identity; the batch shared-store overlay and
+portable `.auditum` export surface targets `akousma >=0.12.0`, `akousmata >=0.11.0`,
+and `auditum >=0.2.0`. Algophony accepts the two explicit
 Oída gateway projections v0.5 and v0.6, preserves the received contract and
 claims, and rejects refused or missing listening events. The compact trace is
 not canonical memory admission and confers no source, model or research rights.
@@ -111,17 +113,40 @@ The shared store shipped (earworm `akousma_spec_v1.md`; platform application-dat
 directory by default, with an `$AKOUSMATA_PATH` override). Algophony's batch surface is
 `workers/akousmata_source.py`:
 
-- `load_akousmata(originating_app=..., origin=..., limit=...)` — query records for a run.
+- `load_akousmata(originating_app=..., origin=..., limit=...)` — query records for a run,
+  folding append-only `record_overlays` via `effective_record()` while leaving canonical
+  stored records immutable.
 - `akousma_to_prompt_record(record)` — one akousma → an Algophony prompt/eval input,
-  carrying a schema-conformant `earworm_trace` bridge.
-- `write_eval(akousma_id, payload)` — stamp results back as `extensions["algophony.eval"]`.
-- `ancestry(akousma_id)` — the lineage behind a sound.
-- CLI: `python -m workers.akousmata_source --app germ --prompt-records`.
+  carrying a schema-conformant `earworm_trace` bridge, optional `location`/`capture`/`covenant`,
+  and spec v1.6 `subject`, `schema_version`, and `auditum` metadata (`record_class`,
+  `listener_type`/`listener_types`, counts) while extracting text from `akouo.describe`,
+  `oida.listen`, `oida.human`, `oida.moss`, `oida.signal`, generation prompt, or `subject`.
+- `write_eval(akousma_id, payload)` — append evaluation results as a non-destructive
+  `evaluation` overlay in `record_overlays` (surfaced under
+  `effective_record()["extensions"]["algophony.eval"]` without rewriting canonical storage).
+- `add_relation(akousma_id, rel_type, target_akousma_id, ..., source_time_range_ms=..., target_time_range_ms=...)`
+  / `related(akousma_id, rel_type=...)` — append and query non-destructive `relation`
+  overlays, including optional sub-clip millisecond ranges (`source_time_range_ms`,
+  `target_time_range_ms`).
+- `export_eval_auditum(akousma_id, output_path=..., target_projection="redacted", include_audio=False, media_release_audience=...)`
+  — export an encounter and its additive `evaluation`/`relation` overlays as a verified
+  portable `.auditum` archive through Akousmata's governed exporter. Defaults to
+  `target_projection="redacted"` so private `owner_local` disclosures (such as `location`)
+  are stripped out of the box; pass `target_projection="full"` explicitly for
+  disclosure-free full exports.
+- `ancestry(akousma_id)`, `find_by_hash(content_hash)`, `verify_store()` — causal
+  lineage, content-hash recurrence lookup, and store integrity reporting.
+- CLI:
+  - `python -m workers.akousmata_source --app germ --prompt-records`
+  - `python -m workers.akousmata_source --export-auditum <AKOUSMA_ID> --output out.auditum --projection redacted`
+    (optional `--include-audio --audience <STR>` for governed audio release).
 
-The `akousma` reference package is an **optional** dependency
-(`pip install "akousma @ git+https://github.com/sonicfieldlabs/earworm.git@akousma-v0.10.1#subdirectory=packages/py-akousma"`; historical reports keep their original producer contract); without it the module
-raises `AkousmataUnavailable` and nothing else in Algophony is affected. Tests:
-`scripts/test_akousmata_source.py` (skips when the package is absent).
+The `akousma` reference package (`akousma >=0.12.0` for non-destructive `record_overlays`
+and sub-clip relations) and governed Auditum export stack (`akousmata >=0.11.0`,
+`auditum >=0.2.0`) are **optional** dependencies (historical reports keep their original
+producer contract); without them the module raises `AkousmataUnavailable` and nothing
+else in Algophony is affected. Tests: `scripts/test_akousmata_source.py` (skips store
+and Auditum tests when the optional packages are absent).
 
 ## Historical spec v1.2 update (Earworm v0.3, 2026-07-11)
 
