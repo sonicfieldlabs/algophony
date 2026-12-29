@@ -50,6 +50,12 @@ def default_rir_dir() -> Path | None:
     return None
 
 
+def sha256_file(path: str | Path) -> str:
+    """Compute SHA-256 content hash of an impulse response file."""
+    with Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def list_apache2_rirs(rir_dir: str | Path | None = None) -> list[Path]:
     """Return sorted list of genuine RIR impulse response files (excluding noise files)."""
     resolved = Path(rir_dir).expanduser() if rir_dir is not None else default_rir_dir()
@@ -60,6 +66,32 @@ def list_apache2_rirs(rir_dir: str | Path | None = None) -> list[Path]:
         if p.is_file() and p.suffix.lower() in {".flac", ".wav"} and "_rir_" in p.name.lower()
     )
     return rirs
+
+
+def verify_unique_rirs(rir_paths: list[Path], *, validate_audio: bool = True) -> list[tuple[Path, str]]:
+    """Verify every RIR file has a distinct SHA-256 content hash (and optional finite non-silent audio).
+
+    Raises ValueError if two RIR files share identical content bytes or fail audio integrity checks.
+    """
+    seen_hashes: dict[str, str] = {}
+    verified: list[tuple[Path, str]] = []
+    for p in rir_paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"RIR file not found: {p.name}")
+        digest = sha256_file(p)
+        if digest in seen_hashes:
+            raise ValueError(
+                f"Duplicate impulse-response content detected: {p.name} matches {seen_hashes[digest]} ({digest[:12]})."
+            )
+        if validate_audio:
+            raw, sr = decode_audio_float64(p)
+            if sr <= 0 or raw.size == 0 or not np.all(np.isfinite(raw)):
+                raise ValueError(f"Invalid or non-finite impulse response audio: {p.name}")
+            if float(np.max(np.abs(raw))) <= 1e-6:
+                raise ValueError(f"Silent impulse response rejected: {p.name}")
+        seen_hashes[digest] = p.name
+        verified.append((p, digest))
+    return verified
 
 
 def build_rir_acoustic_hybrid(
@@ -99,7 +131,10 @@ def build_rir_acoustic_hybrid(
     else:
         fg_m = fg_m[:n_target]
 
+    rir_sha256 = sha256_file(rir_file)
     rir_raw, rir_sr = decode_audio_float64(rir_file)
+    if rir_raw.size == 0 or not np.all(np.isfinite(rir_raw)) or float(np.max(np.abs(rir_raw))) <= 1e-6:
+        raise ValueError(f"Invalid or silent impulse response: {rir_file.name}")
     rir_m = resample_audio(downmix_mono(rir_raw), rir_sr, target_sr)[:, 0]
     # Truncate to max 0.6 s early/mid reflections so outdoor scenes stay grounded (not cathedral tails)
     rir_m = rir_m[: int(0.6 * target_sr)]
@@ -129,6 +164,9 @@ def build_rir_acoustic_hybrid(
         "sample_rate_hz": target_sr,
         "duration_s": round(len(mix) / target_sr, 6),
         "rir_name": rir_file.name,
+        "rir_sha256": rir_sha256,
+        "rir_sample_rate_hz": int(rir_sr),
+        "rir_duration_s": round(len(rir_raw) / float(rir_sr), 6),
         "wet_mix": round(resolved_wet, 4),
         "real_waveform_mixed": False,
     }

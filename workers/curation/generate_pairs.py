@@ -16,7 +16,7 @@ from typing import Any
 
 from workers.analysis.sanitize import decode_audio_float64, resample_audio, select_interior_crop
 from workers.analysis.shortcut_audit import check_gate0_5_pair_admission
-from workers.curation.rir_hybrid import build_rir_acoustic_hybrid, list_apache2_rirs
+from workers.curation.rir_hybrid import build_rir_acoustic_hybrid, list_apache2_rirs, verify_unique_rirs
 from workers.pipeline import get_adapter
 from workers.provider_registry import (
     PROVIDER_REGISTRY,
@@ -51,7 +51,41 @@ def _load_completed(checkpoint_path: Path) -> dict[tuple[str, str], dict[str, An
     return done
 
 
-def _validate_generation(record: dict[str, Any], plan: dict[str, Any], spec: dict[str, Any]) -> None:
+def preassign_unique_rirs(
+    pair_specs: list[dict[str, Any]],
+    available_rirs: list[Path],
+    *,
+    validate_audio: bool = True,
+) -> dict[str, tuple[Path, str]]:
+    """Preassign strictly unique-content RIRs across the COMPLETE pair plan before filtering or resume.
+
+    Ensures resumed runs and per-provider subset runs always receive the exact same
+    global without-replacement RIR mapping and rejects duplicate impulse-response files
+    by SHA-256 content hash.
+    """
+    rir_pair_ids = [
+        str(spec["matched_pair_id"])
+        for spec in pair_specs
+        if str(spec.get("generation_mode", "text_to_audio")) == "rir_hybrid"
+    ]
+    if not rir_pair_ids:
+        return {}
+    verified = verify_unique_rirs(available_rirs, validate_audio=validate_audio)
+    if len(verified) < len(rir_pair_ids):
+        raise FileNotFoundError(
+            f"Tier-3 rir_hybrid requires at least {len(rir_pair_ids)} distinct-content Apache-2.0 "
+            f"OpenSLR 28 RIR files across the full plan (found {len(verified)})."
+        )
+    return {pid: verified[idx] for idx, pid in enumerate(rir_pair_ids)}
+
+
+def _validate_generation(
+    record: dict[str, Any],
+    plan: dict[str, Any],
+    spec: dict[str, Any],
+    *,
+    expected_rir: tuple[Path, str] | None = None,
+) -> None:
     pair_id = plan["matched_pair_id"]
     for key in ("split", "generation_mode", "duration_seconds", "compiled_prompt"):
         if record.get(key) != plan[key]:
@@ -65,6 +99,19 @@ def _validate_generation(record: dict[str, Any], plan: dict[str, Any], spec: dic
         raise ValueError(f"Checkpoint seed changed for {pair_id}.")
     if record.get("source_class") != "synthetic" or not record.get("provider_openness"):
         raise ValueError(f"Incomplete checkpoint metadata for {pair_id}.")
+    if plan.get("generation_mode") == "rir_hybrid" and expected_rir is not None:
+        exp_path, exp_sha = expected_rir
+        rec_params = record.get("adapter_parameters") or {}
+        rec_rir_name = record.get("rir_name") or rec_params.get("rir_name")
+        rec_rir_sha = record.get("rir_sha256") or rec_params.get("rir_sha256")
+        if rec_rir_name != exp_path.name:
+            raise ValueError(
+                f"Checkpoint RIR mismatch for {pair_id}: expected {exp_path.name}, found {rec_rir_name!r}."
+            )
+        if rec_rir_sha is not None and rec_rir_sha != exp_sha:
+            raise ValueError(
+                f"Checkpoint RIR SHA-256 mismatch for {pair_id}: expected {exp_sha[:12]}, found {str(rec_rir_sha)[:12]}."
+            )
     if not isinstance(record.get("audio_path"), str):
         raise ValueError(f"Invalid checkpoint audio path for {pair_id}.")
     audio_path = Path(record["audio_path"])
@@ -166,28 +213,31 @@ def run_pair_generation(
 
     if max_clips is not None and max_clips <= 0:
         raise ValueError("max_clips must be positive.")
-    target_specs = pair_specs[:max_clips] if max_clips is not None else pair_specs
-    pair_ids = [s.get("matched_pair_id") for s in target_specs]
-    if any(not isinstance(pid, str) or not pid.strip() or Path(pid).name != pid for pid in pair_ids):
+    all_pair_ids = [s.get("matched_pair_id") for s in pair_specs]
+    if any(not isinstance(pid, str) or not pid.strip() or Path(pid).name != pid for pid in all_pair_ids):
         raise ValueError("Pair specs require nonempty matched_pair_id values without path separators.")
-    if len(set(pair_ids)) != len(pair_ids):
+    if len(set(all_pair_ids)) != len(all_pair_ids):
         raise ValueError("Duplicate matched_pair_id in generation plan.")
 
-    needed_rir_pairs = sum(
-        1 for spec in target_specs
-        if str(spec.get("generation_mode", "text_to_audio")) == "rir_hybrid"
+    target_specs = pair_specs[:max_clips] if max_clips is not None else pair_specs
+    has_any_rir_spec = any(
+        str(spec.get("generation_mode", "text_to_audio")) == "rir_hybrid" for spec in pair_specs
+    )
+    has_active_rir_spec = any(
+        str(spec.get("generation_mode", "text_to_audio")) == "rir_hybrid"
         and (
             allowed_providers is None
             or (provider_override or str(spec.get("generator_id") or "el_sfx")) in allowed_providers
             or canonical_provider_id(provider_override or str(spec.get("generator_id") or "el_sfx")) in allowed_providers
         )
+        for spec in target_specs
     )
-    if not dry_run and needed_rir_pairs > 0 and len(available_rirs) < needed_rir_pairs:
-        raise FileNotFoundError(
-            f"Tier-3 rir_hybrid requires at least {needed_rir_pairs} distinct Apache-2.0 OpenSLR 28 RIR files "
-            f"(found {len(available_rirs)})."
-        )
-    rir_pair_counter = 0
+    rir_assignments: dict[str, tuple[Path, str]] = {}
+    if has_any_rir_spec and (available_rirs or (not dry_run and has_active_rir_spec)):
+        rir_assignments = preassign_unique_rirs(pair_specs, available_rirs, validate_audio=not dry_run)
+
+    seen_rir_names: set[str] = set()
+    seen_rir_hashes: set[str] = set()
 
     for spec in target_specs:
         pair_id = str(spec["matched_pair_id"])
@@ -206,6 +256,7 @@ def run_pair_generation(
             duration_s = min(duration_s, 10.0)
         provider_spec = PROVIDER_REGISTRY.get(adapter_provider_id)
         openness = provider_openness(provider_spec) if provider_spec else "closed_api"
+        expected_rir = rir_assignments.get(pair_id) if gen_mode == "rir_hybrid" else None
 
         plan_entry = {
             "matched_pair_id": pair_id,
@@ -218,9 +269,24 @@ def run_pair_generation(
             "seed": spec.get("seed"),
             "compiled_prompt": spec.get("compiled_prompt", ""),
         }
+        if expected_rir is not None:
+            plan_entry["rir_name"] = expected_rir[0].name
+            plan_entry["rir_sha256"] = expected_rir[1]
         previous = completed.get((pair_id, gen_id))
         if previous is not None:
-            _validate_generation(previous, plan_entry, spec)
+            _validate_generation(previous, plan_entry, spec, expected_rir=expected_rir)
+            if gen_mode == "rir_hybrid":
+                p_params = previous.get("adapter_parameters") or {}
+                p_rname = previous.get("rir_name") or p_params.get("rir_name")
+                p_rsha = previous.get("rir_sha256") or p_params.get("rir_sha256")
+                if p_rname:
+                    if p_rname in seen_rir_names:
+                        raise ValueError(f"Duplicate RIR name across checkpointed pairs: {p_rname}")
+                    seen_rir_names.add(str(p_rname))
+                if p_rsha:
+                    if p_rsha in seen_rir_hashes:
+                        raise ValueError(f"Duplicate RIR content hash across checkpointed pairs: {str(p_rsha)[:12]}")
+                    seen_rir_hashes.add(str(p_rsha))
             manifest.append(previous)
             skipped_resume += 1
             continue
@@ -292,13 +358,13 @@ def run_pair_generation(
                 real_crop_arr, _ = select_interior_crop(r_raw, 32000, 320000, source_role="real")
 
             pair_rir_choice: Path | None = None
+            pair_rir_sha: str | None = None
             if gen_mode == "rir_hybrid":
-                if rir_pair_counter >= len(available_rirs):
+                if expected_rir is None:
                     raise FileNotFoundError(
                         f"Tier-3 rir_hybrid pair {pair_id} requires an Apache-2.0 OpenSLR 28 RIR directory (--rir-dir)."
                     )
-                pair_rir_choice = available_rirs[rir_pair_counter]
-                rir_pair_counter += 1
+                pair_rir_choice, pair_rir_sha = expected_rir
 
             for attempt in range(gate0_5_max_attempts):
                 attempts_used = attempt + 1
@@ -329,7 +395,15 @@ def run_pair_generation(
                         "sha256": hyb_info["sha256"],
                         "duration": hyb_info["duration_s"],
                         "file_format": "wav",
-                        "parameters": {**(cand_meta.get("parameters") or {}), "rir_name": hyb_info["rir_name"]},
+                        "rir_name": hyb_info["rir_name"],
+                        "rir_sha256": hyb_info["rir_sha256"],
+                        "parameters": {
+                            **(cand_meta.get("parameters") or {}),
+                            "rir_name": hyb_info["rir_name"],
+                            "rir_sha256": hyb_info["rir_sha256"],
+                            "wet_mix": hyb_info["wet_mix"],
+                            "real_waveform_mixed": False,
+                        },
                     }
 
                 if real_crop_arr is not None:
@@ -384,11 +458,22 @@ def run_pair_generation(
                 "reference_scene_card": spec.get("reference_scene_card"),
                 "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
+            if gen_mode == "rir_hybrid":
+                record["rir_name"] = meta.get("rir_name") or (pair_rir_choice.name if pair_rir_choice else None)
+                record["rir_sha256"] = meta.get("rir_sha256") or pair_rir_sha
+                if record["rir_name"]:
+                    if record["rir_name"] in seen_rir_names:
+                        raise ValueError(f"Duplicate RIR name detected during generation: {record['rir_name']}")
+                    seen_rir_names.add(str(record["rir_name"]))
+                if record["rir_sha256"]:
+                    if record["rir_sha256"] in seen_rir_hashes:
+                        raise ValueError(f"Duplicate RIR content hash detected during generation: {record['rir_sha256'][:12]}")
+                    seen_rir_hashes.add(str(record["rir_sha256"]))
             if gate0_5_max_attempts > 1:
                 record["gate0_5_passed"] = best_passed
                 record["gate0_5_attempts"] = attempts_used
                 record["gate0_5_distance"] = round(best_dist, 4) if best_dist < float("inf") else None
-            _validate_generation(record, plan_entry, spec)
+            _validate_generation(record, plan_entry, spec, expected_rir=expected_rir)
             with open(ckpt, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
             manifest.append(record)

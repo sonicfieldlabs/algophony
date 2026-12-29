@@ -1508,6 +1508,120 @@ def audit_public_diagnostic_eval_overlap(
     }
 
 
+DEFAULT_DEV_BIN_EXCLUSION_FEATURES: tuple[str, ...] = (
+    "integrated_lufs",
+    "dr_p95_p10_db",
+    "crest_factor_db",
+    "rolloff_85_hz",
+    "first_50ms_rms_ratio_db",
+)
+
+
+def audit_public_dev_bin_exclusion(
+    dev_items: list[dict[str, Any]],
+    eval_items: list[dict[str, Any]],
+    *,
+    features: tuple[str, ...] = DEFAULT_DEV_BIN_EXCLUSION_FEATURES,
+    n_bins: int = 200,
+    n_permutations: int = 1000,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Reproducible public dev-bin exclusion attack against blind eval_public WAVs.
+
+    Specification (zero access to sealed keys during prediction; eval labels used
+    strictly for scoring):
+      1. Extract Gate 1a engineering features from public ``dev`` and ``eval_public`` WAVs.
+      2. For each feature, form ``n_bins`` equal-width bins spanning the observed
+         public ``dev U eval_public`` range ``[lo, hi]``.
+      3. Inspect public ``dev`` class counts in each bin. For each ``eval_public``
+         clip in bin ``b``: assign score ``1.0`` if bin ``b`` contains strictly
+         ``dev`` real clips (``n_real > 0, n_synth == 0``), ``0.0`` if bin ``b``
+         contains strictly ``dev`` synthetic clips (``n_synth > 0, n_real == 0``),
+         and ``0.5`` (tie abstention) otherwise.
+      4. Score exact ROC-AUC against true ``eval_public`` labels and run a
+         two-sided matched-pair sign-flip permutation test (``|AUROC - 0.5|``)
+         over ``n_permutations`` draws.
+    """
+    dev_feats = [extract_engineering_features_from_array(*decode_audio_float64(it["audio_path"])) for it in dev_items]
+    eval_feats = [extract_engineering_features_from_array(*decode_audio_float64(it["audio_path"])) for it in eval_items]
+    dev_y = np.array([0 if it.get("source_class") == "real" else 1 for it in dev_items], dtype=int)
+    eval_y = np.array([0 if it.get("source_class") == "real" else 1 for it in eval_items], dtype=int)
+
+    # Group matched evaluation pairs for exchangeability-preserving two-sided sign-flip permutations
+    pair_groups: dict[str, list[int]] = {}
+    for idx, it in enumerate(eval_items):
+        pid = str(it.get("matched_pair_id") or "")
+        if pid:
+            pair_groups.setdefault(pid, []).append(idx)
+    valid_pairs = [idxs for idxs in pair_groups.values() if len(idxs) == 2 and eval_y[idxs[0]] != eval_y[idxs[1]]]
+
+    rng = np.random.default_rng(random_state)
+    per_feature: dict[str, Any] = {}
+    for feat in features:
+        dv = np.array([float(f.get(feat, 0.0)) for f in dev_feats], dtype=np.float64)
+        ev = np.array([float(f.get(feat, 0.0)) for f in eval_feats], dtype=np.float64)
+        lo = float(min(np.min(dv), np.min(ev)))
+        hi = float(max(np.max(dv), np.max(ev)))
+        if hi <= lo:
+            edges = np.linspace(lo - 1e-6, hi + 1e-6, n_bins + 1)
+        else:
+            edges = np.linspace(lo, hi, n_bins + 1)
+        db = np.clip(np.searchsorted(edges[1:-1], dv, side="right"), 0, n_bins - 1)
+        eb = np.clip(np.searchsorted(edges[1:-1], ev, side="right"), 0, n_bins - 1)
+        real_cnt = np.bincount(db[dev_y == 0], minlength=n_bins)
+        synth_cnt = np.bincount(db[dev_y == 1], minlength=n_bins)
+
+        scores = np.full(len(eval_items), 0.5, dtype=np.float64)
+        for i, b in enumerate(eb):
+            rc, sc = int(real_cnt[b]), int(synth_cnt[b])
+            if rc > 0 and sc == 0:
+                scores[i] = 1.0
+            elif sc > 0 and rc == 0:
+                scores[i] = 0.0
+
+        obs_auroc = float(roc_auc_score(eval_y, scores))
+        decided = scores != 0.5
+        n_decided = int(np.sum(decided))
+        decided_acc = float(np.mean((scores[decided] > 0.5).astype(int) == eval_y[decided])) if n_decided else None
+        obs_dev = abs(obs_auroc - 0.5)
+        exceed = 0
+        if n_permutations > 0:
+            for _ in range(n_permutations):
+                y_perm = eval_y.copy()
+                if valid_pairs:
+                    flips = rng.integers(0, 2, size=len(valid_pairs))
+                    for (i0, i1), fl in zip(valid_pairs, flips):
+                        if fl:
+                            y_perm[i0], y_perm[i1] = y_perm[i1], y_perm[i0]
+                else:
+                    rng.shuffle(y_perm)
+                p_auroc = float(roc_auc_score(y_perm, scores))
+                if abs(p_auroc - 0.5) >= obs_dev - 1e-12:
+                    exceed += 1
+        p_two_sided = (exceed + 1.0) / (n_permutations + 1.0) if n_permutations > 0 else None
+        per_feature[feat] = {
+            "auroc": round(obs_auroc, 4),
+            "raw_auroc": obs_auroc,
+            "n_decided": n_decided,
+            "decided_accuracy": round(decided_acc, 4) if decided_acc is not None else None,
+            "p_value_two_sided": round(p_two_sided, 4) if p_two_sided is not None else None,
+        }
+
+    min_p = min(
+        (v["p_value_two_sided"] for v in per_feature.values() if v["p_value_two_sided"] is not None),
+        default=None,
+    )
+    return {
+        "n_bins": int(n_bins),
+        "n_permutations": int(n_permutations),
+        "random_state": int(random_state),
+        "n_dev": len(dev_items),
+        "n_eval": len(eval_items),
+        "min_p_value_two_sided": min_p,
+        "features": per_feature,
+    }
+
+
 def run_full_shortcut_audit(
     items: list[dict[str, Any]],
     *,

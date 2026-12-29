@@ -1142,6 +1142,54 @@ def _build_bundle(
                 encrypt_sealed_key(hidden_key_text.encode("utf-8"), seal_passphrase)
             )
 
+    # 5. Sealed generation execution provenance (RIR hashes, modes, adapter parameters; NEVER public)
+    synth_item_by_pair: dict[str, dict[str, Any]] = {}
+    for split_name in ("dev", "eval_public", "test_hidden"):
+        for rec in records_by_split[split_name]:
+            if rec.get("source_class") == "synthetic" and rec.get("matched_pair_id"):
+                synth_item_by_pair[str(rec["matched_pair_id"])] = rec
+    gen_prov_entries: list[dict[str, Any]] = []
+    for pair in staged_pairs:
+        pid = str(pair["matched_pair_id"])
+        srec = synth_item_by_pair.get(pid) or {}
+        gmode = pair.get("generation_mode")
+        rname = pair.get("rir_name")
+        rsha = pair.get("rir_sha256")
+        aparams = pair.get("adapter_parameters")
+        if gmode is not None or rname is not None or rsha is not None or aparams is not None:
+            gen_prov_entries.append({
+                "matched_pair_id": pid,
+                "synth_item_id": srec.get("item_id"),
+                "split": pair.get("split"),
+                "generator_id": pair.get("generator_id"),
+                "prompt_tier": pair.get("prompt_tier"),
+                "generation_mode": gmode,
+                "auxiliary_origin": srec.get("auxiliary_origin"),
+                "seed": pair.get("seed"),
+                "requested_seed": pair.get("requested_seed", pair.get("seed")),
+                "gate0_5_passed": pair.get("gate0_5_passed"),
+                "gate0_5_attempts": pair.get("gate0_5_attempts"),
+                "gate0_5_distance": pair.get("gate0_5_distance"),
+                "rir_name": rname,
+                "rir_sha256": rsha,
+                "adapter_parameters": aparams,
+            })
+    if gen_prov_entries:
+        rir_entries = [e for e in gen_prov_entries if e.get("generation_mode") == "rir_hybrid"]
+        gen_prov_doc = {
+            "schema_version": "1.0.0",
+            "benchmark_version": benchmark_version,
+            "total_pairs": len(gen_prov_entries),
+            "rir_hybrid_count": len(rir_entries),
+            "distinct_rir_names": len({e["rir_name"] for e in rir_entries if e.get("rir_name")}),
+            "distinct_rir_sha256": len({e["rir_sha256"] for e in rir_entries if e.get("rir_sha256")}),
+            "entries": gen_prov_entries,
+        }
+        (sealed_dir / "generation_provenance.json").write_text(
+            json.dumps(gen_prov_doc, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
     # Public release manifest (aggregate stats ONLY — zero per-item eval_public leakage)
     g1_pooled = audit_report["gate1"].get("gate1a_pooled") or {}
     ab16 = gate2.get("ablation_16k_mono") or {}

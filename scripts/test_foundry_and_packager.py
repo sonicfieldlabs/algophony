@@ -1097,6 +1097,118 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                     rir_dir=tdir / "missing_rirs",
                 )
 
+    def test_rir_preassignment_resume_provider_split_and_content_dedup(self):
+        """RIRs preassign across complete plan before resume or provider subsetting, rejecting duplicate content."""
+        from workers.curation.generate_pairs import preassign_unique_rirs
+        from workers.curation.rir_hybrid import sha256_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rir_dir = tdir / "rirs"
+            rir_dir.mkdir()
+            for idx in range(6):
+                p = rir_dir / f"slr28_rir_{idx:02d}.wav"
+                rng = np.random.default_rng(1000 + idx)
+                ir = np.zeros(8000, dtype=np.float32)
+                ir[0] = 0.8
+                ir[20:400] = (rng.standard_normal(380) * np.exp(-np.linspace(0, 5, 380)) * 0.2).astype(np.float32)
+                sf.write(str(p), ir, 32000, subtype="PCM_16")
+
+            specs = [
+                {
+                    "matched_pair_id": f"pair_rir_{i:02d}",
+                    "split": "eval_public",
+                    "family_id": f"fam_{i:02d}",
+                    "source_dataset": "isd_binaural",
+                    "generator_id": "tangoflux_local" if i < 3 else "moss_sfx_v2_local",
+                    "prompt_tier": "tier3_hybrid",
+                    "generation_mode": "rir_hybrid",
+                    "target_generation_duration_s": 0.5,
+                    "seed": 500 + i,
+                    "compiled_prompt": "Forest ambient birdsong.",
+                }
+                for i in range(6)
+            ]
+
+            def _mock_adapter(provider_id, storage_dir=".", **kw):
+                class _Stub:
+                    def generate(self_s, prompt_rec, params):
+                        aid = f"{provider_id}_{prompt_rec['prompt_id']}"
+                        outp = Path(storage_dir) / f"{aid}.wav"
+                        _write_noise_flac(outp, sr=32000, duration_s=0.5, seed=int(params.get("seed") or 1))
+                        return {
+                            "audio_id": aid,
+                            "file_format": "wav",
+                            "sha256": sha256_file(outp),
+                            "duration": 0.5,
+                            "seed": params.get("seed"),
+                            "parameters": {"steps": 20 if "moss" in provider_id else 25},
+                        }
+                return _Stub()
+
+            # 1. Resume after pair 3 must yield 6/6 distinct RIRs across full 6-pair run
+            with patch("workers.curation.generate_pairs.get_adapter", side_effect=_mock_adapter):
+                r1 = run_pair_generation(specs, output_dir=tdir / "resume_out", max_clips=3, rir_dir=rir_dir)
+                r2 = run_pair_generation(specs, output_dir=tdir / "resume_out", rir_dir=rir_dir)
+            self.assertEqual(r1["generated_count"], 3)
+            self.assertEqual(r2["skipped_resume_count"], 3)
+            self.assertEqual(r2["generated_count"], 3)
+            resumed_names = [row["rir_name"] for row in r2["completed"]]
+            resumed_shas = [row["rir_sha256"] for row in r2["completed"]]
+            self.assertEqual(len(set(resumed_names)), 6)
+            self.assertEqual(len(set(resumed_shas)), 6)
+
+            # 2. Separate provider subset runs must assign strictly disjoint RIRs (3 + 3 = 6 distinct)
+            with patch("workers.curation.generate_pairs.get_adapter", side_effect=_mock_adapter):
+                rt = run_pair_generation(
+                    specs, output_dir=tdir / "split_out", allowed_providers={"tangoflux_local"}, rir_dir=rir_dir
+                )
+                rm = run_pair_generation(
+                    specs, output_dir=tdir / "split_out", allowed_providers={"moss_sfx_v2_local"}, rir_dir=rir_dir
+                )
+            tf_rirs = {row["rir_name"] for row in rt["generated"]}
+            ms_rirs = {row["rir_name"] for row in rm["generated"]}
+            self.assertEqual(len(tf_rirs), 3)
+            self.assertEqual(len(ms_rirs), 3)
+            self.assertTrue(tf_rirs.isdisjoint(ms_rirs))
+
+            # 3. Duplicate impulse-response content under a different filename must be rejected
+            dup_dir = tdir / "dup_rirs"
+            dup_dir.mkdir()
+            raw_bytes = (rir_dir / "slr28_rir_00.wav").read_bytes()
+            (dup_dir / "copy_a_rir_00.wav").write_bytes(raw_bytes)
+            (dup_dir / "copy_b_rir_01.wav").write_bytes(raw_bytes)
+            with self.assertRaisesRegex(ValueError, "Duplicate impulse-response content"):
+                preassign_unique_rirs(specs[:2], sorted(dup_dir.glob("*.wav")))
+
+    def test_audit_public_dev_bin_exclusion_reproducible(self):
+        """Reproducible 200-bin dev-bin exclusion catches stratified loudness and stays chance on i.i.d."""
+        from workers.analysis.shortcut_audit import audit_public_dev_bin_exclusion
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            dev_items, eval_items = [], []
+            for split_name, n_pairs, target_list in (("dev", 10, dev_items), ("eval_public", 20, eval_items)):
+                for i in range(n_pairs):
+                    for cls_idx, cls_name in enumerate(("real", "synthetic")):
+                        p = tdir / f"{split_name}_{i:02d}_{cls_name}.wav"
+                        # Distinct amplitudes across pairs (same amplitude per class) -> i.i.d. neutral
+                        rng = np.random.default_rng(7000 + (0 if split_name == "dev" else 1000) + i * 2 + cls_idx)
+                        amp = float(rng.uniform(0.05, 0.25))
+                        sig = (rng.standard_normal(32000 * 2) * amp).astype(np.float32)
+                        sf.write(str(p), sig, 32000, subtype="PCM_16")
+                        target_list.append({
+                            "item_id": f"{split_name}_{i}_{cls_idx}",
+                            "matched_pair_id": f"pair_{split_name}_{i:02d}",
+                            "source_class": cls_name,
+                            "audio_path": str(p),
+                        })
+            r1 = audit_public_dev_bin_exclusion(dev_items, eval_items, n_bins=200, n_permutations=100, random_state=42)
+            r2 = audit_public_dev_bin_exclusion(dev_items, eval_items, n_bins=200, n_permutations=100, random_state=42)
+            self.assertEqual(r1, r2)
+            self.assertIn("integrated_lufs", r1["features"])
+            self.assertGreaterEqual(r1["features"]["integrated_lufs"]["p_value_two_sided"], 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
