@@ -642,6 +642,198 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             self.assertFalse((tdir / "blocked_out/public").exists())
             self.assertTrue((tdir / "blocked_out/sealed/shortcut_audit_report.json").is_file())
 
+    def test_rir_acoustic_hybrid_is_gate2_distinct_and_v2_packager_records_metadata(self):
+        from workers.analysis.shortcut_audit import run_gate2_audit
+        from workers.curation.rir_hybrid import build_rir_acoustic_hybrid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            real_wav = tdir / "real.wav"
+            fg_wav = tdir / "fg.wav"
+            rir_wav = tdir / "test_rir_room.wav"
+            hyb_wav = tdir / "hyb.wav"
+            _write_noise_flac(real_wav, sr=32000, duration_s=10.5, seed=11)
+            _write_noise_flac(fg_wav, sr=32000, duration_s=14.0, seed=22)
+            # Synthetic decaying exponential impulse response
+            t_ir = np.arange(8000) / 32000.0
+            ir = (np.exp(-12.0 * t_ir) * np.random.default_rng(3).standard_normal(len(t_ir))).astype(np.float32)
+            sf.write(str(rir_wav), ir, 32000)
+
+            info = build_rir_acoustic_hybrid(real_wav, fg_wav, hyb_wav, rir_path=rir_wav, seed=99)
+            self.assertTrue(hyb_wav.is_file())
+            self.assertEqual(info["rir_name"], "test_rir_room.wav")
+
+            g2 = run_gate2_audit(
+                [
+                    {"item_id": "a_r", "audio_path": str(real_wav), "source_class": "real", "split": "eval_public", "family_id": "f1"},
+                    {"item_id": "b_h", "audio_path": str(hyb_wav), "source_class": "synthetic", "split": "eval_public", "family_id": "f1"},
+                ],
+                run_16k_ablation=False,
+            )
+            self.assertTrue(g2["passed"], g2)
+            self.assertLess(g2["max_cross_class_sim"], 0.60)
+
+            # Verify sanitizer_mode='v2' + admission_summary in blind_packager
+            staged = []
+            for idx in range(4):
+                rp = tdir / f"r2_{idx}.wav"
+                sp = tdir / f"s2_{idx}.wav"
+                _write_noise_flac(rp, sr=32000, duration_s=10.5, seed=100 + idx)
+                _write_noise_flac(sp, sr=32000, duration_s=14.0, seed=200 + idx)
+                staged.append({
+                    "matched_pair_id": f"pv2_{idx}",
+                    "split": "eval_public",
+                    "real_audio_path": str(rp),
+                    "synth_audio_path": str(sp),
+                    "family_id": f"fv2_{idx}",
+                    "source_dataset": "isd_binaural",
+                    "contamination_stratum": "low_exposure_public",
+                    "license_spdx": "CC-BY-4.0",
+                    "redistribution_allowed": True,
+                    "generator_id": "moss_sfx_v2_local",
+                    "provider_openness": "open_weights_local",
+                    "prompt_tier": "tier2_ecological_matched",
+                })
+            res = package_blind_release(
+                staged,
+                out_dir=tdir / "rel_v2",
+                benchmark_version="1.0.0-rc",
+                sanitizer_mode="v2",
+                allow_audit_fail=True,
+                audit_permutations=0,
+                run_16k_ablation=False,
+                admission_summary={"moss_sfx_v2_local": {"pairs": 4, "first_pass_yield": 0.75}},
+            )
+            mf = res["public_manifest"]
+            self.assertEqual(mf["signal_channel"]["sanitizer_mode"], "v2")
+            self.assertEqual(mf["signal_channel"]["hpf_hz"], 100.0)
+            self.assertEqual(mf["signal_channel"]["lpf_hz"], 4600.0)
+            self.assertEqual(mf["gate0_5_admission_summary"]["moss_sfx_v2_local"]["pairs"], 4)
+            # Without full folds / permutations / ablation, release_tier MUST NOT be "release"
+            self.assertEqual(mf["release_tier"], "calibration")
+            self.assertFalse(mf["shortcut_audit_summary"]["release_qualified"])
+
+            # Explicit missing rir_path MUST raise FileNotFoundError instead of silently skipping
+            with self.assertRaises(FileNotFoundError):
+                build_rir_acoustic_hybrid(real_wav, fg_wav, tdir / "hyb_missing.wav", rir_path=tdir / "missing_rir.wav")
+
+    def test_diagnostic_sealing_hidden_parent_rejection_and_gate0_coverage(self):
+        from workers.curation.blind_packager import PUBLIC_DIAGNOSTIC_KEYS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            staged = []
+            for idx in range(6):
+                split = "test_hidden" if idx == 5 else "eval_public"
+                rp = tdir / f"r_{idx}.wav"
+                sp = tdir / f"s_{idx}.wav"
+                _write_noise_flac(rp, sr=32000, duration_s=10.5, seed=300 + idx)
+                _write_noise_flac(sp, sr=32000, duration_s=14.0, seed=400 + idx)
+                staged.append({
+                    "matched_pair_id": f"pair_{idx:03d}",
+                    "split": split,
+                    "real_entry_id": f"entry_{idx:03d}",
+                    "real_audio_path": str(rp),
+                    "synth_audio_path": str(sp),
+                    "family_id": f"fam_{idx:03d}",
+                    "source_dataset": "eme_owned_archive" if split == "test_hidden" else "isd_binaural",
+                    "contamination_stratum": "unseen_private_owned" if split == "test_hidden" else "low_exposure_public",
+                    "license_spdx": "OWNED-WEIGHTS-OPEN-RAW-PRIVATE" if split == "test_hidden" else "CC-BY-4.0",
+                    "redistribution_allowed": split != "test_hidden",
+                    "generator_id": "moss_sfx_v2_local",
+                    "provider_openness": "open_weights_local",
+                    "prompt_tier": "tier2_ecological_matched",
+                    "compiled_prompt": "Urban plaza ambient bed.",
+                })
+
+            diag_wav = tdir / "diag_codec.wav"
+            attn_wav = tdir / "diag_attn.wav"
+            _write_noise_flac(diag_wav, sr=32000, duration_s=10.0, seed=991)
+            _write_noise_flac(attn_wav, sr=32000, duration_s=10.5, seed=992)
+
+            # Diagnostic linked to hidden parent MUST be blocked
+            bad_diag = [{
+                "diagnostic_id": "diag_leak",
+                "split": "diagnostic",
+                "diagnostic_stratum": "dac_48k_roundtrip",
+                "matched_pair_id": "pair_005",
+                "family_id": "fam_005",
+                "source_dataset": "isd_binaural",
+                "license_spdx": "CC-BY-4.0",
+                "redistribution_allowed": True,
+                "audio_path": str(diag_wav),
+            }]
+            with self.assertRaisesRegex(ValueError, "test_hidden"):
+                package_blind_release(staged, out_dir=tdir / "bad_diag", diagnostic_items=bad_diag, allow_audit_fail=True, run_16k_ablation=False)
+
+            # Disallowed per-item provenance inside admission_summary MUST be blocked
+            with self.assertRaisesRegex(ValueError, "forbidden|disallowed"):
+                package_blind_release(
+                    staged,
+                    out_dir=tdir / "bad_adm",
+                    allow_audit_fail=True,
+                    run_16k_ablation=False,
+                    admission_summary={"matched_pair_id": "pair_000"},
+                )
+
+            # Valid public diagnostics: sealed provenance stays in sealed/key_diagnostic.jsonl ONLY;
+            # Gate 0 audits all primary + diagnostic containers (12 + 2 = 14)
+            good_diags = [
+                {
+                    "diagnostic_id": "diag_dac_000",
+                    "split": "diagnostic",
+                    "diagnostic_stratum": "dac_48k_roundtrip",
+                    "matched_pair_id": "pair_000",
+                    "family_id": "fam_000",
+                    "source_dataset": "isd_binaural",
+                    "source_entry_id": "entry_000",
+                    "license_spdx": "CC-BY-4.0",
+                    "redistribution_allowed": True,
+                    "audio_path": str(diag_wav),
+                    "compiled_prompt": "secret prompt",
+                    "parent_crop_start_s": 0.25,
+                    "parent_crop_end_s": 10.25,
+                },
+                {
+                    "diagnostic_id": "diag_attn_000",
+                    "split": "diagnostic",
+                    "diagnostic_stratum": "attention_real",
+                    "family_id": "fam_attn_000",
+                    "source_dataset": "isd_binaural",
+                    "source_entry_id": "entry_attn_000",
+                    "license_spdx": "CC-BY-4.0",
+                    "redistribution_allowed": True,
+                    "is_attention_check": True,
+                    "audio_path": str(attn_wav),
+                },
+            ]
+            res = package_blind_release(
+                staged,
+                out_dir=tdir / "good_diag",
+                diagnostic_items=good_diags,
+                benchmark_version="1.0.0-rc",
+                sanitizer_mode="v2",
+                allow_audit_fail=True,
+                audit_permutations=0,
+                run_16k_ablation=False,
+            )
+            pub = Path(res["public_dir"])
+            sealed = Path(res["sealed_dir"])
+            self.assertEqual(res["audit_report"]["gate0"]["n_checked"], 14)
+
+            pub_diags = [json.loads(l) for l in (pub / "diagnostic" / "manifest.jsonl").read_text().splitlines() if l.strip()]
+            self.assertEqual(len(pub_diags), 2)
+            for row in pub_diags:
+                self.assertEqual(set(row.keys()), set(PUBLIC_DIAGNOSTIC_KEYS))
+                for forbidden in ("matched_pair_id", "family_id", "source_entry_id", "compiled_prompt", "reference_scene_card"):
+                    self.assertNotIn(forbidden, row)
+
+            sealed_diags = [json.loads(l) for l in (sealed / "key_diagnostic.jsonl").read_text().splitlines() if l.strip()]
+            self.assertEqual(len(sealed_diags), 2)
+            attn_row = next(r for r in sealed_diags if r["diagnostic_stratum"] == "attention_real")
+            self.assertTrue(attn_row["is_attention_check"])
+            self.assertEqual(attn_row["attention_expected_class"], "real")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,7 +60,11 @@ function normalizeSourceClass(
       typeof rec?.diagnostic_stratum === "string"
         ? rec.diagnostic_stratum.trim().toLowerCase()
         : "";
-    if (stratum === "high_consensus_real" || rec?.attention_role === "high_consensus_real") {
+    if (
+      stratum === "high_consensus_real" ||
+      stratum === "attention_real" ||
+      rec?.attention_role === "high_consensus_real"
+    ) {
       return "real";
     }
     if (
@@ -183,6 +187,7 @@ export function parseSealedKeyContent(content: string): SealedCorpus {
     const isAttentionCheck =
       rec.is_attention_check === true ||
       diagStratum === "high_consensus_real" ||
+      diagStratum === "attention_real" ||
       diagStratum === "procedural_anchor" ||
       diagStratum === "procedural" ||
       rawAttnRole === "high_consensus_real" ||

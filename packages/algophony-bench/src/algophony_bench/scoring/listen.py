@@ -609,7 +609,7 @@ def score_track1_listen(
 
 
 def _aligned_control(real: ReferenceItem, control: ReferenceItem) -> bool:
-    """Require an explicit link and reject contradicting source, crop or sample metadata."""
+    """Require an explicit link, positive alignment evidence, and consistent source/crop/sample metadata."""
     if real.sample_aligned is False or control.sample_aligned is False:
         return False
     if not (control.matched_pair_id or control.source_entry_id or control.family_id):
@@ -622,18 +622,44 @@ def _aligned_control(real: ReferenceItem, control: ReferenceItem) -> bool:
         a, b = getattr(real, name), getattr(control, name)
         if a is not None and b is not None and a != b:
             return False
-    for name in ("crop_start_s", "crop_end_s"):
-        a, b = (real.sanitize_metrics or {}).get(name), (control.sanitize_metrics or {}).get(name)
-        if a is not None and b is not None and a != b:
+    rm = real.sanitize_metrics or {}
+    cm = control.sanitize_metrics or {}
+    r_start, c_start = rm.get("crop_start_s"), cm.get("crop_start_s")
+    r_end, c_end = rm.get("crop_end_s"), cm.get("crop_end_s")
+    has_crop_bounds = False
+    if r_start is not None and c_start is not None:
+        if not (math.isfinite(float(r_start)) and math.isfinite(float(c_start))):
             return False
+        if abs(float(r_start) - float(c_start)) > 1e-4:
+            return False
+        has_crop_bounds = True
+    elif control.sample_aligned is not True and (r_start is not None or c_start is not None):
+        return False
+    if r_end is not None and c_end is not None:
+        if not (math.isfinite(float(r_end)) and math.isfinite(float(c_end))):
+            return False
+        if abs(float(r_end) - float(c_end)) > 1e-4:
+            return False
+    elif control.sample_aligned is not True and (r_end is not None or c_end is not None):
+        return False
+    if not has_crop_bounds and control.sample_aligned is not True:
+        return False
     return True
+
+
+def _canonical_codec_stratum(stratum: str | None) -> str:
+    if stratum in {"sa3_same_roundtrip", "same_roundtrip"}:
+        return "sa3_same_roundtrip"
+    if stratum == "dac_48k_roundtrip":
+        return "dac_48k_roundtrip"
+    return str(stratum or "unknown_codec")
 
 
 def score_codec_subtraction(
     submissions: Sequence[SubmissionRecord | Mapping[str, Any]],
     ref_items: Sequence[ReferenceItem | Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Compare valid single-clip p(S) values within aligned SAME round-trip controls."""
+    """Compare valid single-clip p(S) values within aligned SAME & DAC round-trip controls."""
     refs = [r if isinstance(r, ReferenceItem) else ReferenceItem.from_dict(dict(r)) for r in ref_items]
     subs = primary_submissions(submissions)
     scores = {cid: row.phase_b.p_synthetic for cid, row in subs.items() if is_valid_submission(row)}
@@ -644,10 +670,17 @@ def score_codec_subtraction(
             generated[r.matched_pair_id].append(r)
     controls = [
         r for r in refs if not r.is_attention_check
-        and r.diagnostic_stratum in {"sa3_same_roundtrip", "same_roundtrip"}
+        and r.diagnostic_stratum in {"sa3_same_roundtrip", "same_roundtrip", "dac_48k_roundtrip"}
     ]
-    codec, residual = [], []
+    codec: list[float] = []
+    residual: list[float] = []
+    by_codec_counts: dict[str, int] = defaultdict(int)
+    by_codec_vals: dict[str, list[float]] = defaultdict(list)
+    by_codec_res: dict[str, list[float]] = defaultdict(list)
+
     for control in controls:
+        cname = _canonical_codec_stratum(control.diagnostic_stratum)
+        by_codec_counts[cname] += 1
         c = scores.get(control.item_id)
         if c is None:
             continue
@@ -658,15 +691,34 @@ def score_codec_subtraction(
         p = scores.get(real.item_id)
         if p is None:
             continue
-        codec.append(c - p)
-        for synth in generated.get(real.matched_pair_id, ()):
-            s = scores.get(synth.item_id)
+        dc = c - p
+        codec.append(dc)
+        by_codec_vals[cname].append(dc)
+        synths = generated.get(real.matched_pair_id, ()) if real.matched_pair_id else ()
+        if len(synths) == 1:
+            s = scores.get(synths[0].item_id)
             if s is not None:
-                residual.append(s - c)
+                dr = s - c
+                residual.append(dr)
+                by_codec_res[cname].append(dr)
+
+    by_codec: dict[str, dict[str, Any]] = {}
+    for cname in sorted(by_codec_counts.keys()):
+        cv = by_codec_vals[cname]
+        rv = by_codec_res[cname]
+        by_codec[cname] = {
+            "n_controls": by_codec_counts[cname],
+            "n_aligned_controls": len(cv),
+            "n_triples": len(rv),
+            "delta_codec": round(math.fsum(cv) / len(cv), 6) if cv else None,
+            "delta_residual": round(math.fsum(rv) / len(rv), 6) if rv else None,
+        }
+
     return {
         "n_controls": len(controls),
         "n_aligned_controls": len(codec),
         "n_triples": len(residual),
         "delta_codec": round(math.fsum(codec) / len(codec), 6) if codec else None,
         "delta_residual": round(math.fsum(residual) / len(residual), 6) if residual else None,
+        "by_codec": by_codec,
     }

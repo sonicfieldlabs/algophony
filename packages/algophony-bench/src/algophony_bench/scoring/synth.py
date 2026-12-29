@@ -59,7 +59,14 @@ def filter_valid_human_responses(
                         ref.source_class == "synthetic"
                         or ref.diagnostic_stratum in {"procedural", "procedural_anchor"}
                     )
-                    else ("real" if ref.source_class == "real" else None)
+                    else (
+                        "real"
+                        if (
+                            ref.source_class == "real"
+                            or ref.diagnostic_stratum in {"attention_real", "high_consensus_real"}
+                        )
+                        else None
+                    )
                 )
             if expected == "real" and r.authenticity_rating >= 4:
                 failed_attention_sessions.add(sid)

@@ -29,6 +29,7 @@ import io
 import json
 import math
 from pathlib import Path
+import re
 import secrets
 import tarfile
 import tempfile
@@ -39,10 +40,13 @@ from jsonschema import Draft202012Validator
 
 from workers.analysis.sanitize import (
     CORE_MONO_CONFIG,
+    CORE_MONO_V1_CONFIG,
     STEREO_COMPANION_CONFIG,
     SanitizeTrackConfig,
     sanitize_file,
     sanitize_pair,
+    sanitize_pair_v2,
+    sanitize_single_v2,
 )
 from workers.analysis.shortcut_audit import EmbeddingExtractor, run_full_shortcut_audit
 from workers.report_identity import build_blind_item_id
@@ -62,6 +66,17 @@ PUBLIC_BLIND_KEYS = (
     "n_samples",
     "sha256",
     "audio_relpath",
+)
+
+PUBLIC_DIAGNOSTIC_KEYS = PUBLIC_BLIND_KEYS + (
+    "diagnostic_stratum",
+    "is_attention_check",
+)
+
+_FORBIDDEN_PUBLIC_TEXT_RE = re.compile(
+    r"(?:/Users/|/Volumes/|/home/|/private/var/|[A-Za-z]:\\|"
+    r"\balg_v1_[a-z]+_[0-9a-f]+\b|eme_owned_archive|test_hidden|owned-weights-open-raw-private)",
+    re.IGNORECASE,
 )
 
 BENCHMARK_CANARY = "ALGOPHONY_TEST_CANARY_V1_DO_NOT_TRAIN_7f4c9a2e-3b18-4d91-a6e0-9c25b841f013"
@@ -131,6 +146,61 @@ def _load_item_validator() -> Draft202012Validator:
 
 def _strip_to_public_blind_record(record: dict[str, Any]) -> dict[str, Any]:
     return {k: record[k] for k in PUBLIC_BLIND_KEYS}
+
+
+def _strip_to_public_diagnostic_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Strip sealed parent mappings, prompts, source IDs, and reference cards from public diagnostics."""
+    return {k: record[k] for k in PUBLIC_DIAGNOSTIC_KEYS}
+
+
+def _validate_public_text(field: str, value: Any) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid public attribution field {field}: expected text without opaque IDs.")
+    if "alg_v1_" in value.lower() or _FORBIDDEN_PUBLIC_TEXT_RE.search(value):
+        raise ValueError(f"Invalid public attribution field {field}: forbidden private/local path or opaque IDs.")
+
+
+def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Enforce aggregate-only numeric/policy schema on public gate0_5_admission_summary."""
+    if summary is None:
+        return None
+    if not isinstance(summary, dict):
+        raise ValueError("admission_summary must be a mapping.")
+
+    def _walk(obj: Any, depth: int = 0) -> Any:
+        if depth > 4:
+            raise ValueError("admission_summary exceeds maximum nesting depth.")
+        if obj is None or isinstance(obj, bool):
+            return obj
+        if isinstance(obj, int):
+            return obj
+        if isinstance(obj, float):
+            if not math.isfinite(obj):
+                raise ValueError("admission_summary contains non-finite float.")
+            return obj
+        if isinstance(obj, str):
+            if len(obj) > 120 or _FORBIDDEN_PUBLIC_TEXT_RE.search(obj) or "pair_" in obj.lower() or "entry_" in obj.lower():
+                raise ValueError("admission_summary contains disallowed string token.")
+            return obj
+        if isinstance(obj, dict):
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                if not isinstance(k, str) or len(k) > 80:
+                    raise ValueError(f"Invalid admission_summary key: {k!r}")
+                if k == "test_hidden":
+                    if not isinstance(v, int) or isinstance(v, bool):
+                        raise ValueError("test_hidden inside admission_summary may only hold an aggregate integer count.")
+                elif _FORBIDDEN_PUBLIC_TEXT_RE.search(k):
+                    raise ValueError(f"Invalid admission_summary key: {k!r}")
+                if k.lower() in {"audio_path", "real_audio_path", "synth_audio_path", "compiled_prompt", "matched_pair_id", "family_id", "source_entry_id", "item_id"}:
+                    raise ValueError(f"Per-item provenance key {k!r} is forbidden in public admission_summary.")
+                out[k] = _walk(v, depth + 1)
+            return out
+        raise ValueError(f"Unsupported value type in admission_summary: {type(obj).__name__}")
+
+    return _walk(summary)
 
 
 def _export_webdataset_tar(split_dir: Path, records: list[dict[str, Any]], tar_path: Path) -> str:
@@ -245,13 +315,14 @@ def _preflight(pairs: list[dict[str, Any]], diagnostics: list[dict[str, Any]]) -
     if not pairs:
         raise ValueError("Incomplete pair set: at least one matched pair is required.")
     pair_ids = set()
+    hidden_pair_ids: set[str] = set()
+    hidden_family_ids: set[str] = set()
+    hidden_entry_ids: set[str] = set()
     credits: dict[tuple[str, str, str], set[str]] = {}
 
     def add_credit(record: dict[str, Any]) -> None:
         for field in ("source_dataset", "license_spdx", "doi", "source_doi", "attribution"):
-            value = record.get(field)
-            if value is not None and (not isinstance(value, str) or "alg_v1_" in value.lower()):
-                raise ValueError(f"Invalid public attribution field {field}: expected text without opaque IDs.")
+            _validate_public_text(field, record.get(field))
         dataset = str(record.get("source_dataset") or "").strip()
         license_id = str(record.get("license_spdx") or "").strip()
         if not dataset or not license_id or license_id.upper() == "UNKNOWN":
@@ -270,7 +341,13 @@ def _preflight(pairs: list[dict[str, Any]], diagnostics: list[dict[str, Any]]) -
         split = pair.get("split") or "eval_public"
         if split not in ("dev", "eval_public", "test_hidden"):
             raise ValueError(f"Unsupported pair split: {split!r}")
-        if split != "test_hidden":
+        if split == "test_hidden":
+            hidden_pair_ids.add(pair_id)
+            if pair.get("family_id"):
+                hidden_family_ids.add(str(pair["family_id"]))
+            if pair.get("real_entry_id"):
+                hidden_entry_ids.add(str(pair["real_entry_id"]))
+        else:
             _require_redistribution(pair)
             add_credit(pair)
         for field in ("real_audio_path", "synth_audio_path"):
@@ -280,7 +357,13 @@ def _preflight(pairs: list[dict[str, Any]], diagnostics: list[dict[str, Any]]) -
         if diag.get("split", "diagnostic") != "diagnostic":
             raise ValueError("Public controls require the diagnostic split.")
         _require_redistribution(diag)
-        if diag.get("diagnostic_stratum") == "sa3_same_roundtrip" or diag.get("source_entry_id"):
+        if (
+            (diag.get("matched_pair_id") and str(diag["matched_pair_id"]) in hidden_pair_ids)
+            or (diag.get("family_id") and str(diag["family_id"]) in hidden_family_ids)
+            or (diag.get("source_entry_id") and str(diag["source_entry_id"]) in hidden_entry_ids)
+        ):
+            raise ValueError("Public diagnostic controls must never link to sealed test_hidden parents.")
+        if diag.get("diagnostic_stratum") in ("sa3_same_roundtrip", "dac_48k_roundtrip", "attention_real") or diag.get("source_entry_id"):
             add_credit(diag)
         if not Path(diag.get("audio_path") or "").is_file():
             raise ValueError("Missing diagnostic audio_path.")
@@ -303,10 +386,16 @@ def _render_card(public_dir: Path, manifest: dict[str, Any]) -> str:
             present.append("  - config_name: " + block)
     card = header + ("configs:\n" + "".join(present) if present else "") + "extra_gated_prompt:" + body
     summary = manifest["shortcut_audit_summary"]
-    verdict = "PASS" if summary["passed"] else "FAILED (development override, not release qualified)"
+    if not summary["passed"]:
+        verdict = "FAILED (development override, not release qualified)"
+    elif summary.get("gate1_status") == "WARN" or summary.get("gate2_ablation_16k_mono_status") == "WARN":
+        verdict = "QUALIFIED WITH WARNINGS (zero blockers)"
+    else:
+        verdict = "PASS"
     status = (
         f'> **Bundle {manifest["benchmark_version"]} · {manifest["release_tier"]}**. Shortcut audit {verdict}. '
-        f'Gate 0 passed={summary["gate0_passed"]}, Gate 1={summary["gate1_status"]}, '
+        f'Gate 0 passed={summary["gate0_passed"]} (n={summary.get("gate0_n_items")}), '
+        f'Gate 1={summary["gate1_status"]} (perm_qualified={summary.get("gate1_permutation_qualified")}), '
         f'Gate 2 passed={summary["gate2_passed"]}, 16 kHz mono={summary["gate2_ablation_16k_mono_status"]}. '
         'See `manifest.json` for actual counts and measurements.'
     )
@@ -320,6 +409,7 @@ def package_blind_release(
     diagnostic_items: list[dict[str, Any]] | None = None,
     benchmark_version: str = "0.1.0",
     track: str = "core_mono",
+    sanitizer_mode: str = "v1",
     codec_match_bitrate: str | None = None,
     allow_audit_fail: bool = False,
     export_webdataset: bool = False,
@@ -329,6 +419,7 @@ def package_blind_release(
     run_16k_ablation: bool = True,
     embedding_extractor: EmbeddingExtractor | None = None,
     embedding_name: str | None = None,
+    admission_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sanitize, audit, blind-ID, shuffle, and package public & sealed release bundles.
 
@@ -341,23 +432,33 @@ def package_blind_release(
       - ``reference_scene_card`` (optional), ``source_class_synth`` ("synthetic" | "hybrid")
     """
     ledger = _preflight(staged_pairs, diagnostic_items or [])
+    clean_admission = _validate_admission_summary(admission_summary)
     root = Path(out_dir)
     public_dir = root / "public"
     sealed_dir = root / "sealed"
     if public_dir.is_symlink() or sealed_dir.is_symlink() or (public_dir.exists() and any(public_dir.iterdir())):
         raise ValueError("Use a fresh public output directory to avoid stale artifacts.")
     sealed_dir.mkdir(parents=True, exist_ok=True)
+    if sanitizer_mode not in ("v1", "v2"):
+        raise ValueError(f"Unsupported sanitizer_mode: {sanitizer_mode!r}. Expected 'v1' or 'v2'.")
+    resolved_config = (
+        (CORE_MONO_V1_CONFIG if sanitizer_mode == "v2" else CORE_MONO_CONFIG)
+        if track == "core_mono"
+        else STEREO_COMPANION_CONFIG
+    )
     # A blocked or interrupted build must never expose a partial public release.
     with tempfile.TemporaryDirectory(dir=root) as staging:
         candidate = Path(staging) / "public"
         candidate.mkdir()
         manifest, audit_report = _build_bundle(
             staged_pairs, diagnostic_items or [], candidate, sealed_dir, ledger,
-            config=CORE_MONO_CONFIG if track == "core_mono" else STEREO_COMPANION_CONFIG,
+            config=resolved_config,
+            sanitizer_mode=sanitizer_mode,
             benchmark_version=benchmark_version, codec_match_bitrate=codec_match_bitrate,
             allow_audit_fail=allow_audit_fail, export_webdataset=export_webdataset, export_parquet=export_parquet,
             seal_passphrase=seal_passphrase, audit_permutations=audit_permutations,
             run_16k_ablation=run_16k_ablation, embedding_extractor=embedding_extractor, embedding_name=embedding_name,
+            admission_summary=clean_admission,
         )
         candidate.replace(public_dir)
     return {
@@ -378,6 +479,7 @@ def _build_bundle(
     ledger: dict[str, Any],
     *,
     config: SanitizeTrackConfig,
+    sanitizer_mode: str,
     benchmark_version: str,
     codec_match_bitrate: str | None,
     allow_audit_fail: bool,
@@ -388,6 +490,7 @@ def _build_bundle(
     run_16k_ablation: bool,
     embedding_extractor: EmbeddingExtractor | None,
     embedding_name: str | None,
+    admission_summary: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     prefix_by_split = {
         "dev": "alg_v1_dev",
@@ -412,6 +515,7 @@ def _build_bundle(
         "test_hidden": [],
         "diagnostic": [],
     }
+    pair_mastering_info: dict[str, dict[str, Any]] = {}
 
     for pair in staged_pairs:
         split_name = str(pair.get("split") or "eval_public")
@@ -425,14 +529,35 @@ def _build_bundle(
         real_out = audio_out_dir / f"{real_id}.wav"
         synth_out = audio_out_dir / f"{synth_id}.wav"
 
-        real_rep, synth_rep = sanitize_pair(
-            pair["real_audio_path"],
-            pair["synth_audio_path"],
-            real_out,
-            synth_out,
-            config=config,
-            codec_match_bitrate=codec_match_bitrate,
-        )
+        pair_seed: int | None = None
+        if sanitizer_mode == "v2":
+            pair_seed = int.from_bytes(
+                hashlib.sha256(f"algophony-v2:{pair['matched_pair_id']}".encode("utf-8")).digest()[:8],
+                "big",
+            )
+            real_rep, synth_rep = sanitize_pair_v2(
+                pair["real_audio_path"],
+                pair["synth_audio_path"],
+                real_out,
+                synth_out,
+                config=config,
+                codec_match_bitrate=codec_match_bitrate,
+                pair_seed=pair_seed,
+            )
+        else:
+            real_rep, synth_rep = sanitize_pair(
+                pair["real_audio_path"],
+                pair["synth_audio_path"],
+                real_out,
+                synth_out,
+                config=config,
+                codec_match_bitrate=codec_match_bitrate,
+            )
+        pair_mastering_info[str(pair["matched_pair_id"])] = {
+            "pair_seed": pair_seed,
+            "crop_start_s": float(real_rep.crop_start_s),
+            "crop_end_s": float(real_rep.crop_end_s),
+        }
 
         # Verify pair LUFS matching precision
         lufs_diff = abs(real_rep.final_lufs - synth_rep.final_lufs)
@@ -528,14 +653,64 @@ def _build_bundle(
         diag_dir.mkdir(parents=True, exist_ok=True)
         diag_id = _fresh_id("diagnostic")
         diag_out = diag_dir / f"{diag_id}.wav"
-        role = "real" if diag.get("diagnostic_stratum") == "sa3_same_roundtrip" else "synthetic"
-        rep = sanitize_file(
-            diag["audio_path"],
-            diag_out,
-            config=config,
-            source_role=role,
-            codec_match_bitrate=codec_match_bitrate,
-        )
+        stratum = str(diag.get("diagnostic_stratum") or "procedural_anchor")
+        parent_pid = diag.get("matched_pair_id")
+        parent_info = pair_mastering_info.get(str(parent_pid)) if parent_pid else None
+        if sanitizer_mode == "v2":
+            diag_seed = (
+                parent_info["pair_seed"]
+                if (parent_info is not None and parent_info["pair_seed"] is not None)
+                else int.from_bytes(
+                    hashlib.sha256(f"algophony-v2-diag:{diag.get('diagnostic_id') or diag_id}".encode("utf-8")).digest()[:8],
+                    "big",
+                )
+            )
+            rep = sanitize_single_v2(
+                diag["audio_path"],
+                diag_out,
+                config=config,
+                codec_match_bitrate=codec_match_bitrate,
+                pair_seed=diag_seed,
+            )
+        else:
+            role = (
+                "real"
+                if stratum in ("sa3_same_roundtrip", "dac_48k_roundtrip", "attention_real")
+                else "synthetic"
+            )
+            rep = sanitize_file(
+                diag["audio_path"],
+                diag_out,
+                config=config,
+                source_role=role,
+                codec_match_bitrate=codec_match_bitrate,
+            )
+
+        # Verify parent crop alignment for codec controls instead of blindly trusting unverified bounds
+        p_start = diag.get("parent_crop_start_s")
+        p_end = diag.get("parent_crop_end_s")
+        if parent_info is not None and p_start is not None and p_end is not None:
+            if (
+                abs(float(p_start) - parent_info["crop_start_s"]) <= 1e-3
+                and abs(float(p_end) - parent_info["crop_end_s"]) <= 1e-3
+            ):
+                diag_crop_start = parent_info["crop_start_s"]
+                diag_crop_end = parent_info["crop_end_s"]
+            else:
+                diag_crop_start = rep.crop_start_s
+                diag_crop_end = rep.crop_end_s
+        else:
+            diag_crop_start = p_start if p_start is not None else rep.crop_start_s
+            diag_crop_end = p_end if p_end is not None else rep.crop_end_s
+
+        is_attn = bool(diag.get("is_attention_check", False)) or stratum in ("attention_real", "high_consensus_real")
+        attn_expected = diag.get("attention_expected_class")
+        if attn_expected is None and is_attn:
+            if stratum in ("attention_real", "high_consensus_real"):
+                attn_expected = "real"
+            elif stratum in ("procedural_anchor", "procedural"):
+                attn_expected = "synthetic"
+
         diag_rec = {
             "item_id": diag_id,
             "split": "diagnostic",
@@ -549,8 +724,8 @@ def _build_bundle(
             "audio_relpath": f"audio/{diag_id}.wav",
             "source_class": "diagnostic_control",
             "auxiliary_origin": None,
-            "diagnostic_stratum": str(diag.get("diagnostic_stratum") or "procedural_anchor"),
-            "matched_pair_id": None,
+            "diagnostic_stratum": stratum,
+            "matched_pair_id": parent_pid,
             "family_id": str(diag.get("family_id") or diag_id),
             "source_dataset": str(diag.get("source_dataset") or "algophony_diagnostic"),
             "source_entry_id": diag.get("source_entry_id"),
@@ -562,13 +737,14 @@ def _build_bundle(
             "license_spdx": "ALGOPHONY-EVAL-ONLY-NON-TRAINING",
             "attribution": None,
             "raw_audio_redistributed": True,
-            "is_attention_check": bool(diag.get("is_attention_check", False)),
+            "is_attention_check": is_attn,
+            "attention_expected_class": attn_expected,
             "reference_scene_card": diag.get("reference_scene_card"),
             "sanitize_metrics": {
                 "final_lufs": rep.final_lufs,
                 "final_true_peak_dbtp": rep.final_true_peak_dbtp,
-                "crop_start_s": rep.crop_start_s,
-                "crop_end_s": rep.crop_end_s,
+                "crop_start_s": diag_crop_start,
+                "crop_end_s": diag_crop_end,
                 "codec_match_bitrate": rep.codec_match_bitrate,
             },
         }
@@ -600,8 +776,12 @@ def _build_bundle(
             validator.validate(rec)
             if split_name == "eval_public":
                 validator.validate(_strip_to_public_blind_record(rec))
+            elif split_name == "diagnostic":
+                validator.validate(_strip_to_public_diagnostic_record(rec))
 
-    # Run Shortcut Audit Gate (Gate 0 + Gate 1 + Gate 2) across all primary binary splits
+    # Run Shortcut Audit Gate:
+    # - Gate 0 audits EVERY packaged container (all primary binary splits + diagnostic controls).
+    # - Gate 1 and Gate 2 run strictly on the primary binary splits.
     audit_items: list[dict[str, Any]] = []
     for split_name in ("eval_public", "dev", "test_hidden"):
         base_split_dir = (sealed_dir / "test_hidden") if split_name == "test_hidden" else (public_dir / split_name)
@@ -613,9 +793,17 @@ def _build_bundle(
                     "label": 0 if rec["source_class"] == "real" else 1,
                 }
             )
+    diag_audit_items: list[dict[str, Any]] = [
+        {
+            **rec,
+            "audio_path": str((public_dir / "diagnostic") / rec["audio_relpath"]),
+        }
+        for rec in records_by_split["diagnostic"]
+    ]
 
     audit_report = run_full_shortcut_audit(
         audit_items,
+        gate0_items=audit_items + diag_audit_items,
         expected_sr=config.sample_rate,
         expected_channels=config.channels,
         expected_samples=config.n_samples,
@@ -623,6 +811,8 @@ def _build_bundle(
         run_ffprobe=True,
         n_permutations=audit_permutations,
         run_16k_ablation=run_16k_ablation,
+        require_session_ids=True,
+        require_full_folds=not allow_audit_fail,
         embedding_extractor=embedding_extractor,
         embedding_name=embedding_name,
     )
@@ -690,16 +880,23 @@ def _build_bundle(
                 eval_dir, blind_eval_recs, public_dir / "parquet" / "eval_public-00000-of-00001.parquet"
             )
 
-    # 3. diagnostic (quarantined public controls)
+    # 3. diagnostic (quarantined public blind controls + sealed diagnostic provenance key)
     if records_by_split["diagnostic"]:
         diag_dir = public_dir / "diagnostic"
+        public_diag_recs = [_strip_to_public_diagnostic_record(r) for r in records_by_split["diagnostic"]]
         (diag_dir / "manifest.jsonl").write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in records_by_split["diagnostic"]) + "\n",
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in public_diag_recs) + "\n",
             encoding="utf-8",
         )
+        diag_key_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in records_by_split["diagnostic"]) + "\n"
+        (sealed_dir / "key_diagnostic.jsonl").write_text(diag_key_text, encoding="utf-8")
+        if seal_passphrase:
+            (sealed_dir / "key_diagnostic.jsonl.enc").write_bytes(
+                encrypt_sealed_key(diag_key_text.encode("utf-8"), seal_passphrase)
+            )
         if export_parquet:
             exports_meta["diagnostic_parquet_sha256"] = _export_hf_parquet(
-                diag_dir, records_by_split["diagnostic"], public_dir / "parquet" / "diagnostic-00000-of-00001.parquet"
+                diag_dir, public_diag_recs, public_dir / "parquet" / "diagnostic-00000-of-00001.parquet"
             )
 
     # 4. test_hidden (STRICTLY sealed, NEVER written into public/)
@@ -713,10 +910,33 @@ def _build_bundle(
 
     # Public release manifest (aggregate stats ONLY — zero per-item eval_public leakage)
     g1_pooled = audit_report["gate1"].get("gate1a_pooled") or {}
+    ab16 = gate2.get("ablation_16k_mono") or {}
+    release_qualified = bool(
+        audit_report["passed"]
+        and not allow_audit_fail
+        and gate2.get("release_qualified")
+        and audit_permutations >= 19
+        and audit_report["gate1"].get("pooled_permutation_qualified")
+        and ab16.get("pooled_permutation_qualified")
+    )
+    qualified_with_warnings = bool(
+        release_qualified
+        and (
+            audit_report["gate1"].get("status") == "WARN"
+            or ab16.get("status") == "WARN"
+        )
+    )
+    if benchmark_version.startswith("0."):
+        release_tier = "pilot"
+    elif release_qualified:
+        release_tier = "release"
+    else:
+        release_tier = "calibration"
+
     public_manifest = {
         "schema_version": "1.0.0",
         "benchmark_version": benchmark_version,
-        "release_tier": "pilot" if benchmark_version.startswith("0.") or not audit_report["passed"] or not run_16k_ablation else "release",
+        "release_tier": release_tier,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "canary": BENCHMARK_CANARY,
         "licensing": {
@@ -726,6 +946,7 @@ def _build_bundle(
         },
         "signal_channel": {
             "track": config.track,
+            "sanitizer_mode": sanitizer_mode,
             "sample_rate_hz": config.sample_rate,
             "channels": config.channels,
             "duration_s": config.duration_s,
@@ -748,26 +969,42 @@ def _build_bundle(
         },
         "shortcut_audit_summary": {
             "passed": audit_report["passed"],
+            "release_qualified": release_qualified,
+            "qualified_with_warnings": qualified_with_warnings,
             "allow_audit_fail_override": bool(allow_audit_fail and not audit_report["passed"]),
             "gate0_passed": audit_report["gate0"]["passed"],
+            "gate0_n_items": audit_report["gate0"].get("n_checked", audit_report["gate0"].get("n_files")),
             "gate1_passed": audit_report["gate1"]["passed"],
             "gate1_status": audit_report["gate1"].get("status"),
+            "gate1_pooled_permutation_qualified": bool(audit_report["gate1"].get("pooled_permutation_qualified")),
+            "gate1_permutation_qualified": bool(audit_report["gate1"].get("permutation_qualified")),
+            "gate1_significant_perm_slices": list(audit_report["gate1"].get("significant_perm_slices") or []),
             "gate1_pooled_auroc": g1_pooled.get("max_auroc"),
             "gate1_pooled_ba": g1_pooled.get("max_ba"),
+            "gate1_pooled_min_p_value_auroc": g1_pooled.get("min_p_value_auroc"),
+            "gate1_pooled_min_p_value_ba": g1_pooled.get("min_p_value_ba"),
             "gate1_worst_generator": audit_report["gate1"].get("worst_generator"),
             "gate1_worst_generator_auroc": audit_report["gate1"].get("worst_generator_auroc"),
             "gate2_passed": audit_report["gate2"]["passed"],
+            "gate2_release_qualified": bool(gate2.get("release_qualified")),
             **similarities,
             "gate2_max_cross_sim": gate2["max_cross_class_sim"],
             "gate2_max_cross_class_similarity": gate2["max_cross_class_sim"],
             "gate2_max_cross_split_similarity": gate2["max_cross_split_sim"],
+            "gate2_max_cross_class_lag_sim": gate2.get("max_cross_class_lag_sim"),
+            "gate2_max_cross_split_lag_sim": gate2.get("max_cross_split_lag_sim"),
             "gate2_ablation_16k_mono_passed": gate2["ablation_16k_mono_passed"],
             "gate2_ablation_16k_mono_status": gate2["ablation_16k_mono_status"],
+            "gate2_ablation_16k_mono_pooled_permutation_qualified": bool(ab16.get("pooled_permutation_qualified")),
+            "gate2_ablation_16k_mono_permutation_qualified": bool(ab16.get("permutation_qualified")),
+            "gate2_ablation_significant_perm_slices": list(ab16.get("significant_perm_slices") or []),
             "gate2_calibration": gate2["calibration"],
             "n_permutations": audit_permutations,
         },
         "exports": exports_meta,
     }
+    if admission_summary is not None:
+        public_manifest["gate0_5_admission_summary"] = admission_summary
     (public_dir / "manifest.json").write_text(
         json.dumps(public_manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",

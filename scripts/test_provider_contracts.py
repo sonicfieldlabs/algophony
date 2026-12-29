@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from workers.adapters.elevenlabs_sfx import ElevenLabsSFXAdapter
 from workers.adapters.base import GenerationError
 from workers.adapters.moss_sound_effect_local import MOSSSoundEffectLocalAdapter
+from workers.adapters.moss_soundeffect_v2_local import MOSSSoundEffectV2LocalAdapter
 from workers.adapters.stable_audio_25_stability import (
     StableAudio25StabilityAdapter,
     StableAudio3StabilityAdapter,
@@ -60,6 +61,74 @@ class ProviderContractTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(GenerationError, "does not exist"):
                 MOSSSoundEffectLocalAdapter(model_path=str(Path(tmp) / "missing"), storage_dir=tmp)
+
+    def test_moss_v2_local_contract_and_roundtrip_mode(self) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir = root / "moss_v2_hf"
+            repo_dir = root / "moss_repo"
+            (repo_dir / "moss_soundeffect_v2").mkdir(parents=True)
+            model_dir.mkdir(parents=True)
+            (model_dir / "config.json").write_text('{"model_type": "moss_soundeffect_v2"}\n', encoding="utf-8")
+            init_wav = root / "init.wav"
+            t = np.arange(48000 * 10) / 48000.0
+            sf.write(str(init_wav), (0.1 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32), 48000)
+
+            # Empty env vars must NEVER silently coerce to '.'
+            with patch.dict("os.environ", {"ALGOPHONY_MOSS_V2_MODEL_DIR": "", "ALGOPHONY_MOSS_V2_REPO_DIR": ""}, clear=False):
+                with self.assertRaisesRegex(GenerationError, "unset or empty"):
+                    MOSSSoundEffectV2LocalAdapter(storage_dir=str(root / "out"))
+
+            with self.assertRaisesRegex(GenerationError, "ALGOPHONY_MOSS_V2_MODEL_DIR"):
+                MOSSSoundEffectV2LocalAdapter(model_dir=str(root / "missing"), repo_dir=str(repo_dir), storage_dir=str(root / "out"))
+
+            class _Proc:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+
+            captured_cfgs = []
+
+            def fake_run(cmd, capture_output=True, text=True, timeout=None):
+                import json
+                cfg = json.loads(cmd[3])
+                captured_cfgs.append(cfg)
+                dur = float(cfg["seconds"])
+                tt = np.arange(int(round(48000 * dur))) / 48000.0
+                sf.write(cfg["output_path"], (0.1 * np.sin(2 * np.pi * 660.0 * tt)).astype(np.float32), 48000)
+                return _Proc()
+
+            adapter = MOSSSoundEffectV2LocalAdapter(
+                model_dir=str(model_dir), repo_dir=str(repo_dir), storage_dir=str(root / "out")
+            )
+            with patch("workers.adapters.moss_soundeffect_v2_local.subprocess.run", fake_run):
+                meta = adapter.generate(PROMPT, {"duration_seconds": 30.0, "seed": 7, "variant": "A"})
+                self.assertEqual(meta["file_format"], "wav")
+                self.assertEqual(meta["parameters"]["mode"], "text_to_audio")
+                self.assertEqual(meta["parameters"]["sample_rate"], 48000)
+                self.assertLessEqual(meta["parameters"]["max_inference_seconds"], 30)
+                self.assertLessEqual(captured_cfgs[-1]["max_inference_seconds"], 30)
+                self.assertNotIn("model_dir", meta["parameters"])
+
+                rt_meta = adapter.generate(
+                    PROMPT,
+                    {"duration_seconds": 10.0, "mode": "dac_48k_roundtrip", "init_audio_path": str(init_wav), "variant": "B"},
+                )
+                self.assertEqual(rt_meta["parameters"]["mode"], "dac_48k_roundtrip")
+
+            # Corrupt / fabricated RIFF bytes must be rejected by decoded WAV verification
+            def fake_corrupt_run(cmd, capture_output=True, text=True, timeout=None):
+                import json
+                cfg = json.loads(cmd[3])
+                Path(cfg["output_path"]).write_bytes(b"RIFF" + b"0" * 256)
+                return _Proc()
+
+            with patch("workers.adapters.moss_soundeffect_v2_local.subprocess.run", fake_corrupt_run):
+                with self.assertRaisesRegex(GenerationError, "unreadable WAV"):
+                    adapter.generate(PROMPT, {"duration_seconds": 10.0, "seed": 9, "variant": "C"})
 
     def test_elevenlabs_sound_generation_payload_and_metadata(self) -> None:
         calls = []

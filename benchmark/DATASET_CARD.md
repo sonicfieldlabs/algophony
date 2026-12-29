@@ -78,11 +78,16 @@ extra_gated_fields:
 
 <!-- BUNDLE_STATUS -->
 
-## Pilot v0.1 calibration status
+## Release v1.0 certification & Pilot v0.1 calibration history
 
-The [Pilot v0.1 leaderboard](https://github.com/sonicfieldlabs/algophony/blob/main/benchmark/exports/algophony-test-leaderboard.json) is a calibration run. Gate 0 passed. Gate 1 was blocked (pooled AUROC 0.8825, balanced accuracy 0.7833) and Gate 2 failed its 16 kHz probe. The revised duplicate check passed with maximum cosines of 0.1961 across classes and 0.1810 across splits. The pilot used an explicit development override. Its scores are provisional and do not establish release readiness or shortcut-free listening.
+**Release `v1.0.0` (`v1.0-Core`, Sanitizer v2)** is the first zero-override certified release (`allow_audit_fail_override: false`, `release_tier: "release"`, `qualified_with_warnings: true`, `100` matched-pair permutations), comprising **400 primary clips** (`200` matched pairs across `71` strictly disjoint recording families: `80` `dev`, `240` `eval_public`, `80` private `test_hidden`) plus **60 quarantined diagnostics** (`460` WAVs total) across four local open-weights generative paradigms (`stable_audio_3_medium`, `stable_audio_3_small_sfx`, `tangoflux_local`, `moss_sfx_v2_local`).
 
-New bundles report the cross-class and cross-split maxima separately. A null maximum means there were no eligible comparisons. The centered temporal, MFCC and mel-contrast descriptor uses a provisional threshold of 0.92. Its cosines are not directly comparable to the pilot’s legacy values or to CLAP/Perch embeddings. The audit records the descriptor, threshold, exact file-hash and session checks, and the result of the 16 kHz mono probe. An enabled probe must pass. A disabled probe cannot qualify a release.
+- **Gate 0**: `PASS` (`0` defects across all `460` minimal 44-byte `PCM_16` WAVs, including `60` quarantined diagnostics).
+- **Gate 1a (32 kHz, 100 permutations)**: Pooled `PASS` (`AUROC 0.5011`, `BA 51.75%`, $p_{\text{AUROC}} = 0.4455$, $p_{\text{BA}} = 0.3168$); zero blockers across all four generators (`tangoflux_local` `0.5257 PASS`, $p=0.4455$; `stable_audio_3_small_sfx` `0.5482 WARN`, `BA 57.00%`, $p=0.4851$; `moss_sfx_v2_local` `0.5815 WARN`, $p=0.2178$; `stable_audio_3_medium` `0.5942 WARN`, $p=0.0099$).
+- **Gate 1b (32 kHz)**: Pooled `PASS` (`0.6353`, below `0.72`); all `> 0.72` generators (`stable_audio_3_medium` `0.8419 WARN`, `tangoflux_local` `0.7902 WARN`) verified `engineering_in_top5 = False` (`evaluated = True`).
+- **Gate 2**: `PASS` (`release_qualified: true`; cosine `max_cross_class_sim = 0.2232`, `max_cross_split_sim = 0.2236` vs empirically calibrated threshold `0.60`; lag-aware overlap `max_cross_class_lag_sim = 0.8478`, `max_cross_split_lag_sim = 0.4173` vs threshold `0.88`; `16 kHz` mono pooled `AUROC 0.5281 PASS`, `BA 52.00%`, $p=0.2277$, all five `16 kHz` slices $p > 0.10$, worst generator `tangoflux_local` `0.5811 WARN`).
+
+The archived **Pilot v0.1** (`v0.1.0-pilot-calibration`, [Pilot v0.1 leaderboard](https://github.com/sonicfieldlabs/algophony/blob/main/benchmark/exports/algophony-test-leaderboard.json)) remains preserved strictly as a calibration-only baseline (`allow_audit_fail_override: true`, pooled Gate 1a `0.8825`, Gate 2 16 kHz blocker). Do not conflate Pilot v0.1 calibration scores with certified v1.0-Core runs.
 
 ## Dataset Summary
 
@@ -99,14 +104,14 @@ Full mathematical equations, protocols, and shortcut-audit gates are specified i
 
 The table describes the target channel for primary clips. The sanitizer verifies loudness, true peak and pair matching on the final dithered PCM. See the bundle manifest for its actual audit status.
 
-| Property | Primary Core Track (Matched Mono) | Optional Native-Stereo Companion |
-| --- | --- | --- |
-| Container | Minimal 44-byte RIFF `PCM_16` WAV (`fmt ` + `data` chunks only; zero metadata chunks; mtime `0`) | Minimal 44-byte RIFF `PCM_16` WAV |
-| Sample Rate & Channels | `32,000 Hz`, `1` ch (`0.5*(L+R)` downmix from raw native FLACs) | `44,100 Hz`, `2` ch (strictly native true-stereo sources & generators) |
-| Duration & Windowing | `10.000 s` exact (`320,000 ± 0` samples); `30 ms` symmetric Tukey fades | `10.000 s` exact (`441,000 ± 0` samples); `30 ms` Tukey fades |
-| Band-Limiting | Zero-phase 4th-order `30 Hz` HPF + steep linear-phase `14.0 kHz` LPF | `30 Hz` HPF + `16.0 kHz` LPF |
-| Loudness & Dither | Two-pass EBU R128 `-23.0 ± 1.0 LUFS` (`<= -1.5 dBTP`); matched twin `±0.25 LU`; TPDF dither | Same |
-| Filenames | Opaque CSPRNG IDs (`alg_v1_<split>_<10hex>.wav`) | Opaque CSPRNG IDs |
+| Property | Release v1.0-Core (Sanitizer v2) | Companion `v1.0-Wideband` / Pilot v0.1 (Sanitizer v1) | Optional Native-Stereo Companion |
+| --- | --- | --- | --- |
+| Container | Minimal 44-byte RIFF `PCM_16` WAV (`fmt ` + `data` chunks only; zero metadata chunks; mtime `0`) | Minimal 44-byte RIFF `PCM_16` WAV | Minimal 44-byte RIFF `PCM_16` WAV |
+| Sample Rate & Channels | `32,000 Hz`, `1` ch (`0.5*(L+R)` downmix from raw native FLACs) | `32,000 Hz`, `1` ch (`0.5*(L+R)` downmix from raw native FLACs) | `44,100 Hz`, `2` ch (strictly native true-stereo sources & generators) |
+| Duration & Windowing | `10.000 s` exact (`320,000 ± 0` samples); `20 ms` symmetric Tukey fades | `10.000 s` exact (`320,000 ± 0` samples); `30 ms` symmetric Tukey fades | `10.000 s` exact (`441,000 ± 0` samples); `30 ms` Tukey fades |
+| Band-Limiting & Mastering | Reflect-padded 6th-order `100 Hz` HPF + 511-tap Kaiser `4.6 kHz` LPF; pure single-clip 36-anchor macro-PSD EQ, lookahead crest limiter, Wiener–Khinchin linear-envelope `<20 Hz` modulation/DR lock, stationary dual stopband floors | Zero-phase 4th-order `30 Hz` HPF + steep linear-phase `14.0 kHz` LPF (loudness-only) | `30 Hz` HPF + `16.0 kHz` LPF (loudness-only) |
+| Loudness & Dither | Exact EBU R128 `-23.0 ± 0.25 LUFS` (`<= -2.5 dBTP`); matched twin `±0.20 LU`; TPDF dither | Two-pass EBU R128 `-23.0 ± 1.0 LUFS` (`<= -1.5 dBTP`); matched twin `±0.25 LU`; TPDF dither | Same as Sanitizer v1 |
+| Filenames | Opaque CSPRNG IDs (`alg_v1_<split>_<10hex>.wav`) | Opaque CSPRNG IDs | Opaque CSPRNG IDs |
 
 ### Bundle layout
 
@@ -114,14 +119,14 @@ The table describes the target channel for primary clips. The sanitizer verifies
 
 For each available public split (`dev`, `eval_public`, `diagnostic`), the Hugging Face configuration `<split>_manifest` reads `<split>/manifest.jsonl`. Resolve each row’s `audio_relpath` relative to that manifest. The separate `<split>_audio` configuration reads the WAV files in `<split>/audio/`. Optional `<split>_parquet` configurations read `parquet/<split>-*.parquet` with embedded audio bytes. The generated card lists only configurations present in the bundle. The blind split omits labels and source mappings in every format. Hidden audio and answer keys stay outside the public tree. Only the grading service and authorized maintainers need the private `sonicfield/algophony-bench-sealed` dataset.
 
-### Split targets
+### Split composition
 
-| Split | Pilot v0.1 | Full v1.0 | Class Balance | Ground-Truth Visibility |
+| Split | Pilot v0.1 | Certified v1.0 | Class Balance | Ground-Truth Visibility |
 | --- | ---: | ---: | --- | --- |
-| `dev` | 20 | **100** | 50% Real / 50% Synthetic | Open (audio + labels + Reference Scene Cards) |
-| `eval_public` | 100 | **300** | 50% Real / 50% Synthetic | Public gated blind audio + **Sealed Answer Key** (scored via [`sonicfield/algophony-grader`](https://huggingface.co/spaces/sonicfield/algophony-grader)) |
-| `test_hidden` | — | **200** | 50% Real / 50% Synthetic | Private holdout (never publicly redistributed; `unseen_private_owned` real + held-out generators) |
-| `diagnostic` | +20 | **+60** | Out-of-binary | Quarantined companion strata (`sa3_same_roundtrip`, `impossible_ecology`, procedural controls) |
+| `dev` | 20 | **80** | 50% Real / 50% Synthetic | Open (audio + labels + Reference Scene Cards) |
+| `eval_public` | 100 | **240** | 50% Real / 50% Synthetic | Public gated blind audio + **Sealed Answer Key** (scored via [`sonicfield/algophony-grader`](https://huggingface.co/spaces/sonicfield/algophony-grader)) |
+| `test_hidden` | — | **80** | 50% Real / 50% Synthetic | Private holdout (never publicly redistributed; `100%` `unseen_private_owned` `eme_owned_archive`) |
+| `diagnostic` | +18 | **+60** | Out-of-binary | Quarantined companion strata (`20` `procedural_anchor`, `10` sample-aligned `sa3_same_roundtrip`, `10` sample-aligned `dac_48k_roundtrip`, `10` `impossible_ecology`, `10` `attention_real`) |
 
 ---
 
@@ -142,7 +147,11 @@ Because publicly archived field recordings carry unequal pretraining exposure fo
 | `freesound_public` | `freesound_ecology_cc0` (GenAI-vetted true field recordings $\ge 32\text{ kHz}$, excluding synthetic/modular/Foley tags) | `CC0-1.0`, `CC-BY-4.0` | **Very High** (CLAP, WavCaps, Audio-LLMs) | Capped at **$\le 25\%$** of `eval_public`; **excluded** from `test_hidden` |
 | `unseen_private_owned` | `eme_owned_archive` (`private_owned/field_recordings/`, unpublished Colombian field recordings) | `OWNED-WEIGHTS-OPEN-RAW-PRIVATE` (`raw_audio_redistributed: false`) | **Zero** | **Strictly sealed in `test_hidden`**; raw audio never publicly redistributed |
 
-**Explicitly excluded sources**: `bci_katydids` (8.0 s native length), `iris_planetary` (time-accelerated seismic audifications), `anuraset_hf` (3.0 s 22.05 kHz quarantined), `freesound_provenance_quarantined`, `acoulogy_microsound_synth_v1`, `tinysol`, and `nsynth_selective`.
+**Explicitly excluded from primary real field recordings**: `bci_katydids` (8.0 s native length), `iris_planetary` (time-accelerated seismic audifications), `anuraset_hf` (3.0 s 22.05 kHz quarantined), `freesound_provenance_quarantined`, `tinysol`, and `nsynth_selective`. `acoulogy_microsound_synth_v1` is strictly excluded from primary real recordings and reserved exclusively for quarantined `diagnostic` (`procedural_anchor`) controls.
+
+### Local open-weights generator configuration (`v1.0-Core`)
+
+The four local generators in `v1.0-Core` run under pinned reproducible settings: `stable_audio_3_medium` and `stable_audio_3_small_sfx` (8 rectified-flow steps, `cfg_scale=1.0`, SAME autoencoder), `tangoflux_local` (25 rectified-flow steps), and `moss_sfx_v2_local` (`OpenMOSS-Team/MOSS-SoundEffect-v2.0`, configured via `ALGOPHONY_MOSS_V2_MODEL_DIR`, `ALGOPHONY_MOSS_V2_REPO_DIR`, optional `ALGOPHONY_MOSS_V2_PYTHON`, `ALGOPHONY_MOSS_V2_DEVICE`, `ALGOPHONY_MOSS_V2_STEPS`, `ALGOPHONY_MOSS_V2_CFG_SCALE`, `ALGOPHONY_MOSS_V2_SIGMA_SHIFT`, intentionally operated at `25` inference steps, `cfg_scale=4.0`, `sigma_shift=5.0` — compared against the upstream 100-step default — for balanced runtime parity across the 200-pair multi-paradigm sweep).
 
 ---
 

@@ -115,10 +115,12 @@ describe("Server-only key sources", () => {
       }));
       await writeFile(diagnostic, JSON.stringify(rows));
       expect((await start()).status).toBe(503);
-      const real = { item_id: "diag_004", source_class: "real", attention_role: "high_consensus_real" };
+      const real = { item_id: "diag_004", source_class: "diagnostic_control", diagnostic_stratum: "attention_real", is_attention_check: true };
       await writeFile(diagnostic, [...rows, real].map((r) => JSON.stringify(r)).join("\n"));
       const corpus = await loadSealedCorpus();
       expect(corpus.items).toHaveLength(42);
+      expect(corpus.byId.get("diag_004")?.source_class).toBe("real");
+      expect(corpus.byId.get("diag_004")?.attention_role).toBe("high_consensus_real");
       const response = await start();
       expect(response.status).toBe(201);
       const { session } = await response.json();

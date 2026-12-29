@@ -137,6 +137,33 @@
     "status_reason": "Missing configuration: ALGOPHONY_MOSS_SFX_MLX_MODEL_PATH, ALGOPHONY_MOSS_SFX_MLX_SCRIPT"
   },
   {
+    "provider_id": "moss_sfx_v2_local",
+    "name": "MOSS SoundEffect v2.0 Local",
+    "type": "ml_model",
+    "runtime": "local",
+    "module": "workers.adapters.moss_soundeffect_v2_local",
+    "class_name": "MOSSSoundEffectV2LocalAdapter",
+    "version": "OpenMOSS-Team/MOSS-SoundEffect-v2.0",
+    "license_status": "OpenMOSS SoundEffect v2.0 generated output - Apache-2.0 model; verify upstream terms",
+    "install_hint": "Set ALGOPHONY_MOSS_V2_MODEL_DIR and ALGOPHONY_MOSS_V2_REPO_DIR (and optionally ALGOPHONY_MOSS_V2_PYTHON).",
+    "env_requirements": [
+      "ALGOPHONY_MOSS_V2_MODEL_DIR",
+      "ALGOPHONY_MOSS_V2_REPO_DIR"
+    ],
+    "optional_dependencies": [],
+    "max_duration_seconds": 30,
+    "supports_loop": false,
+    "supports_seed": true,
+    "default_parameters": {
+      "steps": 25,
+      "cfg_scale": 4.0,
+      "sigma_shift": 5.0
+    },
+    "openness": "open_weights_local",
+    "status": "configured_missing_key",
+    "status_reason": "Missing configuration: ALGOPHONY_MOSS_V2_MODEL_DIR, ALGOPHONY_MOSS_V2_REPO_DIR"
+  },
+  {
     "provider_id": "stable_audio_open_local",
     "name": "Stable Audio Open 1.0 Local",
     "type": "ml_model",

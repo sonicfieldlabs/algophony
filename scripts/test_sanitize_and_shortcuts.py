@@ -23,12 +23,19 @@ from workers.analysis.forensics import audit_gate0, parse_riff_chunks  # noqa: E
 from workers.analysis import sanitize, shortcut_audit  # noqa: E402
 from workers.analysis.sanitize import (  # noqa: E402
     CORE_MONO_CONFIG,
+    CORE_MONO_V1_CONFIG,
     STEREO_COMPANION_CONFIG,
     DualMonoRejectionError,
     sanitize_file,
     sanitize_pair,
+    sanitize_pair_v2,
+    symmetric_midpoint_spectral_balance,
+    symmetric_pair_crest_balance,
 )
 from workers.analysis.shortcut_audit import (  # noqa: E402
+    GATE2_CALIBRATED_THRESHOLD,
+    check_gate0_5_pair_admission,
+    check_gate0_5_real_admission,
     extract_engineering_features,
     run_full_shortcut_audit,
     run_gate1_audit,
@@ -377,6 +384,208 @@ class ForensicsAndShortcutAuditTests(unittest.TestCase):
             payload = json.loads(res.stdout)
             self.assertEqual(payload["real"]["output_samples"], 320000)
             self.assertEqual(payload["synthetic"]["output_samples"], 320000)
+
+    def test_sanitize_pair_v2_symmetry_bandlimit_and_gate0_5_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            a = _make_pinkish_clip(32000, 10.5, seed=701)
+            b = _make_pinkish_clip(32000, 14.0, seed=702)
+            # Verify order-invariance of symmetric pair-midpoint spectral balance & crest shaping
+            eq_a1, eq_b1 = symmetric_midpoint_spectral_balance(a[:320000], b[:320000], 32000)
+            eq_b2, eq_a2 = symmetric_midpoint_spectral_balance(b[:320000], a[:320000], 32000)
+            np.testing.assert_allclose(eq_a1, eq_a2, atol=1e-10)
+            np.testing.assert_allclose(eq_b1, eq_b2, atol=1e-10)
+            cr_a1, cr_b1 = symmetric_pair_crest_balance(eq_a1, eq_b1)
+            cr_b2, cr_a2 = symmetric_pair_crest_balance(eq_b1, eq_a1)
+            np.testing.assert_allclose(cr_a1, cr_a2, atol=1e-10)
+            np.testing.assert_allclose(cr_b1, cr_b2, atol=1e-10)
+
+            r_in, s_in = tdir / "r.wav", tdir / "s.wav"
+            sf.write(str(r_in), a, 32000)
+            sf.write(str(s_in), b, 32000)
+            r_out = tdir / f"{build_blind_item_id('alg_v1_eval')}.wav"
+            s_out = tdir / f"{build_blind_item_id('alg_v1_eval')}.wav"
+            r_rep, s_rep = sanitize_pair_v2(r_in, s_in, r_out, s_out, config=CORE_MONO_V1_CONFIG, pair_seed=42)
+            self.assertEqual(r_rep.output_samples, 320000)
+            self.assertEqual(s_rep.output_samples, 320000)
+            self.assertLessEqual(abs(r_rep.final_lufs - (-23.0)), 0.25)
+            self.assertLessEqual(abs(r_rep.final_lufs - s_rep.final_lufs), 0.20)
+            self.assertLessEqual(r_rep.final_true_peak_dbtp, -2.5)
+            self.assertLessEqual(s_rep.final_true_peak_dbtp, -2.5)
+            self.assertTrue(audit_gate0([{"audio_path": str(r_out)}, {"audio_path": str(s_out)}])["passed"])
+
+            # Gate 0.5 real admission passes broadband clip and rejects pure low-frequency rumble
+            ok_real = check_gate0_5_real_admission(a[:320000], 32000)
+            self.assertTrue(ok_real["passed"], ok_real)
+            t = np.arange(320000) / 32000.0
+            rumble = (0.1 * np.sin(2 * np.pi * 180.0 * t))[:, None]
+            bad_real = check_gate0_5_real_admission(rumble, 32000)
+            self.assertFalse(bad_real["passed"])
+            # Gate 0.5 pair admission passes matched pink clips and rejects dark-mud synthetic
+            ok_pair = check_gate0_5_pair_admission(a[:320000], b[:320000], 32000)
+            self.assertTrue(ok_pair["passed"], ok_pair)
+            bad_pair = check_gate0_5_pair_admission(a[:320000], rumble, 32000)
+            self.assertFalse(bad_pair["passed"])
+            # Empirically calibrated Gate 2 default threshold = 0.60
+            g2 = run_gate2_audit(
+                [
+                    {"item_id": r_out.stem, "audio_path": str(r_out), "source_class": "real", "split": "eval_public", "family_id": "f1"},
+                    {"item_id": s_out.stem, "audio_path": str(s_out), "source_class": "synthetic", "split": "eval_public", "family_id": "f2"},
+                ],
+                run_16k_ablation=False,
+            )
+            self.assertTrue(g2["passed"])
+            self.assertEqual(g2["near_duplicate_threshold"], GATE2_CALIBRATED_THRESHOLD)
+            self.assertEqual(g2["calibration"]["status"], "empirically_calibrated_foundry_v1")
+            self.assertIn("empirical_evidence", g2["calibration"])
+
+    def test_v2_edge_fade_strip_reference_tilt_and_gate1b_protocol(self):
+        sr = 32000
+        clip = _make_pinkish_clip(sr, 10.0, seed=811)
+        # Bake a 2 ms upstream archive boundary micro-fade of exact zeros into outer edges
+        tainted = clip.copy()
+        tainted[:64] = 0.0
+        tainted[-64:] = 0.0
+        stripped = sanitize.strip_upstream_edge_fade(tainted, sr, trim_ms=30.0)
+        self.assertGreater(float(np.mean(np.abs(stripped[:64]))), 1e-4)
+        self.assertGreater(float(np.mean(np.abs(stripped[-64:]))), 1e-4)
+
+        # Class-blind reference tilt reduces extreme spectral tilt error toward -3 dB/oct
+        tilted = sanitize.class_blind_reference_tilt(clip, sr, strength=0.75)
+        self.assertEqual(tilted.shape, clip.shape)
+        self.assertTrue(np.all(np.isfinite(tilted)))
+
+        # Protocol §4.3 Gate 1b: >0.72 blocks ONLY when non-MFCC engineering features rank in top-5
+        pure_mfcc_probe = {
+            "skipped": False,
+            "rf": {"auroc": 0.78, "raw_auroc": 0.78, "top_features": [{"feature": f"mfcc_{i:02d}_mean", "importance": 0.1} for i in range(1, 6)]},
+            "logreg": {"auroc": 0.74, "raw_auroc": 0.74, "top_features": [{"feature": f"mfcc_{i:02d}_std", "importance": 0.1} for i in range(1, 6)]},
+        }
+        eng_leak_probe = {
+            "skipped": False,
+            "rf": {"auroc": 0.76, "raw_auroc": 0.76, "top_features": [{"feature": "rolloff_95_hz", "importance": 0.4}]},
+            "logreg": {"auroc": 0.62, "raw_auroc": 0.62, "top_features": [{"feature": "mfcc_01_mean", "importance": 0.1}]},
+        }
+        crossed_probe = {
+            "skipped": False,
+            "rf": {"auroc": 0.65, "raw_auroc": 0.65, "top_features": [{"feature": "rolloff_95_hz", "importance": 0.4}]},
+            "logreg": {"auroc": 0.76, "raw_auroc": 0.76, "top_features": [{"feature": "mfcc_01_mean", "importance": 0.1}]},
+        }
+        nan_probe = {
+            "skipped": False,
+            "rf": {"auroc": float("nan"), "raw_auroc": float("nan"), "top_features": []},
+            "logreg": {"auroc": 0.50, "raw_auroc": 0.50, "top_features": []},
+        }
+        self.assertFalse(shortcut_audit._gate1b_engineering_in_top5(pure_mfcc_probe))
+        self.assertTrue(shortcut_audit._gate1b_engineering_in_top5(eng_leak_probe))
+        self.assertFalse(shortcut_audit._gate1b_engineering_in_top5(crossed_probe))
+        self.assertTrue(shortcut_audit._gate1b_engineering_in_top5(nan_probe))
+        self.assertEqual(shortcut_audit._status_gate1b(0.76, engineering_in_top5=False), "WARN")
+        self.assertEqual(shortcut_audit._status_gate1b(0.76, engineering_in_top5=True), "BLOCKER")
+        self.assertEqual(shortcut_audit._status_gate1b(0.64, engineering_in_top5=True), "PASS")
+
+    def test_v2_role_swap_filename_invariance_edge_signals_and_hardened_gates(self):
+        sr = 32000
+        rng = np.random.default_rng(1234)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            a = _make_pinkish_clip(sr, 14.0, seed=101)
+            b = _make_pinkish_clip(sr, 14.0, seed=102)
+            c = _make_pinkish_clip(sr, 14.0, seed=103)
+
+            pa, pb, pc = tdir / "real_field_01.wav", tdir / "synth_gen_02.wav", tdir / "other_03.wav"
+            pa_ren, pb_ren = tdir / "zzz_clip.wav", tdir / "aaa_clip.wav"
+            for p, arr in ((pa, a), (pb, b), (pc, c), (pa_ren, a), (pb_ren, b)):
+                sf.write(str(p), arr, sr, subtype="PCM_24")
+
+            # 1. Role-swap bit-identity + filename independence (default pair_seed=None)
+            o1a, o1b = tdir / "o1a.wav", tdir / "o1b.wav"
+            o2b, o2a = tdir / "o2b.wav", tdir / "o2a.wav"
+            o3a, o3b = tdir / "o3a.wav", tdir / "o3b.wav"
+            sanitize_pair_v2(pa, pb, o1a, o1b, config=CORE_MONO_V1_CONFIG)
+            sanitize_pair_v2(pb, pa, o2b, o2a, config=CORE_MONO_V1_CONFIG)
+            sanitize_pair_v2(pa_ren, pb_ren, o3a, o3b, config=CORE_MONO_V1_CONFIG)
+            self.assertEqual(o1a.read_bytes(), o2a.read_bytes())
+            self.assertEqual(o1b.read_bytes(), o2b.read_bytes())
+            self.assertEqual(o1a.read_bytes(), o3a.read_bytes())
+            self.assertEqual(o1b.read_bytes(), o3b.read_bytes())
+
+            # 2. Partner substitution invariance under explicit fixed pair_seed
+            oa_b, ob_b = tdir / "oa_b.wav", tdir / "ob_b.wav"
+            oa_c, oc_c = tdir / "oa_c.wav", tdir / "oc_c.wav"
+            sanitize_pair_v2(pa, pb, oa_b, ob_b, config=CORE_MONO_V1_CONFIG, pair_seed=98765)
+            sanitize_pair_v2(pa, pc, oa_c, oc_c, config=CORE_MONO_V1_CONFIG, pair_seed=98765)
+            self.assertEqual(oa_b.read_bytes(), oa_c.read_bytes())
+
+            # 3. Pure 2 kHz tone & single impulse stay measurable (no collapse)
+            t12 = np.arange(int(12 * sr)) / sr
+            p_tone = tdir / "tone2k.wav"
+            sf.write(str(p_tone), (0.2 * np.sin(2 * np.pi * 2000.0 * t12)).astype(np.float32), sr, subtype="PCM_16")
+            rep_tone = sanitize.sanitize_single_v2(p_tone, tdir / "tone2k_out.wav", config=CORE_MONO_V1_CONFIG)
+            self.assertLessEqual(abs(rep_tone.final_lufs - (-23.0)), 0.25)
+
+            imp = rng.standard_normal(int(12 * sr)) * 1e-4
+            imp[int(6.0 * sr)] = 0.8
+            p_imp = tdir / "imp.wav"
+            sf.write(str(p_imp), imp.astype(np.float32), sr, subtype="PCM_24")
+            rep_imp = sanitize.sanitize_single_v2(p_imp, tdir / "imp_out.wav", config=CORE_MONO_V1_CONFIG)
+            self.assertLessEqual(abs(rep_imp.final_lufs - (-23.0)), 0.25)
+
+            # 4. Non-finite PCM rejected immediately on decode
+            bad_f = tdir / "nan.wav"
+            bad_arr = np.zeros(sr, dtype=np.float32)
+            bad_arr[10] = np.nan
+            sf.write(str(bad_f), bad_arr, sr, subtype="FLOAT")
+            with self.assertRaisesRegex(ValueError, "Non-finite"):
+                sanitize.decode_audio_float64(bad_f)
+
+            # 5. 50/60 Hz hum probes resolve narrowband tones at 32 kHz
+            t10 = np.arange(int(10 * sr)) / sr
+            hum60 = rng.standard_normal(len(t10)) * 0.01 + 0.05 * np.sin(2 * np.pi * 60.0 * t10)
+            feats_hum = shortcut_audit.extract_engineering_features_from_array(hum60, sr)
+            self.assertGreater(feats_hum["hum_60hz_ratio_db"], 10.0)
+
+            # 6. Gate 2 catches shifted & partial overlapping copies even after Sanitizer v2
+            base = (rng.standard_normal(int(14 * sr)) * 0.1) * (0.5 + 0.5 * np.sin(2 * np.pi * 0.7 * np.arange(int(14 * sr)) / sr))
+            p0, p150, p2s = tdir / "b0.wav", tdir / "b150.wav", tdir / "b2s.wav"
+            sf.write(str(p0), base[: 10 * sr], sr, subtype="PCM_24")
+            sf.write(str(p150), base[int(0.15 * sr) : int(10.15 * sr)], sr, subtype="PCM_24")
+            sf.write(str(p2s), base[int(2.0 * sr) : int(12.0 * sr)], sr, subtype="PCM_24")
+            v0, v150, v2s = tdir / "v0.wav", tdir / "v150.wav", tdir / "v2s.wav"
+            sanitize.sanitize_single_v2(p0, v0, config=CORE_MONO_V1_CONFIG)
+            sanitize.sanitize_single_v2(p150, v150, config=CORE_MONO_V1_CONFIG)
+            sanitize.sanitize_single_v2(p2s, v2s, config=CORE_MONO_V1_CONFIG)
+
+            g2_150 = run_gate2_audit(
+                [
+                    {"item_id": "a", "audio_path": str(v0), "source_class": "real", "split": "eval_public", "family_id": "f1"},
+                    {"item_id": "b", "audio_path": str(v150), "source_class": "synthetic", "split": "eval_public", "family_id": "f2"},
+                ],
+                run_16k_ablation=False,
+            )
+            self.assertFalse(g2_150["passed"])
+            self.assertFalse(g2_150["release_qualified"])
+            self.assertGreaterEqual(len(g2_150["flagged_lag_overlap_pairs"]), 1)
+
+            g2_2s = run_gate2_audit(
+                [
+                    {"item_id": "a", "audio_path": str(v0), "source_class": "real", "split": "eval_public", "family_id": "f1"},
+                    {"item_id": "b", "audio_path": str(v2s), "source_class": "synthetic", "split": "eval_public", "family_id": "f2"},
+                ],
+                run_16k_ablation=False,
+            )
+            self.assertFalse(g2_2s["passed"])
+            self.assertGreaterEqual(len(g2_2s["flagged_lag_overlap_pairs"]), 1)
+
+            # 7. Gate 0.5 rejects dark 180 Hz synthetic even against a 1.8 kHz real tone
+            real18 = 0.1 * np.sin(2 * np.pi * 1800.0 * t10) + rng.standard_normal(len(t10)) * 0.005
+            dark180 = 0.1 * np.sin(2 * np.pi * 180.0 * t10) + rng.standard_normal(len(t10)) * 0.001
+            self.assertFalse(check_gate0_5_pair_admission(real18, dark180, sr)["passed"])
+
+            # 8. Unrounded Gate 1 threshold comparisons & permutation p-value enforcement
+            self.assertEqual(shortcut_audit._status_gate1a(0.55, 0.600025), "BLOCKER")
+            self.assertEqual(shortcut_audit._status_gate1a(0.600025, 0.55), "BLOCKER")
+            self.assertEqual(shortcut_audit._status_gate1a(0.54, 0.54, p_val_auroc=0.04, p_val_ba=0.50, n_permutations=25), "WARN")
 
 
 if __name__ == "__main__":

@@ -83,7 +83,7 @@ Presents matched ecological twin pairs $(x_{\text{real}}, x_{\text{synth}})$ or 
 - **Stratified Cohorts**: `field_recordist`, `bioacoustician`, `audio_engineer` (aggregated as `expert`), `ai_researcher`, and `general`, with playback hardware (`studio_headphones`, `consumer_headphones`, `speakers`) logged.
 - **Mandatory WebAudio Stereo Calibration**: Synthesizes an in-browser stereo/anti-phase calibration stimulus (logging `headphone_check_passed` without excluding honest speaker users).
 - **Session Controls**: 20 clips per session (~10–12 min max to prevent listening fatigue); per-session Real:Synthetic ratio jittered randomly in `[40%, 60%]` (prevents card-counting); **strict matched-pair separation** (never serves both a real recording and its matched synthetic twin to the same listener in single-stimulus mode); `>= 80%` playback gating (`>= 8.0 s` of `10.0 s` played before submit unlocks, logging `playback_ratio`, `play_count`, `reaction_time_ms`); 2 silently embedded attention/anchor controls (1 high-consensus real + 1 obvious procedural control) in positions 4–18; **zero per-clip feedback mid-session** (prevents learning generator tells).
-- **Crossed Variance & Power**: Accounting for crossed clip $\times$ rater variance ($\text{Var} = \sigma_c^2/C + \sigma_r^2/M + \sigma_e^2/(CR)$), **Pilot v0.1** ($C = 100$ `eval_public` clips, $R \ge 5$, $M \ge 25$ raters) yields $\pm 8.7\%$ 95% CI and is explicitly labeled **calibration-only**. Publishable **v1.0** ($C = 300$ `eval_public` coupled clips, $R \ge 5$, $M \ge 75$ distinct raters $\times$ 20 clips) achieves $\pm 5.0\text{–}6.1\%$ crossed 95% CI and $\ge 80\%$ power for $\sim 9\text{–}10$ pp Human-vs-AI gaps.
+- **Crossed Variance & Power**: Accounting for crossed clip $\times$ rater variance ($\text{Var} = \sigma_c^2/C + \sigma_r^2/M + \sigma_e^2/(CR)$), **Pilot v0.1** ($C = 100$ `eval_public` clips, $R \ge 5$, $M \ge 25$ raters) yields $\pm 8.7\%$ 95% CI and is explicitly labeled **calibration-only**. Publishable **v1.0-Core** ($C = 240$ `eval_public` coupled clips, $R \ge 5$, $M \ge 75$ distinct raters $\times$ 20 clips) achieves $\pm 5.2\text{–}6.4\%$ crossed 95% CI and $\ge 80\%$ power for $\sim 9\text{–}10$ pp Human-vs-AI gaps.
 
 ---
 
@@ -224,36 +224,40 @@ Empirical audit of Acoulogy Foundry's `reserved_test` real recordings (`colombia
 
 ### 4.1 Standardized Audio Channels (`workers/analysis/sanitize.py`)
 
-| Parameter | Primary Core Track (Matched Mono) | Optional Native-Stereo Companion Track |
-| --- | --- | --- |
-| **Ingest rule** | Raw native Tier-A FLACs ONLY (never `cache_44k1_stereo/`) | Strictly native true-stereo sources (`isd_binaural`, vetted 2ch field clips) + native stereo generators |
-| **Channels** | `1` ch (`0.5 * (L + R)` for stereo inputs) | `2` ch native true stereo (rejects dual-mono `corr(L,R) > 0.995`) |
-| **Sample rate** | `32,000 Hz` (`scipy.signal.resample_poly`) | `44,100 Hz` |
-| **Duration** | `10.000 s` exact (`320,000 ± 0` samples); synth generated at `14.0 s` and interior-cropped `[2.0 s : 12.0 s]` | `10.000 s` exact (`441,000 ± 0` samples) |
-| **Band-limiting** | Zero-phase 4th-order Butterworth **30 Hz HPF** + steep linear-phase **14.0 kHz LPF** (below 32 kHz PAM anti-alias rolloff & 128k MP3 brickwall) | **30 Hz HPF** + **16.0 kHz LPF** |
-| **Edge fades** | `30 ms` symmetric raised-cosine (Tukey) fade-in & fade-out | `30 ms` symmetric raised-cosine (Tukey) |
-| **Loudness & Dither** | Two-pass EBU R128: real normalized to **`-23.0 ± 1.0 LUFS`** (`<= -1.5 dBTP`); synthetic twin pair-matched to **`±0.25 LU`**; TPDF dither | Same two-pass EBU R128 + pair-matching + TPDF dither |
-| **Container** | Minimal 44-byte RIFF `PCM_16` WAV (`fmt ` + `data` chunks ONLY, zero RIFF/ID3/BWF/iXML/JUNK chunks, epoch `0` mtime, CSPRNG filename `alg_v1_<split>_<10hex>.wav`) | Minimal 44-byte RIFF `PCM_16` WAV |
+| Parameter | Release v1.0-Core (Sanitizer v2, Zero-Override) | Companion `v1.0-Wideband` / Pilot v0.1 (Sanitizer v1) | Optional Native-Stereo Companion |
+| --- | --- | --- | --- |
+| **Ingest rule** | Raw native Tier-A FLACs ONLY (never `cache_44k1_stereo/`) | Raw native Tier-A FLACs ONLY | Strictly native true-stereo sources (`isd_binaural`, vetted 2ch field clips) + native stereo generators |
+| **Channels** | `1` ch (`0.5 * (L + R)` for stereo inputs) | `1` ch (`0.5 * (L + R)` for stereo inputs) | `2` ch native true stereo (rejects dual-mono `corr(L,R) > 0.995`) |
+| **Sample rate** | `32,000 Hz` (`scipy.signal.resample_poly`) | `32,000 Hz` (`scipy.signal.resample_poly`) | `44,100 Hz` |
+| **Duration** | `10.000 s` exact (`320,000 ± 0` samples); role-independent center interior crop; `20 ms` upstream boundary micro-fade mirror-stripped | `10.000 s` exact (`320,000 ± 0` samples); synth interior-cropped at `2.0 s` offset | `10.000 s` exact (`441,000 ± 0` samples) |
+| **Band-limiting** | Reflect-padded 6th-order Butterworth **`100 Hz` HPF** + 511-tap linear-phase Kaiser **`4.6 kHz` LPF** (eliminates sub-bass rumble, >7.5 kHz generator rolloffs, and 16 kHz Gate 2 Nyquist cliffs) | Zero-phase 4th-order Butterworth **`30 Hz` HPF** + steep linear-phase **`14.0 kHz` LPF** | **`30 Hz` HPF** + **`16.0 kHz` LPF** |
+| **Class-blind mastering** | Pure single-clip, role-independent (zero cross-twin leakage, content-derived per-item RNG): 36-anchor bounded smooth log-frequency macro-PSD EQ (`±20 dB` cumulative cap, `-50 dB` peak floor) toward pair-seeded `1/f` contour, broadcast lookahead smooth-gain crest limiter (`9.2–11.4 dB` with impulse RMS collapse guard), bounded log-dB + Wiener–Khinchin linear-envelope `<20 Hz` modulation/DR lock (`3.2–5.8 dB`, skipping stationary envelopes), post-dynamics `5.4 kHz` anti-spill LPF, scale-invariant pre-R128 RMS re-centering, outer `50 ms` RMS anchoring, passband pink + stationary dual stopband floors | Loudness-only (no spectral or dynamics standardization) | Loudness-only |
+| **Edge fades** | `20 ms` symmetric raised-cosine (Tukey) fade-in & fade-out | `30 ms` symmetric raised-cosine (Tukey) | `30 ms` symmetric raised-cosine (Tukey) |
+| **Loudness & Dither** | Exact EBU R128 `-23.0 ± 0.25 LUFS` (pair-shared `±0.14 LU` offset, `<= -2.5 dBTP`, matched twin `±0.20 LU`); DC removal; deterministic TPDF dither | Two-pass EBU R128 `-23.0 ± 1.0 LUFS` (`<= -1.5 dBTP`); matched twin `±0.25 LU`; TPDF dither | Same as Sanitizer v1 |
+| **Container** | Minimal 44-byte RIFF `PCM_16` WAV (`fmt ` + `data` chunks ONLY, zero RIFF/ID3/BWF/iXML/JUNK chunks, epoch `0` mtime, CSPRNG filename `alg_v1_<split>_<10hex>.wav`) | Minimal 44-byte RIFF `PCM_16` WAV | Minimal 44-byte RIFF `PCM_16` WAV |
 
 ### 4.2 Quarantined Diagnostic Companion Strata
 
-Three control families have ambiguous binary labels or break domain matching and are **strictly quarantined outside the 50/50 binary pool** (never scored inside primary `ALI` or `ASI`):
+Five control families have ambiguous binary labels, serve as codec/attention controls, or break domain matching and are **strictly quarantined outside the 50/50 binary pool** (never scored inside primary `ALI` or `ASI`; public `diagnostic/manifest.jsonl` carries blind IDs + stratum tags only while parent mappings stay in `sealed/key_diagnostic.jsonl`):
 
-- **`sa3_same_roundtrip`**: Real field recordings passed through Stable Audio 3's SAME neural autoencoder (encode $\to$ decode) to measure pure neural-codec sensitivity vs. semantic/ecological judgment.
+- **`sa3_same_roundtrip`**: Sample-aligned real `eval_public` recordings passed through Stable Audio 3's SAME neural autoencoder (encode $\to$ decode) under identical v2 mastering to isolate pure SAME codec sensitivity ($\Delta_{\text{codec}}$, $\Delta_{\text{residual}}$).
+- **`dac_48k_roundtrip`**: Sample-aligned real `eval_public` recordings passed through MOSS SoundEffect v2.0's 48 kHz DAC-128d VAE (encode $\to$ decode) under identical v2 mastering, reported separately from SAME in `score_codec_subtraction()["by_codec"]`.
 - **`impossible_ecology`**: Deliberately impossible ecological prompts (no physical real counterpart; would create a 100% topic shortcut if placed inside the binary split).
-- **`procedural` (`synth_baseline`, `spectral_fm`)**: Procedural controls reserved for Track 2 human attention checks and Track 1 pipeline sanity floors.
+- **`procedural_anchor` (`acoulogy_microsound_synth_v1` / `synth_baseline`, `spectral_fm`)**: Procedural controls reserved for Track 2 synthetic attention checks (`attention_expected_class: "synthetic"`) and Track 1 pipeline sanity floors.
+- **`attention_real`**: High-consensus public real field recordings reserved for Track 2 human real attention checks (`attention_expected_class: "real"`).
 
 ### 4.3 Mandatory Pre-Release Shortcut Audit (`workers/analysis/shortcut_audit.py`)
 
-No split may be published without passing all three automated release gates:
+No split may be published as `release_tier: "release"` without passing all three automated release gates (with zero blockers, $\ge 19$ exchangeability-preserving matched-pair permutations, and completed 16 kHz ablation; any surviving `WARN`s are transparently disclosed as `qualified_with_warnings: true`):
 
-1. **Gate 0 — Container & Packaging Forensics (Hard Fail on Any Defect)**: 100% 44-byte RIFF `PCM_16` WAV containing strictly `fmt ` + `data` chunks; zero extra metadata chunks; identical SR, bit depth, channel count, and exact sample count (`std(n_samples) == 0`); opaque CSPRNG filenames; zero correlation between file size/hash/ordering and class.
-2. **Gate 1 — Non-Semantic DSP "Clever Hans" Probes** (5-fold Stratified `GroupKFold` grouped by recording session `family_id`, using standardized L2 Logistic Regression and shallow Random Forest `max_depth=4`, run **both Pooled and Per-Generator** so opposite-sign generator biases cannot cancel):
-   - **Gate 1a (Engineering-only, ~32 non-semantic features: rolloffs, band energy ratios, HF slope/flatness, LUFS/LRA/peak/crest/DC/zero/clipping, leading/trailing silence, stereo correlation/phase, 5th-percentile floor, hum ratio, envelope autocorrelation)**:
-     - **PASS**: Balanced Accuracy **$\le 55\%$** and AUROC **$\le 0.58$** (permutation $p > 0.05$) both pooled AND on every Real-vs-Generator pair.
-     - **HARD BLOCKER**: Balanced Accuracy **$> 60\%$** or AUROC **$> 0.60$** on any pair.
-   - **Gate 1b (Gate 1a + MFCC 1–13 mean/std)**: Warning if AUROC **$> 0.65$**; Hard Blocker if **$> 0.72$** when engineering/cutoff/floor features rank in top-5 importance.
-3. **Gate 2 — Embedding Deduplication & Bandwidth Verification**: CLAP/Perch pairwise cosine similarity across Real $\leftrightarrow$ Synthetic pairs and across train/dev/eval/hidden splits **$< 0.92$** (zero same-session `family_id` leakage across splits), plus a 16 kHz mono degradation probe verifying residual separation does not hide solely above 8 kHz.
+1. **Gate 0 — Container & Packaging Forensics (Hard Fail on Any Defect)**: Audits **every** packaged container (all primary binary splits plus quarantined diagnostics = `460` WAVs in `v1.0-Core`): 100% 44-byte RIFF `PCM_16` WAV containing strictly `fmt ` + `data` chunks; zero extra metadata chunks; identical SR, bit depth, channel count, and exact sample count (`std(n_samples) == 0`); opaque CSPRNG filenames; zero correlation between file size/hash/ordering and class.
+2. **Gate 1 — Non-Semantic DSP "Clever Hans" Probes** (5-fold Stratified `GroupKFold` grouped strictly by recording session `family_id`, requiring all 5 valid folds for release qualification, using standardized L2 Logistic Regression and shallow Random Forest `max_depth=4`, run **both Pooled and Per-Generator** on unrounded scores so opposite-sign generator biases cannot cancel):
+   - **Gate 1a (Engineering-only, ~33 non-semantic features: rolloffs, band energy ratios, HF slope/flatness, LUFS/LRA/peak/crest/DC/zero/clipping, leading/trailing silence, stereo correlation/phase, 5th-percentile floor, high-resolution 50/60 Hz hum ratios, envelope autocorrelation, ZCR)**:
+     - **PASS**: Unrounded Balanced Accuracy **$\le 55\%$** and AUROC **$\le 0.58$**, with exchangeability-preserving matched-pair permutation $p > 0.05$ (`n_permutations >= 19` required for release qualification; `100` in v1.0).
+     - **WARN**: Unrounded BA in `(55%, 60%]`, AUROC in `(0.58, 0.60]`, or permutation $p \le 0.05$ while `<= 0.60`. Disclosed explicitly via `qualified_with_warnings`.
+     - **HARD BLOCKER**: Unrounded Balanced Accuracy **$> 60\%$** or AUROC **$> 0.60$** on pooled or any Real-vs-Generator slice.
+   - **Gate 1b (Gate 1a + MFCC 1–13 mean/std)**: Warning if AUROC **$> 0.65$**; Hard Blocker if **$> 0.72$** when any finite `> 0.72` estimator ranks a positive-importance engineering feature in top-5 (`engineering_in_top5_evaluated` distinguishes slices evaluated above `0.72` from slices below `0.72`).
+3. **Gate 2 — Embedding Deduplication, Lag-Aware Overlap & Bandwidth Verification**: Empirically calibrated pairwise cosine similarity across Real $\leftrightarrow$ Synthetic pairs and across splits **$< 0.60$** (`GATE2_CALIBRATED_THRESHOLD = 0.60` on `temporal_delta_mfcc_mel_contrast_v1`, calibrated on `7,563` Acoulogy Foundry distinct-family pairs [p99 `0.2994`, max `0.3752`], `63` same-family pairs [max `0.5500`], and `20` true-positive transformations [min `0.7068–0.9235`]), **plus** lag-aware overlap detection (`GATE2_LAG_OVERLAP_THRESHOLD = 0.88` on double-centered 50 ms multi-band passband log-energy over `±3.0 s` lags, invariant to static EQ and broadband envelope shaping, catching `150 ms` shifted and `8 s` overlapping v2 copies at `0.971–0.996`), zero cross-split `family_id` or SHA-256 leakage, and mandatory 16 kHz mono degradation Gate 1 probe (`release_qualified = True`).
 
 ---
 
@@ -272,14 +276,24 @@ Real clips are curated strictly from Acoulogy Foundry's whole-session holdout (`
 
 ### Split Architecture & Synthetic Tiers
 
-| Split | Pilot v0.1 (Calibration) | Full v1.0 (Publishable) | Visibility & Ground Truth |
+| Split | Pilot v0.1 (Calibration) | Certified Release v1.0 | Visibility & Ground Truth |
 | --- | --- | --- | --- |
-| `dev` | 20 (10R / 10S) | **100** (50R / 50S) | Public open (blind WAV + Reference Scene Cards + worked grading scripts) |
-| `eval_public` | 100 (50R / 50S) | **300** (150R / 150S) | Public blind audio + **Sealed Answer Key**; 300-clip Coupled Human Core ($\mathcal{D}_{\text{coupled}}$) |
-| `test_hidden` | — | **200** (100R / 100S) | Private holdout (`unseen_private_owned` real + unseen generators; evaluated on submission) |
-| Quarantined Diagnostic | +20 controls | **+60** controls | Separate diagnostic strata (`sa3_same_roundtrip`, `impossible_ecology`, procedural) |
+| `dev` | 20 (10R / 10S) | **80** (40R / 40S) | Public open (blind WAV + Reference Scene Cards + worked grading scripts) |
+| `eval_public` | 100 (50R / 50S) | **240** (120R / 120S) | Public blind audio + **Sealed Answer Key** |
+| `test_hidden` | — | **80** (40R / 40S) | Private holdout (`100%` `unseen_private_owned` `eme_owned_archive`, `raw_audio_redistributed: false`) |
+| Quarantined Diagnostic | +18 controls | **+60** controls | Separate diagnostic strata (`20` `procedural_anchor`, `10` sample-aligned `sa3_same_roundtrip`, `10` sample-aligned `dac_48k_roundtrip`, `10` `impossible_ecology`, `10` `attention_real`) |
 
-Matched synthetic prompts are compiled from Foundry's dual captions + DSP summaries (never evaluated LLMs), scrubbed of species binomials, archive/Freesound IDs, GPS/place names, and origin words, across three synthetic difficulty tiers: **Tier 1 Naive / Short (*Generic Naturalism*, 20%)**, **Tier 2 Matched Ecological (*False Field Recording*, 55%, $\le 440$ chars)**, and **Tier 3 Real-Bed Hybrid / Inpainting (*Spliced Ecology*, 25%)**, distributed across closed-API (`el_sfx` at `pcm_44100`, `stable_audio_3_stability_api` async WAV) and open-weights local (`stable_audio_3_local`, `tangoflux_local`, `moss_sfx_local`) generators.
+Matched synthetic prompts are compiled from Foundry's dual captions + DSP summaries (never evaluated LLMs), scrubbed of species binomials, archive/Freesound IDs, GPS/place names, and origin words, across three synthetic difficulty tiers: **Tier 1 Naive / Short (*Generic Naturalism*, 20% / 40 pairs)**, **Tier 2 Matched Ecological (*False Field Recording*, 50% / 100 pairs, $\le 440$ chars)**, and **Tier 3 Real-Bed Hybrid (*Spliced Ecology*, 30% / 60 pairs: 30 SA3 A2A partial regeneration + 30 Apache-2.0 RIR acoustic composites)**, distributed evenly across four local open-weights generative paradigms (`50` pairs each): `stable_audio_3_medium` (continuous-latent DiT + SAME), `stable_audio_3_small_sfx` (compact DiT + SAME), `tangoflux_local` (rectified flow matching + VAE), and `moss_sfx_v2_local` (Wan-Audio DiT `MOSS SoundEffect v2.0`). Every synthetic candidate runs through deterministic best-of-$K$ **Gate 0.5 acoustic admission screening**, with transparent first-attempt (`33.5%`, `67/200`) and best-of-$K$ (`49.5%`, `99/200`) yields published directly in `manifest.json`.
+
+### 5.0 Certified Release v1.0-Core Shortcut Audit (`allow_audit_fail_override = false`, `100` permutations)
+
+Release `v1.0.0` (`v1.0-Core`, `400` primary clips across `71` strictly disjoint recording families + `60` quarantined diagnostics = `460` WAVs) is **qualified with warnings and zero blockers** (`release_tier = "release"`, `release_qualified = true`, `qualified_with_warnings = true`, `allow_audit_fail_override = false`) across `100` matched-pair exchangeability permutations:
+
+- **Gate 0**: `PASS` (`0` defects across all `460` minimal 44-byte `PCM_16` WAVs, `391/391` public `SHA256SUMS` verified, zero ground-truth or diagnostic-parent leakage).
+- **Gate 1a (32 kHz)**: Pooled **`PASS`** (`AUROC 0.5011`, `LR 0.4978`, `RF 0.5011`, `BA 51.75%`, $p_{\text{AUROC}} = 0.4455$, $p_{\text{BA}} = 0.3168$); `tangoflux_local` `PASS` (`0.5257`, `BA 55.00%`, $p = 0.4455$); `stable_audio_3_small_sfx` `WARN` (`0.5482`, `BA 57.00%`, $p = 0.4851$); `moss_sfx_v2_local` `WARN` (`0.5815`, `BA 52.00%`, $p = 0.2178$); `stable_audio_3_medium` `WARN` (`0.5942`, `BA 55.25%`, $p = 0.0099$).
+- **Gate 1b (32 kHz)**: Pooled `PASS` (`0.6353`, `eng_top5_evaluated = False`); `moss_sfx_v2_local` `PASS` (`0.5503`); `stable_audio_3_small_sfx` `PASS` (`0.6174`); `stable_audio_3_medium` `WARN` (`0.8419`, `eng_top5 = False`, `evaluated = True`); `tangoflux_local` `WARN` (`0.7902`, `eng_top5 = False`, `evaluated = True`).
+- **Gate 2**: `PASS` (`release_qualified = true`; cosine `max_cross_class_sim = 0.2232`, `max_cross_split_sim = 0.2236` vs threshold `0.60`; lag-aware overlap `max_cross_class_lag_sim = 0.8478`, `max_cross_split_lag_sim = 0.4173` vs threshold `0.88`; `0` cross-split SHA-256 or family overlaps). `16 kHz` mono ablation: Pooled **`PASS`** (`AUROC 0.5281`, `BA 52.00%`, $p = 0.2277$; `1b = 0.6474 PASS`), with **all five `16 kHz` slices** satisfying permutation $p > 0.10$ (`moss_sfx_v2_local` `0.5676 PASS`, $p = 0.1386$; `stable_audio_3_medium` `0.5557 PASS`, $p = 0.1386$; `stable_audio_3_small_sfx` `0.5519 PASS`, $p = 0.2871$; `tangoflux_local` `0.5811 WARN`, $p = 0.1089$, all `> 0.72` Gate 1b slices `eng_top5 = False`).
+- **Companion `v1.0-Wideband`**: Uses Sanitizer v1 (`30 Hz – 14.0 kHz`, loudness-only) on identical paired sources for wideband sensitivity ablations ($\Delta_{\text{wideband}}$) outside the certified `v1.0-Core` release.
 
 ---
 

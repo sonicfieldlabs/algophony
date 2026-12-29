@@ -6,12 +6,17 @@ across configured providers with append-only JSONL resume checkpointing.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
+import statistics
 import time
 from typing import Any
 
+from workers.analysis.sanitize import decode_audio_float64, resample_audio, select_interior_crop
+from workers.analysis.shortcut_audit import check_gate0_5_pair_admission
+from workers.curation.rir_hybrid import build_rir_acoustic_hybrid, list_apache2_rirs
 from workers.pipeline import get_adapter
 from workers.provider_registry import (
     PROVIDER_REGISTRY,
@@ -78,6 +83,47 @@ SA3_VARIANT_CONFIG: dict[str, tuple[str, str]] = {
 }
 
 
+def _build_admission_summary(records: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not records:
+        return None
+    if not any("gate0_5_passed" in r for r in records):
+        return None
+    by_gen: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_split: Counter[str] = Counter()
+    for rec in records:
+        by_gen[str(rec.get("generator_id") or "unknown")].append(rec)
+        by_split[str(rec.get("split") or "eval_public")] += 1
+    gen_summary: dict[str, Any] = {}
+    for gid, rows in sorted(by_gen.items()):
+        n = len(rows)
+        passed_any = sum(1 for r in rows if r.get("gate0_5_passed"))
+        passed_first = sum(1 for r in rows if r.get("gate0_5_passed") and int(r.get("gate0_5_attempts", 1)) == 1)
+        dists = [float(r["gate0_5_distance"]) for r in rows if r.get("gate0_5_distance") is not None]
+        atts = [int(r.get("gate0_5_attempts", 1)) for r in rows]
+        gen_summary[gid] = {
+            "total_pairs": n,
+            "gate0_5_first_attempt_passed": passed_first,
+            "gate0_5_any_attempt_passed": passed_any,
+            "first_attempt_yield": round(passed_first / n, 4),
+            "admission_yield": round(passed_any / n, 4),
+            "mean_attempts": round(sum(atts) / n, 3),
+            "median_acoustic_distance": round(statistics.median(dists), 4) if dists else 0.0,
+        }
+    total = len(records)
+    total_any = sum(1 for r in records if r.get("gate0_5_passed"))
+    total_first = sum(1 for r in records if r.get("gate0_5_passed") and int(r.get("gate0_5_attempts", 1)) == 1)
+    return {
+        "policy": "best_of_k_gate0_5_selection_with_full_dataset_orthogonality",
+        "total_pairs": total,
+        "by_split_pairs": dict(sorted(by_split.items())),
+        "gate0_5_first_attempt_passed": total_first,
+        "gate0_5_any_attempt_passed": total_any,
+        "overall_first_attempt_yield": round(total_first / total, 4),
+        "overall_admission_yield": round(total_any / total, 4),
+        "by_generator": gen_summary,
+    }
+
+
 def run_pair_generation(
     pair_specs: list[dict[str, Any]],
     *,
@@ -88,13 +134,19 @@ def run_pair_generation(
     provider_override: str | None = None,
     allowed_providers: set[str] | None = None,
     delay_seconds: float = 0.0,
+    gate0_5_max_attempts: int = 1,
+    rir_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Execute or dry-run matched-pair synthetic audio generation with resume checkpointing."""
+    """Execute or dry-run matched-pair synthetic audio generation with resume checkpointing,
+    optional best-of-K Gate 0.5 acoustic admission, Tier-3 RIR hybrid composition, and DAC/SAME modes."""
+    if gate0_5_max_attempts < 1:
+        raise ValueError("gate0_5_max_attempts must be >= 1.")
     out_dir = Path(output_dir)
     audio_dir = out_dir / "raw_synthetic"
     audio_dir.mkdir(parents=True, exist_ok=True)
     ckpt = Path(checkpoint_path) if checkpoint_path else (out_dir / "pair_generations.jsonl")
     ckpt.parent.mkdir(parents=True, exist_ok=True)
+    available_rirs = list_apache2_rirs(rir_dir) if rir_dir is not None else []
 
     completed = _load_completed(ckpt)
     manifest = []
@@ -184,20 +236,90 @@ def run_pair_generation(
                 gen_params["init_audio_path"] = spec.get("real_audio_path")
                 if gen_mode == "inpaint_hybrid":
                     gen_params["inpaint_ranges"] = [(1.5, min(duration_s - 1.5, 8.5))]
+            elif gen_mode == "dac_48k_roundtrip" and adapter_provider_id == "moss_sfx_v2_local":
+                gen_params["mode"] = "dac_48k_roundtrip"
+                gen_params["init_audio_path"] = spec.get("real_audio_path")
+                if spec.get("parent_crop_start_s") is not None:
+                    gen_params["crop_start_s"] = spec["parent_crop_start_s"]
+                    gen_params["crop_end_s"] = spec["parent_crop_end_s"]
 
+            base_seed = spec.get("seed")
             t0 = time.monotonic()
-            meta = adapter.generate(prompt_record, gen_params)
+            best_meta: dict[str, Any] | None = None
+            best_path: Path | None = None
+            best_ext = "wav"
+            best_dist = float("inf")
+            best_passed = False
+            attempts_used = 0
+
+            real_crop_arr = None
+            if gate0_5_max_attempts > 1 and spec.get("real_audio_path") and Path(spec["real_audio_path"]).is_file():
+                r_raw, r_sr = decode_audio_float64(spec["real_audio_path"])
+                if r_sr != 32000:
+                    r_raw = resample_audio(r_raw, r_sr, 32000)
+                real_crop_arr, _ = select_interior_crop(r_raw, 32000, 320000, source_role="real")
+
+            for attempt in range(gate0_5_max_attempts):
+                attempts_used = attempt + 1
+                att_params = dict(gen_params)
+                if base_seed is not None:
+                    att_params["seed"] = int(base_seed) + attempt * 9973
+                if attempt > 0:
+                    att_params["variant"] = f"A_try{attempt}"
+                cand_meta = adapter.generate(prompt_record, att_params)
+                audio_id = cand_meta["audio_id"]
+                ext = cand_meta.get("file_format", "wav")
+                cand_path = (audio_dir / f"{audio_id}.{ext}").resolve()
+
+                if gen_mode == "rir_hybrid" and spec.get("real_audio_path") and Path(spec["real_audio_path"]).is_file():
+                    rir_choice = available_rirs[(int(base_seed or 0) + attempt) % len(available_rirs)] if available_rirs else None
+                    hyb_path = (audio_dir / f"{audio_id}_rir_hybrid.wav").resolve()
+                    hyb_info = build_rir_acoustic_hybrid(
+                        spec["real_audio_path"],
+                        cand_path,
+                        hyb_path,
+                        rir_path=rir_choice,
+                        duration_s=duration_s,
+                        seed=int(att_params.get("seed") or 42),
+                    )
+                    cand_path = hyb_path
+                    ext = "wav"
+                    cand_meta = {
+                        **cand_meta,
+                        "sha256": hyb_info["sha256"],
+                        "duration": hyb_info["duration_s"],
+                        "file_format": "wav",
+                        "parameters": {**(cand_meta.get("parameters") or {}), "rir_name": hyb_info["rir_name"]},
+                    }
+
+                if real_crop_arr is not None:
+                    s_raw, s_sr = decode_audio_float64(cand_path)
+                    if s_sr != 32000:
+                        s_raw = resample_audio(s_raw, s_sr, 32000)
+                    s_crop, _ = select_interior_crop(s_raw, 32000, 320000, source_role="real")
+                    g05 = check_gate0_5_pair_admission(real_crop_arr, s_crop, 32000)
+                    dist = float(g05.get("acoustic_distance", float("inf")))
+                    passed_g05 = bool(g05.get("passed"))
+                    if best_meta is None or (passed_g05 and not best_passed) or (passed_g05 == best_passed and dist < best_dist):
+                        best_meta, best_path, best_ext, best_dist, best_passed = cand_meta, cand_path, ext, dist, passed_g05
+                    if passed_g05:
+                        break
+                else:
+                    best_meta, best_path, best_ext = cand_meta, cand_path, ext
+                    break
+
+            assert best_meta is not None and best_path is not None
+            meta = best_meta
+            raw_path = best_path
+            ext = best_ext
             elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
-            audio_id = meta["audio_id"]
-            ext = meta.get("file_format", "wav")
-            raw_path = (audio_dir / f"{audio_id}.{ext}").resolve()
 
             record = {
                 "status": "ok",
                 "matched_pair_id": pair_id,
                 "split": spec.get("split", "eval_public"),
                 "source_class": "synthetic",
-                "auxiliary_origin": "hybrid_composite" if gen_mode == "inpaint_hybrid" else "fully_synthetic",
+                "auxiliary_origin": "hybrid_composite" if gen_mode in ("inpaint_hybrid", "rir_hybrid") else "fully_synthetic",
                 "family_id": spec.get("family_id"),
                 "source_dataset": spec.get("source_dataset"),
                 "contamination_stratum": "synthetic_generated",
@@ -218,6 +340,10 @@ def run_pair_generation(
                 "reference_scene_card": spec.get("reference_scene_card"),
                 "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
+            if gate0_5_max_attempts > 1:
+                record["gate0_5_passed"] = best_passed
+                record["gate0_5_attempts"] = attempts_used
+                record["gate0_5_distance"] = round(best_dist, 4) if best_dist < float("inf") else None
             _validate_generation(record, plan_entry, spec)
             with open(ckpt, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -246,6 +372,7 @@ def run_pair_generation(
         "skipped_resume_count": skipped_resume,
         "failed_count": len(failures),
         "checkpoint_path": str(ckpt),
+        "admission_summary": _build_admission_summary(manifest),
         "planned": planned,
         "generated": generated,
         "completed": manifest,

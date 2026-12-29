@@ -18,6 +18,7 @@ const DEFAULT_CHAIN = [
   "stable_audio_open_local",
   "audiogen_local",
   "moss_sfx_mlx",
+  "moss_sfx_v2_local",
   "moss_sfx_local",
 ];
 

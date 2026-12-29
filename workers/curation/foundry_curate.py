@@ -20,13 +20,20 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import json
+import os
 from pathlib import Path
 import random
 import re
 from typing import Any
 
 
-DEFAULT_FOUNDRY_ROOT = Path("/Volumes/m/sfmodels-data/acoulogy-foundry")
+def get_default_foundry_root() -> Path | None:
+    """Resolve Acoulogy Foundry root from ALGOPHONY_FOUNDRY_ROOT (no machine-specific default)."""
+    raw = os.getenv("ALGOPHONY_FOUNDRY_ROOT", "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+DEFAULT_FOUNDRY_ROOT: Path | None = get_default_foundry_root()
 
 ALLOWED_PUBLIC_DATASETS = {
     "colombia_nes",
@@ -78,6 +85,7 @@ SYNTHETIC_TAG_RE = re.compile(
 
 PRESET_SPECS: dict[str, dict[str, int]] = {
     "pilot_v0.1": {"dev": 10, "eval_public": 50, "test_hidden": 0},
+    "v1.0_core": {"dev": 40, "eval_public": 120, "test_hidden": 40},
     "v1.0": {"dev": 50, "eval_public": 150, "test_hidden": 100},
 }
 
@@ -472,21 +480,145 @@ def _sample_stratified_families(
     return selected[:target_n]
 
 
+def load_microsound_anchors(
+    foundry_root: Path,
+    *,
+    n_clips: int = 10,
+    seed: int = 42,
+    min_duration_s: float = 10.0,
+    min_sample_rate_hz: int = 32000,
+    verify_files_exist: bool = True,
+) -> list[dict[str, Any]]:
+    """Sample CC0-1.0 non-neural procedural microsound anchors strictly from reserved_test."""
+    ledger_path = foundry_root / "ledgers" / "stage1_s0_public_tier_a.ledger.json"
+    if not ledger_path.exists() or n_clips <= 0:
+        return []
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    manifest_map = _load_manifest_map(foundry_root, "acoulogy_microsound_synth_v1")
+    pool: list[dict[str, Any]] = []
+    for entry in ledger.get("entries") or []:
+        if entry.get("split") != "reserved_test":
+            continue
+        if entry.get("source_dataset") != "acoulogy_microsound_synth_v1":
+            continue
+        if entry.get("raw_audio_redistributed") is not True or entry.get("redistribution_allowed", True) is not True:
+            continue
+        eid = str(entry.get("entry_id") or "")
+        meta = manifest_map.get(eid, {})
+        if (
+            meta.get("redistribution_allowed", True) is not True
+            or meta.get("raw_audio_redistributed", True) is not True
+            or any(
+                record.get(flag)
+                for record in (entry, meta)
+                for flag in ("private", "is_private", "private_owned")
+            )
+        ):
+            continue
+        license_spdx = str(entry.get("license_spdx") or meta.get("license_spdx") or "").strip()
+        if not license_spdx or license_spdx.upper() == "UNKNOWN" or "private" in license_spdx.lower():
+            continue
+        dur = float(entry.get("duration_sec") or 0.0)
+        sr = int(round(float(entry.get("sample_rate_hz") or 0.0)))
+        if dur < min_duration_s or sr < min_sample_rate_hz:
+            continue
+        audio_path = _resolve_raw_audio_path(foundry_root, entry, is_private_owned=False)
+        if verify_files_exist and audio_path is None:
+            continue
+        pool.append(
+            {
+                "entry_id": eid,
+                "source_dataset": "acoulogy_microsound_synth_v1",
+                "family_id": str(entry.get("family_id") or f"microsound:{eid}"),
+                "license_spdx": license_spdx,
+                "attribution": str(entry.get("attribution") or meta.get("attribution") or "Acoulogy Foundry microsound procedural synth"),
+                "redistribution_allowed": True,
+                "raw_audio_redistributed": True,
+                "duration_sec": dur,
+                "sample_rate_hz": sr,
+                "audio_path": str(audio_path) if audio_path else str(foundry_root / str(entry.get("relative_path", ""))),
+            }
+        )
+    rng = random.Random(seed)
+    by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in pool:
+        by_fam[item["family_id"]].append(item)
+    fams = sorted(by_fam.keys())
+    rng.shuffle(fams)
+    selected: list[dict[str, Any]] = []
+    for fam in fams:
+        if len(selected) >= n_clips:
+            break
+        choices = sorted(by_fam[fam], key=lambda x: x["entry_id"])
+        selected.append(rng.choice(choices))
+    return selected
+
+
+def _screen_candidates_gate0_5(
+    candidates: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], Counter]:
+    """Filter real candidates through Gate 0.5 acoustic hygiene (reject wind-rumble or dead silence)."""
+    from workers.analysis.sanitize import decode_audio_float64, resample_audio, select_interior_crop
+    from workers.analysis.shortcut_audit import check_gate0_5_real_admission
+
+    passed: list[dict[str, Any]] = []
+    rejected = Counter()
+    for cand in candidates:
+        path = Path(cand["audio_path"])
+        if not path.is_file():
+            rejected["missing_file"] += 1
+            continue
+        try:
+            audio, sr = decode_audio_float64(path)
+            if sr != 32000:
+                audio = resample_audio(audio, sr, 32000)
+                sr = 32000
+            cropped, _ = select_interior_crop(audio, sr, 320000, source_role="real")
+            res = check_gate0_5_real_admission(cropped, sr)
+        except Exception as exc:
+            rejected[f"decode_error:{type(exc).__name__}"] += 1
+            continue
+        if not res["passed"]:
+            for reason in res["reasons"]:
+                rejected[f"gate0_5:{reason.split('=')[0]}"] += 1
+            continue
+        f = res["features"]
+        enriched = dict(cand)
+        enriched["acoustic_profile"] = {
+            "rolloff_95_hz": round(float(f["rolloff_95_hz"]), 1),
+            "rolloff_85_hz": round(float(f["rolloff_85_hz"]), 1),
+            "band_50_200hz": round(float(f["band_50_200hz"]), 4),
+            "band_200_2000hz": round(float(f["band_200_2000hz"]), 4),
+            "band_2000_8000hz": round(float(f["band_2000_8000hz"]), 4),
+            "dr_p95_p10_db": round(float(f["dr_p95_p10_db"]), 3),
+            "noise_floor_p05_dbfs": round(float(f["noise_floor_p05_dbfs"]), 3),
+            "env_autocorr_lag1": round(float(f["env_autocorr_lag1"]), 4),
+            "silence_fraction_neg60db": round(float(f["silence_fraction_neg60db"]), 4),
+        }
+        passed.append(enriched)
+    return passed, rejected
+
+
 def curate_from_foundry(
     *,
-    foundry_root: str | Path = DEFAULT_FOUNDRY_ROOT,
+    foundry_root: str | Path | None = None,
     preset: str = "pilot_v0.1",
     include_private_owned: bool | None = None,
+    allow_public_hidden_fallback: bool = False,
     seed: int = 42,
     require_stereo: bool = False,
     out_dir: str | Path | None = None,
     verify_files_exist: bool = True,
+    screen_real_audio: bool = False,
 ) -> dict[str, Any]:
     """Curate stratified, family-isolated real field-recording splits from Acoulogy Foundry."""
     if preset not in PRESET_SPECS:
         raise ValueError(f"Unknown curation preset: {preset!r}. Expected one of {sorted(PRESET_SPECS)}")
 
-    root = Path(foundry_root)
+    resolved_root = Path(foundry_root).expanduser() if foundry_root is not None else get_default_foundry_root()
+    if resolved_root is None:
+        raise ValueError("foundry_root is required (pass foundry_root or set ALGOPHONY_FOUNDRY_ROOT).")
+    root = resolved_root
     spec = PRESET_SPECS[preset]
     n_dev = spec["dev"]
     n_eval = spec["eval_public"]
@@ -511,6 +643,13 @@ def curate_from_foundry(
         if use_private
         else ([], Counter())
     )
+
+    gate0_5_rejected_public: Counter = Counter()
+    gate0_5_rejected_private: Counter = Counter()
+    if screen_real_audio:
+        public_pool, gate0_5_rejected_public = _screen_candidates_gate0_5(public_pool)
+        if private_pool:
+            private_pool, gate0_5_rejected_private = _screen_candidates_gate0_5(private_pool)
 
     rng = random.Random(seed)
     used_families: set[str] = set()
@@ -566,7 +705,8 @@ def curate_from_foundry(
 
     hidden_items: list[dict[str, Any]] = []
     if n_hidden > 0:
-        # test_hidden uses eme_owned_archive first (NEVER freesound_public!)
+        # test_hidden requires private eme_owned_archive recordings (NEVER freesound_public;
+        # NEVER silently substitute public recordings unless explicitly opted in).
         if private_pool:
             hidden_items = _sample_stratified_families(
                 private_pool,
@@ -578,6 +718,12 @@ def curate_from_foundry(
             )
         deficit = n_hidden - len(hidden_items)
         if deficit > 0:
+            if not allow_public_hidden_fallback:
+                raise ValueError(
+                    f"Insufficient private eme_owned_archive recordings for test_hidden: "
+                    f"got {len(hidden_items)}, required {n_hidden}. Pass allow_public_hidden_fallback=True "
+                    "only for non-release dev dry runs."
+                )
             non_fs_public = [x for x in public_pool if x["contamination_stratum"] != "freesound_public"]
             hidden_items.extend(
                 _sample_stratified_families(
@@ -630,6 +776,9 @@ def curate_from_foundry(
         "private_candidates_available": len(private_pool),
         "rejected_public_counts": dict(public_rejected),
         "rejected_private_counts": dict(private_rejected),
+        "gate0_5_real_screened": bool(screen_real_audio),
+        "gate0_5_rejected_public": dict(gate0_5_rejected_public),
+        "gate0_5_rejected_private": dict(gate0_5_rejected_private),
     }
 
     if out_dir is not None:
