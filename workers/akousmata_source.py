@@ -716,14 +716,19 @@ def _sanitize_full_withheld_media(
         if dst.suffix == ".auditum":
             if dst.is_dir():
                 raise IsADirectoryError(f"Output path is a directory: {dst}")
+            if dst.exists():
+                raise FileExistsError(f"Destination bundle already exists: {dst}")
             if not changed:
-                if dst.exists():
-                    raise FileExistsError(f"Destination bundle already exists: {dst}")
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with dst.open("xb") as fp:
                     fp.write(raw_bytes)
                 return dst
-            return auditum.pack(work_dir, dst, overwrite=False)
+            try:
+                return auditum.pack(work_dir, dst, overwrite=False)
+            except auditum.AuditumError as exc:
+                if getattr(exc, "code", None) == "AUDITUM_E_TARGET_EXISTS":
+                    raise FileExistsError(f"Destination bundle already exists: {dst}") from exc
+                raise
 
         if dst.exists():
             raise FileExistsError(f"Destination bundle already exists: {dst}")
@@ -949,6 +954,11 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except Exception as exc:
+        if type(exc).__name__ == "AuditumError":
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == "__main__":
