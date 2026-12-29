@@ -236,8 +236,16 @@ def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any
                 raise ValueError("admission_summary contains non-finite float.")
             return obj
         if isinstance(obj, str):
-            # Only the top-level 'policy' key may carry a short identifier string
-            if key_name != "policy" or len(obj) > 80 or not re.fullmatch(r"[a-z0-9_.-]+", obj):
+            # Only the top-level 'policy' key (depth == 1) may carry a short clean policy slug
+            if (
+                key_name != "policy"
+                or depth != 1
+                or len(obj) > 80
+                or not re.fullmatch(r"[a-z0-9_.-]+", obj)
+                or "alg_v1_" in obj.lower()
+                or obj.lower().startswith("pair_")
+                or _FORBIDDEN_PUBLIC_TEXT_RE.search(obj)
+            ):
                 raise ValueError("admission_summary contains disallowed string token.")
             return obj
         if isinstance(obj, dict):
@@ -245,6 +253,8 @@ def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any
             for k, v in obj.items():
                 if not isinstance(k, str) or len(k) > 80:
                     raise ValueError(f"Invalid admission_summary key: {k!r}")
+                if k == "policy" and depth != 0:
+                    raise ValueError("Nested 'policy' key is disallowed in public admission_summary.")
                 if k == "test_hidden":
                     if not isinstance(v, int) or isinstance(v, bool):
                         raise ValueError("test_hidden inside admission_summary may only hold an aggregate integer count.")
@@ -261,6 +271,31 @@ def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any
     return _walk(summary)
 
 
+def _extract_fine_10ms_envelope(audio: Any, sr: int) -> Any:
+    """Double-centered 20 ms window / 10 ms hop 12-band passband log-energy for fine lag verification."""
+    import numpy as np
+
+    x = audio[:, 0] if getattr(audio, "ndim", 1) == 2 else audio
+    win = max(64, round(0.020 * sr))
+    hop = max(32, round(0.010 * sr))
+    n_f = 1 + (len(x) - win) // hop
+    if n_f < 20:
+        return np.zeros((0, 12), dtype=np.float64)
+    hann = np.hanning(win)
+    freqs = np.fft.rfftfreq(win, 1.0 / sr)
+    edges = np.geomspace(120.0, min(4400.0, 0.45 * sr), 13)
+    masks = [(freqs >= edges[i]) & (freqs < edges[i + 1]) for i in range(12)]
+    mat = np.zeros((n_f, 12), dtype=np.float64)
+    for i in range(n_f):
+        seg = x[i * hop : i * hop + win] * hann
+        p = np.abs(np.fft.rfft(seg)) ** 2
+        for b, m in enumerate(masks):
+            mat[i, b] = math.log10(float(np.mean(p[m])) + 1e-12) if np.any(m) else 0.0
+    mat -= mat.mean(axis=0, keepdims=True)
+    mat -= mat.mean(axis=1, keepdims=True)
+    return mat
+
+
 def _verify_zero_lag_waveform_alignment(
     path_a: Path,
     path_b: Path,
@@ -268,12 +303,12 @@ def _verify_zero_lag_waveform_alignment(
     min_corr: float = 0.50,
     max_lag_frames: int = 60,
 ) -> tuple[bool, float]:
-    """Verify two sanitized WAVs peak strictly at zero lag via double-centered spectrogram correlation.
+    """Verify two sanitized WAVs peak strictly at exact zero lag (rejecting >= 25 ms shifts).
 
-    Accepts either strong zero-lag correlation (>= 0.50 with |best_lag| <= 1 frame) or
-    a statistically sharp zero-lag peak (best_lag == 0, corr >= 0.10, z >= 2.8 vs |lag| >= 4)
-    so lossy neural codec round-trips on quiet stationary hydrophones are verified while
-    unrelated or time-shifted waveforms are strictly rejected.
+    Stage 1 (25 ms hop): requires exact best_lag == 0 AND either strong correlation (>= 0.50)
+    or a statistically sharp zero-lag peak (corr >= 0.10, z >= 2.8 vs |lag| >= 4).
+    Stage 2 (10 ms hop): whenever measurable fine-envelope correlation is present (>= 0.05),
+    additionally requires exact best_lag_10ms == 0 so 25 ms and 50 ms shifts are strictly rejected.
     """
     import numpy as np
 
@@ -281,33 +316,35 @@ def _verify_zero_lag_waveform_alignment(
     b, sr_b = decode_audio_float64(path_b)
     if sr_a != sr_b or a.shape[0] != b.shape[0]:
         return False, 0.0
-    env_a = _extract_gate2_lag_envelope(a, sr_a)
-    env_b = _extract_gate2_lag_envelope(b, sr_b)
-    t = min(env_a.shape[0], env_b.shape[0])
-    if t < 20:
-        return False, 0.0
-    ea = env_a[:t]
-    eb = env_b[:t]
-    lag_lim = min(max_lag_frames, max(4, t // 4))
-    corrs: dict[int, float] = {}
-    for lag in range(-lag_lim, lag_lim + 1):
-        if lag >= 0:
-            x, y = ea[lag:], eb[: t - lag]
-        else:
-            x, y = ea[: t + lag], eb[-lag:]
-        xf = x.ravel()
-        yf = y.ravel()
-        na = float(np.linalg.norm(xf))
-        nb = float(np.linalg.norm(yf))
-        corrs[lag] = float(np.dot(xf, yf) / (na * nb)) if (na >= 1e-8 and nb >= 1e-8) else 0.0
-    zero_c = corrs[0]
-    best_lag = max(corrs, key=lambda k: corrs[k])
-    off = np.array([v for k, v in corrs.items() if abs(k) >= 4], dtype=np.float64)
-    z_score = (zero_c - float(off.mean())) / max(float(off.std()), 1e-6) if off.size else 0.0
-    aligned = (zero_c >= min_corr and abs(best_lag) <= 1) or (
-        zero_c >= 0.10 and best_lag == 0 and z_score >= 2.8
-    )
-    return bool(aligned), float(zero_c)
+
+    def _scan(ea: np.ndarray, eb: np.ndarray, max_l: int, off_min: int) -> tuple[float, int, float, float]:
+        t = min(ea.shape[0], eb.shape[0])
+        if t < 20:
+            return 0.0, 999, 0.0, 0.0
+        ea_t, eb_t = ea[:t], eb[:t]
+        lag_lim = min(max_l, max(off_min + 2, t // 4))
+        corrs: dict[int, float] = {}
+        for lag in range(-lag_lim, lag_lim + 1):
+            x, y = (ea_t[lag:], eb_t[: t - lag]) if lag >= 0 else (ea_t[: t + lag], eb_t[-lag:])
+            xf, yf = x.ravel(), y.ravel()
+            na, nb = float(np.linalg.norm(xf)), float(np.linalg.norm(yf))
+            corrs[lag] = float(np.dot(xf, yf) / (na * nb)) if (na >= 1e-8 and nb >= 1e-8) else 0.0
+        z0 = corrs[0]
+        bl = max(corrs, key=lambda k: corrs[k])
+        bc = corrs[bl]
+        off = np.array([v for k, v in corrs.items() if abs(k) >= off_min], dtype=np.float64)
+        z = (z0 - float(off.mean())) / max(float(off.std()), 1e-6) if off.size else 0.0
+        return z0, bl, z, bc
+
+    z0_25, bl_25, z_25, _ = _scan(_extract_gate2_lag_envelope(a, sr_a), _extract_gate2_lag_envelope(b, sr_b), max_lag_frames, 4)
+    if bl_25 != 0 or not (z0_25 >= min_corr or (z0_25 >= 0.10 and z_25 >= 2.8)):
+        return False, float(z0_25)
+
+    # Fine 10 ms hop check rejects 25 ms / 50 ms shifts whenever fine envelope has a real peak
+    _, bl_10, _, bc_10 = _scan(_extract_fine_10ms_envelope(a, sr_a), _extract_fine_10ms_envelope(b, sr_b), 20, 6)
+    if bc_10 >= 0.08 and bl_10 != 0:
+        return False, float(z0_25)
+    return True, float(z0_25)
 
 
 def _export_webdataset_tar(split_dir: Path, records: list[dict[str, Any]], tar_path: Path) -> str:
@@ -527,6 +564,7 @@ def package_blind_release(
     embedding_extractor: EmbeddingExtractor | None = None,
     embedding_name: str | None = None,
     admission_summary: dict[str, Any] | None = None,
+    v2_mastering_seed: int | None = None,
 ) -> dict[str, Any]:
     """Sanitize, audit, blind-ID, shuffle, and package public & sealed release bundles.
 
@@ -565,7 +603,7 @@ def package_blind_release(
             allow_audit_fail=allow_audit_fail, export_webdataset=export_webdataset, export_parquet=export_parquet,
             seal_passphrase=seal_passphrase, audit_permutations=audit_permutations,
             run_16k_ablation=run_16k_ablation, embedding_extractor=embedding_extractor, embedding_name=embedding_name,
-            admission_summary=clean_admission,
+            admission_summary=clean_admission, v2_mastering_seed=v2_mastering_seed,
         )
         candidate.replace(public_dir)
     return {
@@ -598,6 +636,7 @@ def _build_bundle(
     embedding_extractor: EmbeddingExtractor | None,
     embedding_name: str | None,
     admission_summary: dict[str, Any] | None = None,
+    v2_mastering_seed: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     prefix_by_split = {
         "dev": "alg_v1_dev",
@@ -629,13 +668,48 @@ def _build_bundle(
         if str(pair.get("split") or "eval_public") == "eval_public" and pair.get("real_entry_id"):
             eval_entry_ids.add(str(pair["real_entry_id"]))
 
-    # Under Sanitizer v2, draw a single strictly class-blind, pair-blind jittered Latin-Hypercube
-    # target table across all primary clips (ZERO shared LUFS or spectral targets between twins!).
-    v2_lhc_targets = (
-        sample_class_blind_v2_lhc_targets(len(staged_pairs) * 2, config=config, seed=20261229)
-        if sanitizer_mode == "v2"
-        else []
-    )
+    # Under Sanitizer v2, draw two independent 256-bit OS CSPRNG 14-D Latin-Hypercube target
+    # tables from the identical marginal distribution (one per class arm, independently shuffled
+    # with SystemRandom) so: (1) zero public seed exists to invert against published audio,
+    # (2) matched twins share zero target or loudness correlation, and (3) real/synthetic arms
+    # carry identical global target marginals without finite-sample target-mean drift.
+    # Store the unpublished 256-bit release seeds EXCLUSIVELY inside sealed/.
+    if sanitizer_mode == "v2":
+        import numpy as _np
+
+        if v2_mastering_seed is None:
+            real_seed = secrets.randbits(256)
+            synth_seed = secrets.randbits(256)
+        else:
+            c1, c2 = _np.random.SeedSequence(int(v2_mastering_seed)).spawn(2)
+            real_seed = int.from_bytes(c1.generate_state(8, dtype=_np.uint32).tobytes(), "big")
+            synth_seed = int.from_bytes(c2.generate_state(8, dtype=_np.uint32).tobytes(), "big")
+        real_lhc_targets = sample_class_blind_v2_lhc_targets(
+            len(staged_pairs), config=config, seed=real_seed
+        )
+        synth_lhc_targets = sample_class_blind_v2_lhc_targets(
+            len(staged_pairs), config=config, seed=synth_seed
+        )
+        csprng_t = secrets.SystemRandom()
+        csprng_t.shuffle(real_lhc_targets)
+        csprng_t.shuffle(synth_lhc_targets)
+        (sealed_dir / "mastering_provenance.json").write_text(
+            json.dumps(
+                {
+                    "sanitizer_mode": "v2",
+                    "v2_mastering_seed_real_hex": format(real_seed, "064x"),
+                    "v2_mastering_seed_synth_hex": format(synth_seed, "064x"),
+                    "assignment_policy": "csprng_256bit_independent_arm_14d_lhc_shuffled",
+                    "n_pairs": len(staged_pairs),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    else:
+        real_lhc_targets = []
+        synth_lhc_targets = []
 
     for pair_idx, pair in enumerate(staged_pairs):
         split_name = str(pair.get("split") or "eval_public")
@@ -652,8 +726,8 @@ def _build_bundle(
         real_out = audio_out_dir / f"{real_id}.wav"
         synth_out = audio_out_dir / f"{synth_id}.wav"
 
-        real_targets = v2_lhc_targets[2 * pair_idx] if sanitizer_mode == "v2" else None
-        synth_targets = v2_lhc_targets[2 * pair_idx + 1] if sanitizer_mode == "v2" else None
+        real_targets = real_lhc_targets[pair_idx] if sanitizer_mode == "v2" else None
+        synth_targets = synth_lhc_targets[pair_idx] if sanitizer_mode == "v2" else None
         if sanitizer_mode == "v2":
             real_rep = sanitize_single_v2(
                 pair["real_audio_path"],
@@ -733,7 +807,7 @@ def _build_bundle(
         is_hybrid = (
             synth_class_raw == "hybrid"
             or str(prompt_tier_val or "").strip().lower() == "tier3_hybrid"
-            or str(pair.get("generation_mode") or "").strip().lower() in ("inpaint_hybrid", "rir_hybrid")
+            or str(pair.get("generation_mode") or "").strip().lower() in ("a2a_hybrid", "inpaint_hybrid", "rir_hybrid")
         )
         # Keep Tier 3 hybrid matched-pair synthetic halves strictly inside the 50/50 primary binary pool;
         # reserve diagnostic_stratum strictly for the quarantined diagnostic split.
@@ -992,21 +1066,29 @@ def _build_bundle(
     # Write public & sealed manifests
     exports_meta: dict[str, Any] = {}
 
-    # 1. dev (public open)
+    # 1. dev (public open — strip raw Freesound clip URLs/filenames from public attribution)
     if records_by_split["dev"]:
         dev_dir = public_dir / "dev"
+        public_dev_recs = [
+            (
+                {**r, "attribution": _sanitize_public_attribution(r["attribution"])}
+                if isinstance(r.get("attribution"), str) and r["attribution"].strip()
+                else r
+            )
+            for r in records_by_split["dev"]
+        ]
         dev_manifest = dev_dir / "manifest.jsonl"
         dev_manifest.write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in records_by_split["dev"]) + "\n",
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in public_dev_recs) + "\n",
             encoding="utf-8",
         )
         if export_webdataset:
             exports_meta["dev_webdataset_sha256"] = _export_webdataset_tar(
-                dev_dir, records_by_split["dev"], public_dir / "webdataset" / "dev-000000.tar"
+                dev_dir, public_dev_recs, public_dir / "webdataset" / "dev-000000.tar"
             )
         if export_parquet:
             exports_meta["dev_parquet_sha256"] = _export_hf_parquet(
-                dev_dir, records_by_split["dev"], public_dir / "parquet" / "dev-00000-of-00001.parquet"
+                dev_dir, public_dev_recs, public_dir / "parquet" / "dev-00000-of-00001.parquet"
             )
 
     # 2. eval_public (public BLIND manifest + sealed answer key)

@@ -766,14 +766,17 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "test_hidden"):
                 package_blind_release(staged, out_dir=tdir / "bad_diag", diagnostic_items=bad_diag, allow_audit_fail=True, run_16k_ablation=False)
 
-            # Disallowed per-item provenance, nested text, real_entry_id, or pair_* keys inside admission_summary MUST be blocked
+            # Disallowed per-item provenance, nested text, real_entry_id, pair_* keys, or nested/opaque policy MUST be blocked
             for bad_adm in (
                 {"matched_pair_id": "pair_000"},
                 {"by_generator": {"pair_000": {"pairs": 1}}},
                 {"real_entry_id": "entry_000"},
                 {"by_generator": {"moss_sfx_v2_local": {"note": "free text scene card"}}},
+                {"policy": "alg_v1_eval_0123456789"},
+                {"policy": "pair_eval_001"},
+                {"by_generator": {"moss_sfx_v2_local": {"policy": "nested_policy"}}},
             ):
-                with self.assertRaisesRegex(ValueError, "forbidden|Disallowed|disallowed"):
+                with self.assertRaisesRegex(ValueError, "forbidden|Disallowed|disallowed|Nested"):
                     package_blind_release(
                         staged,
                         out_dir=tdir / "bad_adm",
@@ -867,7 +870,29 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             sealed = Path(res["sealed_dir"])
             self.assertEqual(res["audit_report"]["gate0"]["n_checked"], 15)
 
-            # Attribution ledger strips original Freesound audio filenames & URLs (including hyphenated authors)
+            # Sealed mastering_provenance.json stores independent 256-bit unpublished CSPRNG seeds (NEVER in public/)
+            prov_path = sealed / "mastering_provenance.json"
+            self.assertTrue(prov_path.is_file())
+            self.assertFalse((pub / "mastering_provenance.json").exists())
+            prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(prov["v2_mastering_seed_real_hex"]), 64)
+            self.assertEqual(len(prov["v2_mastering_seed_synth_hex"]), 64)
+            self.assertNotEqual(prov["v2_mastering_seed_real_hex"], prov["v2_mastering_seed_synth_hex"])
+
+            # 25ms and 50ms shifted copies MUST be rejected by _verify_zero_lag_waveform_alignment
+            from workers.curation.blind_packager import _verify_zero_lag_waveform_alignment
+            real1_wav = pub / "eval_public" / next(
+                r["audio_relpath"] for r in (json.loads(l) for l in (sealed / "key_eval_public.jsonl").read_text().splitlines() if l.strip())
+                if r["matched_pair_id"] == "pair_001" and r["source_class"] == "real"
+            )
+            r1_arr, r1_sr = sf.read(str(real1_wav), dtype="float64")
+            for shift_ms in (25, 50):
+                sh_path = tdir / f"shifted_{shift_ms}ms.wav"
+                sf.write(str(sh_path), np.roll(r1_arr, int(round(shift_ms * r1_sr / 1000.0))), r1_sr, subtype="PCM_16")
+                ok_sh, _ = _verify_zero_lag_waveform_alignment(real1_wav, sh_path)
+                self.assertFalse(ok_sh, f"{shift_ms}ms shift must be rejected")
+
+            # Attribution ledger & dev manifest strip original Freesound audio filenames & URLs (including hyphenated authors)
             ledger_text = (pub / "ATTRIBUTION_LEDGER.json").read_text(encoding="utf-8")
             self.assertNotIn("20100803.surf.seagulls.wav", ledger_text)
             self.assertNotIn("river-loop.wav", ledger_text)
@@ -966,16 +991,16 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             ms = load_microsound_anchors(ms_root, n_clips=5, seed=7)
             self.assertEqual([r["entry_id"] for r in ms], ["ms_cc0"])
 
-            # Tier 3 split produces 30 inpaint_hybrid (SA3) + 30 rir_hybrid (TangoFlux/MOSS) on v1_core
+            # Tier 3 split produces 30 a2a_hybrid (SA3) + 30 rir_hybrid (TangoFlux/MOSS) on v1_core
             fake_curated = [
                 {
                     "entry_id": f"e_{i:03d}",
-                    "split": "dev" if i < 20 else ("eval_public" if i < 140 else "test_hidden"),
+                    "split": "dev" if i < 40 else ("eval_public" if i < 160 else "test_hidden"),
                     "family_id": f"f_{i:03d}",
-                    "source_dataset": "isd_binaural" if i < 140 else "eme_owned_archive",
-                    "contamination_stratum": "low_exposure_public" if i < 140 else "unseen_private_owned",
-                    "license_spdx": "CC-BY-4.0" if i < 140 else "OWNED-WEIGHTS-OPEN-RAW-PRIVATE",
-                    "redistribution_allowed": i < 140,
+                    "source_dataset": "isd_binaural" if i < 160 else "eme_owned_archive",
+                    "contamination_stratum": "low_exposure_public" if i < 160 else "unseen_private_owned",
+                    "license_spdx": "CC-BY-4.0" if i < 160 else "OWNED-WEIGHTS-OPEN-RAW-PRIVATE",
+                    "redistribution_allowed": i < 160,
                     "audio_path": str(a_cc0),
                     "acoustic_caption": "Ambient forest breeze with distant birds.",
                     "acousmatic_caption": "Soft broadband texture.",
@@ -989,8 +1014,10 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             modes = {}
             for p in v1_pairs:
                 modes[p["generation_mode"]] = modes.get(p["generation_mode"], 0) + 1
-            self.assertEqual(modes.get("inpaint_hybrid"), 30)
+            self.assertEqual(modes.get("a2a_hybrid"), 30)
             self.assertEqual(modes.get("rir_hybrid"), 30)
+            a2a_plan = run_pair_generation([next(p for p in v1_pairs if p["generation_mode"] == "a2a_hybrid")], output_dir=tdir / "a2a_dry", dry_run=True)
+            self.assertEqual(a2a_plan["planned"][0]["duration_seconds"], 14.0)
 
             # Missing RIR directory MUST raise FileNotFoundError instead of silently falling back
             rir_spec = next(p for p in v1_pairs if p["generation_mode"] == "rir_hybrid")

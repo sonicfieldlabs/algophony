@@ -486,8 +486,8 @@ def compile_scene_and_prompts(item: dict[str, Any]) -> dict[str, Any]:
 V1_CORE_GENERATORS: tuple[str, ...] = (
     "stable_audio_3_medium",
     "stable_audio_3_small_sfx",
-    "tangoflux_local",
     "moss_sfx_v2_local",
+    "tangoflux_local",
 )
 
 
@@ -544,15 +544,26 @@ def compile_pair_specs(
     for item in curated_real_items:
         by_split.setdefault(str(item.get("split", "eval_public")), []).append(item)
 
-    tier_counters: dict[str, int] = {}
     for split_name, split_items in by_split.items():
-        n = len(split_items)
-        for i, item in enumerate(split_items):
+        # Interleave round-robin across sorted source_dataset (sorted by entry_id within each
+        # dataset) so every generator & tier receives balanced habitat coverage (matches v1.0-Core).
+        by_ds: dict[str, list[dict[str, Any]]] = {}
+        for item in split_items:
+            by_ds.setdefault(str(item.get("source_dataset") or ""), []).append(item)
+        for ds_list in by_ds.values():
+            ds_list.sort(key=lambda r: str(r.get("entry_id") or ""))
+        ds_keys = sorted(by_ds.keys())
+        ordered_items: list[dict[str, Any]] = []
+        while any(by_ds[k] for k in ds_keys):
+            for k in ds_keys:
+                if by_ds[k]:
+                    ordered_items.append(by_ds[k].pop(0))
+
+        n = len(ordered_items)
+        for i, item in enumerate(ordered_items):
             compiled = compile_scene_and_prompts(item)
             tier = _assign_prompt_tier(i, n, tier_ratios=tier_ratios)
-            tier_idx = tier_counters.get(tier, 0)
-            tier_counters[tier] = tier_idx + 1
-            generator_id = default_pool[tier_idx % len(default_pool)]
+            generator_id = default_pool[i % len(default_pool)]
             if tier == "tier1_naive":
                 prompt_text = compiled["tier1_naive"]
                 gen_mode = "text_to_audio"
@@ -562,7 +573,7 @@ def compile_pair_specs(
             else:
                 prompt_text = compiled["tier3_hybrid_inpaint"]
                 if generator_id in ("stable_audio_3_local", "stable_audio_3_medium", "stable_audio_3_small_sfx"):
-                    gen_mode = "inpaint_hybrid"
+                    gen_mode = "a2a_hybrid"
                 else:
                     gen_mode = "rir_hybrid"
 

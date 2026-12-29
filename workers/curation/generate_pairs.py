@@ -228,7 +228,11 @@ def run_pair_generation(
                 "category": "forest",
                 "duration_target": duration_s,
                 "loop_required": False,
-                "init_audio_path": spec.get("real_audio_path") if gen_mode in ("inpaint_hybrid", "same_roundtrip") else None,
+                "init_audio_path": (
+                    spec.get("real_audio_path")
+                    if gen_mode in ("a2a_hybrid", "inpaint_hybrid", "same_roundtrip")
+                    else None
+                ),
             }
             gen_params: dict[str, Any] = {
                 "duration_seconds": duration_s,
@@ -238,11 +242,16 @@ def run_pair_generation(
             }
             if sa3_variant is not None:
                 gen_params["model_variant"], gen_params["decoder_variant"] = sa3_variant
-            if gen_mode in ("inpaint_hybrid", "same_roundtrip") and adapter_provider_id in ("stable_audio_3_local", "stable_audio_3_mlx"):
-                gen_params["mode"] = gen_mode
+            if gen_mode in ("a2a_hybrid", "inpaint_hybrid", "same_roundtrip") and adapter_provider_id in ("stable_audio_3_local", "stable_audio_3_mlx"):
                 gen_params["init_audio_path"] = spec.get("real_audio_path")
-                if gen_mode == "inpaint_hybrid":
+                if gen_mode == "a2a_hybrid":
+                    gen_params["mode"] = "audio_to_audio"
+                    gen_params["strength"] = float(spec.get("a2a_strength", 0.65))
+                elif gen_mode == "inpaint_hybrid":
+                    gen_params["mode"] = "inpaint_hybrid"
                     gen_params["inpaint_ranges"] = [(1.5, min(duration_s - 1.5, 8.5))]
+                else:
+                    gen_params["mode"] = gen_mode
             elif gen_mode == "dac_48k_roundtrip" and adapter_provider_id == "moss_sfx_v2_local":
                 gen_params["mode"] = "dac_48k_roundtrip"
                 gen_params["init_audio_path"] = spec.get("real_audio_path")

@@ -1272,21 +1272,26 @@ def sample_class_blind_v2_lhc_targets(
     n_items: int,
     config: SanitizeTrackConfig = CORE_MONO_V1_CONFIG,
     *,
-    seed: int = 20261229,
+    seed: int | None = None,
     pink_floor_rel_db: float | None = -27.0,
     lo_stopband_rel_db: float | None = -30.0,
     hi_thermal_rel_db: float | None = -29.0,
 ) -> list[dict[str, Any]]:
     """Draw n_items strictly class-blind, pair-blind jittered Latin-Hypercube mastering targets.
 
-    Every clip receives an independent target vector across all 13 mastering axes
-    (with LUFS offset bounded in [-0.09, +0.09] LU) assigned via a single global
-    class-blind shuffle — zero correlation between matched real/synthetic twins
-    and tight uniform marginal coverage across the entire release pool.
+    Every clip receives an independent target vector across all 14 mastering axes
+    (with LUFS offset bounded in [-0.09, +0.09] LU and independent p05_ratio in
+    [0.54, 0.80]). When ``seed`` is None (the default for releases), draws 256 bits
+    of unpublished OS CSPRNG entropy so published audio cannot be inverted against
+    any deterministic public table, followed by an independent permutation of rows.
     """
     if n_items <= 0:
         return []
-    rng = np.random.default_rng(seed)
+    import secrets as _secrets
+
+    effective_seed = _secrets.randbits(256) if seed is None else int(seed)
+    ss_main, ss_p05, ss_perm = np.random.SeedSequence(effective_seed).spawn(3)
+    rng = np.random.default_rng(ss_main)
     dims = [
         ("tc", 9.2, 11.4),
         ("tdr", 3.2, 5.8),
@@ -1307,7 +1312,7 @@ def sample_class_blind_v2_lhc_targets(
         u = (np.arange(n_items, dtype=np.float64) + rng.uniform(0.0, 1.0, size=n_items)) / float(n_items)
         rng.shuffle(u)
         cols[name] = lo + u * (hi - lo)
-    rng_p05 = np.random.default_rng(seed + 1)
+    rng_p05 = np.random.default_rng(ss_p05)
     u_p05 = (np.arange(n_items, dtype=np.float64) + rng_p05.uniform(0.0, 1.0, size=n_items)) / float(n_items)
     rng_p05.shuffle(u_p05)
     cols["p05_ratio"] = 0.54 + u_p05 * (0.80 - 0.54)
@@ -1338,7 +1343,8 @@ def sample_class_blind_v2_lhc_targets(
             "anchors": anchors,
             "tgt_db": tgt_db,
         })
-    return out
+    perm = np.random.default_rng(ss_perm).permutation(n_items)
+    return [out[int(idx)] for idx in perm]
 
 
 def sanitize_single_v2(
@@ -1394,7 +1400,7 @@ def sanitize_single_v2(
     audio = resample_audio(audio, orig_sr, config.sample_rate)
     if codec_match_bitrate:
         audio = apply_symmetric_codec_match(audio, config.sample_rate, bitrate=codec_match_bitrate)
-    # Role-independent center interior crop (identical for all clips of equal length)
+    # Role-independent highest-activity interior window crop (0.5s step; identical rule for all clips)
     cropped, crop_start = select_interior_crop(
         audio,
         config.sample_rate,
