@@ -1114,6 +1114,95 @@ class AkousmataSourceTests(unittest.TestCase):
                 ])
             self.assertEqual(miss_code, 1)
 
+            # --projection thin is rejected by CLI (cannot invoke thin export without resolvers)
+            thin_err = io.StringIO()
+            with (
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(thin_err),
+                self.assertRaises(SystemExit) as thin_ctx,
+            ):
+                akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(Path(self.tmp.name) / "thin.auditum"),
+                    "--projection", "thin",
+                ])
+            self.assertEqual(thin_ctx.exception.code, 2)
+            self.assertIn("invalid choice: 'thin'", thin_err.getvalue())
+
+            # Existing file (FileExistsError) and existing directory (IsADirectoryError) return exit code 1
+            exists_err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(exists_err):
+                exists_code = akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(out_path),
+                ])
+            self.assertEqual(exists_code, 1)
+            self.assertIn("error:", exists_err.getvalue())
+
+            dir_out = Path(self.tmp.name) / "existing-dir.auditum"
+            dir_out.mkdir()
+            dir_err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(dir_err):
+                dir_code = akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(dir_out),
+                ])
+            self.assertEqual(dir_code, 1)
+            self.assertIn("error:", dir_err.getvalue())
+
+    @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_export_eval_auditum_full_without_audio_sanitizes_duration_absence(self):
+        from datetime import UTC, datetime
+
+        rec = akousma.new_akousma(
+            audio={"asset_id": "dur_full_1", "duration_seconds": 8.0},
+            originating_app="oida",
+            summary="disclosure-free duration-bearing take",
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        sha_before = self.store.record_sha256(rid)
+        akousmata_source.write_eval(rid, {"suite": "full_absence", "score": 0.93}, store=self.store)
+
+        out_path = Path(self.tmp.name) / "full-duration-sanitized.auditum"
+        written = akousmata_source.export_eval_auditum(
+            rid,
+            output_path=out_path,
+            store=self.store,
+            target_projection="full",
+            include_audio=False,
+        )
+        self.assertEqual(written, out_path)
+        self.assertTrue(out_path.is_file())
+
+        report = auditum.verify(out_path, verify_signatures=False)
+        self.assertTrue(report.ok, f"auditum.verify failed: {report}")
+        self.assertEqual(report.manifest["projection"], "full")
+        self.assertEqual(
+            report.manifest["media"],
+            [{"absence_kind": "refused", "attributed_to": "oida", "id": "m0", "status": "withheld"}],
+        )
+
+        # Must pass auditum.authorize_export() with NO approved_absence_metadata waiver.
+        ctx = {
+            "destination_audience": "public",
+            "evaluation_time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "public_fields_reviewed": True,
+            "reviewed_profiles": ["org.sonicfieldlabs.akousma/1"],
+        }
+        self.assertTrue(auditum.authorize_export(out_path, ctx))
+
+        # Bytes mode matches file output deterministically and restores losslessly with duration intact.
+        raw_bytes = akousmata_source.export_eval_auditum(
+            rid, store=self.store, target_projection="full", include_audio=False,
+        )
+        self.assertEqual(raw_bytes, out_path.read_bytes())
+        with akousma.AkousmataStore(Path(self.tmp.name) / "restore-full-dur") as target:
+            import_auditum(target, raw_bytes, import_akousma=True)
+            self.assertEqual(target.get(rid)["audio"]["duration_seconds"], 8.0)
+            self.assertEqual(target.effective_record(rid), effective_record(self.store, rid))
+        self.assertEqual(self.store.record_sha256(rid), sha_before)
+
     def test_find_by_hash_and_verify(self):
         first = akousma.new_akousma(
             audio={"asset_id": "h1", "content_hash": "sha256:dupe"}, originating_app="oida",

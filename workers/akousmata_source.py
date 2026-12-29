@@ -45,8 +45,11 @@ import argparse
 import json
 import math
 import re
+import shutil
 import sys
+import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -630,6 +633,105 @@ def add_relation(
             store.close()
 
 
+_SANITIZED_ABSENCE_KEYS = frozenset({"id", "status", "absence_kind", "attributed_to"})
+
+
+class _FullAbsenceExportProxy:
+    """Forward governed export while transiently allowing absence metadata prior to sanitization."""
+
+    def __init__(self, store: Any):
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def export_record_as_auditum(
+        self,
+        akousma_id: str,
+        output_path: Path | str | None = None,
+        **kwargs: Any,
+    ):
+        ctx = dict(kwargs.get("export_context") or {})
+        approved = list(ctx.get("approved_absence_metadata") or [])
+        if "m0" not in approved:
+            approved.append("m0")
+        ctx["approved_absence_metadata"] = approved
+        kwargs["export_context"] = ctx
+        return self._store.export_record_as_auditum(akousma_id, output_path=output_path, **kwargs)
+
+
+def _sanitize_full_withheld_media(
+    raw_bytes: bytes,
+    output_path: str | Path | None,
+    *,
+    audience: str,
+    approved_features: list[str] | None,
+) -> Path | bytes:
+    """Strip unsanitized absence fields from non-embedded media entries on full+no-audio exports."""
+    import auditum
+    from auditum.jcs import canonicalize_bytes
+
+    auth_ctx: dict[str, Any] = {
+        "destination_audience": audience,
+        "evaluation_time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "public_fields_reviewed": True,
+        "reviewed_profiles": ["org.sonicfieldlabs.akousma/1"],
+    }
+    if approved_features is not None:
+        auth_ctx["approved_feature"] = approved_features
+
+    with tempfile.TemporaryDirectory(prefix="algophony-auditum-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        in_archive = tmp_root / "in.auditum"
+        in_archive.write_bytes(raw_bytes)
+        work_dir = tmp_root / "unpacked.auditum.d"
+        auditum.unpack(in_archive, work_dir)
+        manifest_path = work_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        changed = False
+        sanitized_media = []
+        for entry in manifest.get("media") or []:
+            if isinstance(entry, dict) and entry.get("status") not in ("embedded", "external"):
+                cleaned = {k: v for k, v in entry.items() if k in _SANITIZED_ABSENCE_KEYS}
+                if cleaned != entry:
+                    changed = True
+                sanitized_media.append(cleaned)
+            else:
+                sanitized_media.append(entry)
+        if changed:
+            manifest["media"] = sanitized_media
+            manifest_path.write_bytes(canonicalize_bytes(manifest))
+
+        auditum.verify(work_dir, verify_signatures=False).raise_if_invalid()
+        auditum.authorize_export(work_dir, auth_ctx)
+
+        if output_path is None:
+            if not changed:
+                return raw_bytes
+            out_tmp = tmp_root / "out.auditum"
+            auditum.pack(work_dir, out_tmp, overwrite=True)
+            return out_tmp.read_bytes()
+
+        dst = Path(output_path)
+        if dst.suffix == ".auditum":
+            if dst.is_dir():
+                raise IsADirectoryError(f"Output path is a directory: {dst}")
+            if not changed:
+                if dst.exists():
+                    raise FileExistsError(f"Destination bundle already exists: {dst}")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with dst.open("xb") as fp:
+                    fp.write(raw_bytes)
+                return dst
+            return auditum.pack(work_dir, dst, overwrite=False)
+
+        if dst.exists():
+            raise FileExistsError(f"Destination bundle already exists: {dst}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(work_dir, dst, symlinks=False)
+        return dst
+
+
 def export_eval_auditum(
     akousma_id: str,
     output_path: str | Path | None = None,
@@ -682,15 +784,29 @@ def export_eval_auditum(
         extra_kwargs: dict[str, Any] = {}
         if approved_features is not None:
             extra_kwargs["approved_features"] = approved_features
+        audience = media_release_audience or "public"
+        sanitize_full_absence = target_projection == "full" and not include_audio
         exported = export_auditum(
-            store, akousma_id, output_path=output_path, projection=target_projection,
-            include_audio=include_audio, local_only=False,
-            media_release_audience=media_release_audience or "public",
+            _FullAbsenceExportProxy(store) if sanitize_full_absence else store,
+            akousma_id,
+            output_path=None if sanitize_full_absence else output_path,
+            projection=target_projection,
+            include_audio=include_audio,
+            local_only=False,
+            media_release_audience=audience,
             media_release_authority=media_release_authority,
-            media_release_basis=media_release_basis, authority=authority,
+            media_release_basis=media_release_basis,
+            authority=authority,
             strip_audiences=sorted({"owner_local", *(strip_audiences or [])}),
             **extra_kwargs,
         )
+        if sanitize_full_absence:
+            return _sanitize_full_withheld_media(
+                exported["archive_bytes"],
+                output_path,
+                audience=audience,
+                approved_features=approved_features,
+            )
         return Path(output_path) if output_path is not None else exported["archive_bytes"]
     finally:
         if owns:
@@ -755,9 +871,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--projection",
-        choices=("full", "redacted", "thin", "absent"),
+        choices=("full", "redacted", "absent"),
         default="redacted",
-        help="target Auditum projection for --export-auditum (default: redacted)",
+        help="target Auditum projection for --export-auditum (default: redacted; thin requires external resolvers via API)",
     )
     parser.add_argument(
         "--include-audio",
@@ -830,7 +946,7 @@ def main(argv: list[str] | None = None) -> int:
     except AkousmataUnavailable as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    except (KeyError, ValueError, PermissionError) as exc:
+    except (KeyError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
