@@ -659,9 +659,10 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             ir = (np.exp(-12.0 * t_ir) * np.random.default_rng(3).standard_normal(len(t_ir))).astype(np.float32)
             sf.write(str(rir_wav), ir, 32000)
 
-            info = build_rir_acoustic_hybrid(real_wav, fg_wav, hyb_wav, rir_path=rir_wav, seed=99)
+            info = build_rir_acoustic_hybrid(fg_wav, hyb_wav, rir_path=rir_wav, seed=99)
             self.assertTrue(hyb_wav.is_file())
             self.assertEqual(info["rir_name"], "test_rir_room.wav")
+            self.assertFalse(info["real_waveform_mixed"])
 
             g2 = run_gate2_audit(
                 [
@@ -672,6 +673,24 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             )
             self.assertTrue(g2["passed"], g2)
             self.assertLess(g2["max_cross_class_sim"], 0.60)
+            self.assertLess(g2["max_cross_class_phat_z"], 20.0)
+
+            # Gate 2 waveform GCC-PHAT MUST catch forward AND time-reversed real-twin reuse!
+            r_arr, r_sr = sf.read(str(real_wav), dtype="float64")
+            fg_arr, _ = sf.read(str(fg_wav), dtype="float64")
+            leaked_rev = 0.6 * r_arr[: len(r_arr)][::-1] + 0.4 * fg_arr[: len(r_arr)]
+            leaked_wav = tdir / "leaked_rev.wav"
+            sf.write(str(leaked_wav), leaked_rev.astype(np.float32), r_sr)
+            g2_leak = run_gate2_audit(
+                [
+                    {"item_id": "a_r", "audio_path": str(real_wav), "source_class": "real", "split": "eval_public", "family_id": "f1"},
+                    {"item_id": "b_leak", "audio_path": str(leaked_wav), "source_class": "synthetic", "split": "eval_public", "family_id": "f1"},
+                ],
+                run_16k_ablation=False,
+            )
+            self.assertFalse(g2_leak["passed"], "Reversed real-twin reuse MUST fail Gate 2 GCC-PHAT")
+            self.assertGreaterEqual(g2_leak["max_cross_class_phat_z"], 20.0)
+            self.assertTrue(len(g2_leak["flagged_waveform_phat_pairs"]) >= 1)
 
             # Verify sanitizer_mode='v2' + admission_summary in blind_packager
             staged = []
@@ -715,7 +734,7 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
 
             # Explicit missing rir_path MUST raise FileNotFoundError instead of silently skipping
             with self.assertRaises(FileNotFoundError):
-                build_rir_acoustic_hybrid(real_wav, fg_wav, tdir / "hyb_missing.wav", rir_path=tdir / "missing_rir.wav")
+                build_rir_acoustic_hybrid(fg_wav, tdir / "hyb_missing.wav", rir_path=tdir / "missing_rir.wav")
 
     def test_diagnostic_sealing_hidden_parent_rejection_and_gate0_coverage(self):
         from workers.curation.blind_packager import PUBLIC_DIAGNOSTIC_KEYS
@@ -880,18 +899,28 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             self.assertEqual(len(prov["v2_mastering_seed_hex"]), 64)
             self.assertEqual(prov["assignment_policy"], "csprng_256bit_strictly_iid_uniform_zero_lufs_offset")
 
-            # 25ms and 50ms shifted copies MUST be rejected by _verify_zero_lag_waveform_alignment
+            # +/-25ms and +/-50ms shifted copies (BOTH circular and zero-padded) MUST be rejected by GCC-PHAT alignment
             from workers.curation.blind_packager import _verify_zero_lag_waveform_alignment
             real1_wav = pub / "eval_public" / next(
                 r["audio_relpath"] for r in (json.loads(l) for l in (sealed / "key_eval_public.jsonl").read_text().splitlines() if l.strip())
                 if r["matched_pair_id"] == "pair_001" and r["source_class"] == "real"
             )
             r1_arr, r1_sr = sf.read(str(real1_wav), dtype="float64")
-            for shift_ms in (25, 50):
-                sh_path = tdir / f"shifted_{shift_ms}ms.wav"
-                sf.write(str(sh_path), np.roll(r1_arr, int(round(shift_ms * r1_sr / 1000.0))), r1_sr, subtype="PCM_16")
-                ok_sh, _ = _verify_zero_lag_waveform_alignment(real1_wav, sh_path)
-                self.assertFalse(ok_sh, f"{shift_ms}ms shift must be rejected")
+            ok_self, z_self = _verify_zero_lag_waveform_alignment(real1_wav, real1_wav)
+            self.assertTrue(ok_self)
+            self.assertGreater(z_self, 50.0)
+            for shift_ms in (-50, -25, 25, 50):
+                sh = int(round(shift_ms * r1_sr / 1000.0))
+                sh_roll = tdir / f"shifted_roll_{shift_ms}ms.wav"
+                sf.write(str(sh_roll), np.roll(r1_arr, sh), r1_sr, subtype="PCM_16")
+                ok_r, _ = _verify_zero_lag_waveform_alignment(real1_wav, sh_roll)
+                self.assertFalse(ok_r, f"Circular {shift_ms}ms shift must be rejected")
+
+                sh_zp = tdir / f"shifted_zp_{shift_ms}ms.wav"
+                zp_arr = np.concatenate([r1_arr[-sh:], np.zeros(-sh)]) if sh < 0 else np.concatenate([np.zeros(sh), r1_arr[:-sh]])
+                sf.write(str(sh_zp), zp_arr, r1_sr, subtype="PCM_16")
+                ok_z, _ = _verify_zero_lag_waveform_alignment(real1_wav, sh_zp)
+                self.assertFalse(ok_z, f"Zero-padded {shift_ms}ms shift must be rejected")
 
             # Attribution ledger & dev manifest strip original Freesound audio filenames & URLs (including hyphenated authors)
             ledger_text = (pub / "ATTRIBUTION_LEDGER.json").read_text(encoding="utf-8")
@@ -1039,6 +1068,24 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             self.assertEqual(captured["duration"], 14.0)
             self.assertEqual(rec.get("source_type"), "hybrid")
             self.assertTrue(Path(captured["out_path"]).is_file())
+
+            # Verify run_pair_generation records auxiliary_origin='hybrid_composite' for a2a_hybrid!
+            def _fake_mlx_run(self_adapter, **kw):
+                _write_noise_flac(Path(kw["out_path"]), sr=32000, duration_s=10.5, seed=56)
+                return {"backend": "mlx_mock"}
+            def _fake_get_adapter(provider_id, storage_dir=".", **kw):
+                return StableAudio3LocalAdapter(storage_dir=storage_dir, **kw)
+            with patch("workers.curation.generate_pairs.get_adapter", side_effect=_fake_get_adapter), \
+                 patch.object(StableAudio3LocalAdapter, "_select_backend", return_value="mlx"), \
+                 patch.object(StableAudio3LocalAdapter, "_run_mlx", _fake_mlx_run):
+                gen_res = run_pair_generation(
+                    [a2a_spec],
+                    output_dir=tdir / "a2a_run_out",
+                    dry_run=False,
+                    gate0_5_max_attempts=1,
+                )
+            self.assertEqual(len(gen_res["generated"]), 1, gen_res.get("failures"))
+            self.assertEqual(gen_res["generated"][0]["auxiliary_origin"], "hybrid_composite")
 
             # Missing RIR directory MUST raise FileNotFoundError instead of silently falling back
             rir_spec = next(p for p in v1_pairs if p["generation_mode"] == "rir_hybrid")

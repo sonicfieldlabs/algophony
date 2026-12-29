@@ -556,6 +556,90 @@ def _extract_gate2_descriptor(audio: np.ndarray, sr: int) -> np.ndarray:
 
 
 GATE2_LAG_OVERLAP_THRESHOLD = 0.88
+GATE2_WAVEFORM_PHAT_Z_THRESHOLD = 20.0
+GATE2_WAVEFORM_PHAT_REG = 0.10
+
+
+def _precompute_gate2_phat_spectra(
+    audios: list[tuple[np.ndarray, int]],
+    *,
+    reg: float = GATE2_WAVEFORM_PHAT_REG,
+    lo_hz: float = 120.0,
+    hi_hz: float = 4500.0,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Precompute regularized passband-whitened forward & time-reversed FFTs for GCC-PHAT.
+
+    Decimates 3x when sr >= 24 kHz (e.g., 32 kHz -> 10.67 kHz, Nyquist 5.33 kHz > 4.5 kHz)
+    to cover the full Sanitizer v2 passband losslessly at high throughput. Returns
+    (F_fwd, F_rev, nfft) in complex64 so cross-correlation peak z-scores can be evaluated
+    across arbitrary boundary pairs for both forward and mirror-reversed waveform reuse.
+    """
+    if not audios:
+        return np.zeros((0, 0), dtype=np.complex64), np.zeros((0, 0), dtype=np.complex64), 0
+
+    sr_ref = int(audios[0][1])
+    decimate = 3 if sr_ref >= 24000 else 1
+    sr_eff = float(sr_ref) / float(decimate)
+    signals_ds: list[np.ndarray] = []
+    for audio, sr in audios:
+        mono = downmix_mono(audio)[:, 0].astype(np.float64)
+        if int(sr) != sr_ref:
+            mono = resample_audio(mono[:, None], int(sr), sr_ref)[:, 0]
+        if decimate > 1:
+            # Anti-aliased zero-phase polyphase decimation prevents high-frequency aliasing
+            # and stride-modulo mismatch on time-reversed or arbitrary-length waveforms.
+            x = signal.resample_poly(mono, 1, decimate).astype(np.float32)
+        else:
+            x = mono.astype(np.float32)
+        signals_ds.append(x)
+
+    max_len = max(len(x) for x in signals_ds)
+    nfft = 1 << max(10, (max_len - 1).bit_length())
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr_eff)
+    mask = (freqs >= lo_hz) & (freqs <= min(hi_hz, 0.45 * sr_eff))
+
+    n_items = len(signals_ds)
+    n_bins = nfft // 2 + 1
+    f_fwd = np.zeros((n_items, n_bins), dtype=np.complex64)
+    f_rev = np.zeros((n_items, n_bins), dtype=np.complex64)
+    for i, x in enumerate(signals_ds):
+        xf = np.fft.rfft(x, n=nfft)
+        xr = np.fft.rfft(x[::-1], n=nfft)
+        mf = np.abs(xf[mask])
+        mr = np.abs(xr[mask])
+        rf = float(np.sqrt(np.mean(mf * mf))) if mf.size else 0.0
+        rr = float(np.sqrt(np.mean(mr * mr))) if mr.size else 0.0
+        if rf > 1e-12:
+            f_fwd[i, mask] = (xf[mask] / (mf + reg * rf + 1e-12)).astype(np.complex64)
+        if rr > 1e-12:
+            f_rev[i, mask] = (xr[mask] / (mr + reg * rr + 1e-12)).astype(np.complex64)
+    return f_fwd, f_rev, nfft
+
+
+def _max_phat_z_row_vs_cols(
+    f_row: np.ndarray,
+    f_cols_fwd_conj: np.ndarray,
+    f_cols_rev_conj: np.ndarray,
+    nfft: int,
+    *,
+    chunk_size: int = 128,
+) -> np.ndarray:
+    """Compute max(fwd_z, rev_z) regularized GCC-PHAT peak z-score for one clip against a bank."""
+    n_cols = f_cols_fwd_conj.shape[0]
+    out = np.zeros(n_cols, dtype=np.float64)
+    if n_cols == 0 or nfft <= 0 or float(np.max(np.abs(f_row))) == 0.0:
+        return out
+    for start in range(0, n_cols, chunk_size):
+        end = min(n_cols, start + chunk_size)
+        cc_f = np.abs(np.fft.irfft(f_row[None, :] * f_cols_fwd_conj[start:end], n=nfft, axis=1))
+        std_f = np.maximum(cc_f.std(axis=1), np.float32(1e-12))
+        zf = (cc_f.max(axis=1) - cc_f.mean(axis=1)) / std_f
+
+        cc_r = np.abs(np.fft.irfft(f_row[None, :] * f_cols_rev_conj[start:end], n=nfft, axis=1))
+        std_r = np.maximum(cc_r.std(axis=1), np.float32(1e-12))
+        zr = (cc_r.max(axis=1) - cc_r.mean(axis=1)) / std_r
+        out[start:end] = np.maximum(zf, zr).astype(np.float64)
+    return out
 
 
 def _extract_gate2_lag_envelope(
@@ -1123,6 +1207,7 @@ def run_gate2_audit(
     *,
     near_duplicate_threshold: float = GATE2_CALIBRATED_THRESHOLD,
     lag_overlap_threshold: float = GATE2_LAG_OVERLAP_THRESHOLD,
+    waveform_phat_z_threshold: float = GATE2_WAVEFORM_PHAT_Z_THRESHOLD,
     run_16k_ablation: bool = True,
     n_splits: int = 5,
     n_permutations: int = 5,
@@ -1131,7 +1216,7 @@ def run_gate2_audit(
     embedding_extractor: EmbeddingExtractor | None = None,
     embedding_name: str | None = None,
 ) -> dict[str, Any]:
-    """Compare independent class and split boundaries (including lag-aware overlaps), then run the degraded probe.
+    """Compare independent class and split boundaries (including lag-aware and GCC-PHAT waveform overlaps), then run the degraded probe.
 
     Optional CLAP/Perch adapters receive (samples x channels, sample rate) and
     return one embedding per clip. Record the checkpoint name for reproducibility.
@@ -1140,10 +1225,13 @@ def run_gate2_audit(
         raise ValueError("Cosine threshold must be in [-1, 1].")
     if not 0 < lag_overlap_threshold <= 1:
         raise ValueError("Lag overlap threshold must be in (0, 1].")
+    if waveform_phat_z_threshold <= 0:
+        raise ValueError("Waveform PHAT z-threshold must be positive.")
     if embedding_extractor is not None and not embedding_name:
         raise ValueError("An embedding_name is required for external Gate 2 embeddings.")
     descriptors = []
     lag_envelopes = []
+    raw_audios: list[tuple[np.ndarray, int]] = []
     meta = []
     for item in items:
         path = Path(item["audio_path"])
@@ -1152,6 +1240,8 @@ def run_gate2_audit(
                       else _unit_descriptor(embedding_extractor(audio, sr)))
         descriptors.append(descriptor)
         lag_envelopes.append(_extract_gate2_lag_envelope(audio, sr) if embedding_extractor is None else None)
+        if embedding_extractor is None:
+            raw_audios.append((audio, sr))
         with path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         meta.append({
@@ -1165,9 +1255,11 @@ def run_gate2_audit(
     cross_class = []
     cross_split = []
     lag_overlaps = []
+    waveform_phat_overlaps = []
     hash_duplicates = []
     family_overlaps = []
     max_class = max_split = max_lag_sim = max_class_lag = max_split_lag = None
+    max_phat_z = max_class_phat_z = max_split_phat_z = None
     if len(descriptors) >= 2:
         mat = np.vstack(descriptors)
         sim = np.clip(mat @ mat.T, -1.0, 1.0)
@@ -1176,7 +1268,32 @@ def run_gate2_audit(
             if embedding_extractor is None and all(e is not None for e in lag_envelopes)
             else None
         )
+        phat_fwd = phat_rev = None
+        phat_nfft = 0
+        if embedding_extractor is None and raw_audios:
+            phat_fwd, phat_rev, phat_nfft = _precompute_gate2_phat_spectra(raw_audios)
+            phat_fwd_conj = np.conj(phat_fwd)
+            phat_rev_conj = np.conj(phat_rev)
+        else:
+            phat_fwd_conj = phat_rev_conj = None
+
         for i, a in enumerate(meta):
+            boundary_cols = [
+                j
+                for j in range(i + 1, len(meta))
+                if (a["source_class"] != meta[j]["source_class"]) or (a["split"] != meta[j]["split"])
+            ]
+            phat_row_map: dict[int, float] = {}
+            if boundary_cols and phat_fwd is not None and phat_fwd_conj is not None and phat_rev_conj is not None:
+                z_vals = _max_phat_z_row_vs_cols(
+                    phat_fwd[i],
+                    phat_fwd_conj[boundary_cols],
+                    phat_rev_conj[boundary_cols],
+                    phat_nfft,
+                )
+                for col_idx, zv in zip(boundary_cols, z_vals):
+                    phat_row_map[col_idx] = float(zv)
+
             for j in range(i + 1, len(meta)):
                 b = meta[j]
                 exact = a["sha256"] == b["sha256"]
@@ -1194,6 +1311,22 @@ def run_gate2_audit(
                         lag_overlaps.append({
                             **pair,
                             "lag_overlap_similarity": round(lag_sim, 6),
+                            "split_a": a["split"],
+                            "split_b": b["split"],
+                            "class_a": a["source_class"],
+                            "class_b": b["source_class"],
+                        })
+                if check_boundary and j in phat_row_map:
+                    pz = float(phat_row_map[j])
+                    max_phat_z = pz if max_phat_z is None else max(max_phat_z, pz)
+                    if a["source_class"] != b["source_class"]:
+                        max_class_phat_z = pz if max_class_phat_z is None else max(max_class_phat_z, pz)
+                    if a["split"] != b["split"]:
+                        max_split_phat_z = pz if max_split_phat_z is None else max(max_split_phat_z, pz)
+                    if exact or pz >= waveform_phat_z_threshold:
+                        waveform_phat_overlaps.append({
+                            **pair,
+                            "waveform_phat_z": round(pz, 4),
                             "split_a": a["split"],
                             "split_b": b["split"],
                             "class_a": a["source_class"],
@@ -1223,7 +1356,14 @@ def run_gate2_audit(
             require_session_ids=require_session_ids,
             require_full_folds=require_full_folds,
         )
-    duplicates_passed = not (cross_class or cross_split or lag_overlaps or hash_duplicates or family_overlaps)
+    duplicates_passed = not (
+        cross_class
+        or cross_split
+        or lag_overlaps
+        or waveform_phat_overlaps
+        or hash_duplicates
+        or family_overlaps
+    )
     is_calibrated_builtin = (
         embedding_extractor is None and abs(float(near_duplicate_threshold) - GATE2_CALIBRATED_THRESHOLD) < 1e-9
     )
@@ -1234,7 +1374,10 @@ def run_gate2_audit(
         "threshold": near_duplicate_threshold,
         "lag_overlap_threshold": lag_overlap_threshold if embedding_extractor is None else None,
         "lag_overlap_max_shift_s": 3.0 if embedding_extractor is None else None,
-        "violation": "cosine >= threshold or lag_overlap >= lag_overlap_threshold",
+        "waveform_phat_z_threshold": waveform_phat_z_threshold if embedding_extractor is None else None,
+        "waveform_phat_band_hz": [120.0, 4500.0] if embedding_extractor is None else None,
+        "waveform_phat_directions": ["forward", "reversed"] if embedding_extractor is None else None,
+        "violation": "cosine >= threshold or lag_overlap >= lag_overlap_threshold or waveform_phat_z >= waveform_phat_z_threshold",
         "status": (
             GATE2_EMPIRICAL_CALIBRATION["status"]
             if is_calibrated_builtin
@@ -1252,16 +1395,21 @@ def run_gate2_audit(
         "calibration": calibration,
         "near_duplicate_threshold": near_duplicate_threshold,
         "lag_overlap_threshold": lag_overlap_threshold if embedding_extractor is None else None,
+        "waveform_phat_z_threshold": waveform_phat_z_threshold if embedding_extractor is None else None,
         "max_cross_class_sim": max_class,
         "max_cross_split_sim": max_split,
         "max_lag_overlap_sim": max_lag_sim,
         "max_cross_class_lag_sim": max_class_lag,
         "max_cross_split_lag_sim": max_split_lag,
+        "max_waveform_phat_z": round(max_phat_z, 4) if max_phat_z is not None else None,
+        "max_cross_class_phat_z": round(max_class_phat_z, 4) if max_class_phat_z is not None else None,
+        "max_cross_split_phat_z": round(max_split_phat_z, 4) if max_split_phat_z is not None else None,
         "max_cross_class_similarity": max_class,
         "max_cross_split_similarity": max_split,
         "flagged_cross_class_pairs": cross_class,
         "flagged_cross_split_pairs": cross_split,
         "flagged_lag_overlap_pairs": lag_overlaps,
+        "flagged_waveform_phat_pairs": waveform_phat_overlaps,
         "lag_overlap_flags": lag_overlaps,
         "cross_split_sha256_duplicates": hash_duplicates,
         "cross_split_family_overlaps": family_overlaps,
@@ -1277,8 +1425,9 @@ def audit_public_diagnostic_eval_overlap(
     *,
     near_duplicate_threshold: float = GATE2_CALIBRATED_THRESHOLD,
     lag_overlap_threshold: float = GATE2_LAG_OVERLAP_THRESHOLD,
+    waveform_phat_z_threshold: float = GATE2_WAVEFORM_PHAT_Z_THRESHOLD,
 ) -> dict[str, Any]:
-    """Ensure ZERO public diagnostic WAVs share audio with blind eval_public or sealed test_hidden clips."""
+    """Ensure ZERO public diagnostic WAVs share audio (cosine, lag envelope, or fwd/rev GCC-PHAT) with blind eval_public or sealed test_hidden clips."""
     if not public_diag_items or not blind_eval_items:
         return {
             "passed": True,
@@ -1286,22 +1435,25 @@ def audit_public_diagnostic_eval_overlap(
             "n_blind_eval_items": len(blind_eval_items),
             "max_cosine_sim": None,
             "max_lag_overlap_sim": None,
+            "max_waveform_phat_z": None,
             "flagged_pairs": [],
         }
-    diag_desc, diag_env, diag_sha = [], [], []
+    diag_desc, diag_env, diag_sha, diag_audios = [], [], [], []
     for item in public_diag_items:
         p = Path(item["audio_path"])
         a, sr = decode_audio_float64(p)
         diag_desc.append(_extract_gate2_descriptor(a, sr))
         diag_env.append(_extract_gate2_lag_envelope(a, sr))
+        diag_audios.append((a, sr))
         with p.open("rb") as fh:
             diag_sha.append(hashlib.file_digest(fh, "sha256").hexdigest())
-    eval_desc, eval_env, eval_sha = [], [], []
+    eval_desc, eval_env, eval_sha, eval_audios = [], [], [], []
     for item in blind_eval_items:
         p = Path(item["audio_path"])
         a, sr = decode_audio_float64(p)
         eval_desc.append(_extract_gate2_descriptor(a, sr))
         eval_env.append(_extract_gate2_lag_envelope(a, sr))
+        eval_audios.append((a, sr))
         with p.open("rb") as fh:
             eval_sha.append(hashlib.file_digest(fh, "sha256").hexdigest())
 
@@ -1312,21 +1464,36 @@ def audit_public_diagnostic_eval_overlap(
     n_d = len(diag_env)
     lag_mat = all_lag[:n_d, n_d:]
 
+    all_fwd, all_rev, phat_nfft = _precompute_gate2_phat_spectra(diag_audios + eval_audios)
+    eval_fwd_conj = np.conj(all_fwd[n_d:])
+    eval_rev_conj = np.conj(all_rev[n_d:])
+    phat_mat = np.zeros((n_d, len(eval_audios)), dtype=np.float64)
+    for i in range(n_d):
+        phat_mat[i] = _max_phat_z_row_vs_cols(all_fwd[i], eval_fwd_conj, eval_rev_conj, phat_nfft)
+
     flagged: list[dict[str, Any]] = []
     max_cos = float(cos_mat.max())
     max_lag = float(lag_mat.max())
+    max_phat = float(phat_mat.max())
     for i, di in enumerate(public_diag_items):
         for j, ej in enumerate(blind_eval_items):
             exact = diag_sha[i] == eval_sha[j]
             c_val = 1.0 if exact else float(cos_mat[i, j])
             l_val = 1.0 if exact else float(lag_mat[i, j])
-            if exact or c_val >= near_duplicate_threshold or l_val >= lag_overlap_threshold:
+            p_val = float(phat_mat[i, j])
+            if (
+                exact
+                or c_val >= near_duplicate_threshold
+                or l_val >= lag_overlap_threshold
+                or p_val >= waveform_phat_z_threshold
+            ):
                 flagged.append({
                     "diagnostic_item_id": str(di.get("item_id")),
                     "eval_item_id": str(ej.get("item_id")),
                     "eval_split": str(ej.get("split")),
                     "cosine_similarity": round(c_val, 6),
                     "lag_overlap_similarity": round(l_val, 6),
+                    "waveform_phat_z": round(p_val, 4),
                     "exact_sha256": exact,
                 })
     return {
@@ -1335,6 +1502,8 @@ def audit_public_diagnostic_eval_overlap(
         "n_blind_eval_items": len(blind_eval_items),
         "max_cosine_sim": round(max_cos, 6),
         "max_lag_overlap_sim": round(max_lag, 6),
+        "max_waveform_phat_z": round(max_phat, 4),
+        "waveform_phat_z_threshold": waveform_phat_z_threshold,
         "flagged_pairs": flagged,
     }
 

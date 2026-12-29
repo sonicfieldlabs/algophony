@@ -1011,10 +1011,11 @@ def _wk_linear_env_lock(
     target_dr_db: float = 4.2,
     fc_hz: float = 2.0,
     hp_hz: float = 0.14,
-    mod_strength: float = 0.90,
+    mod_strength: float = 0.995,
     passes: int = 2,
-    max_frame_gain_db: float = 14.0,
+    max_frame_gain_db: float = 16.0,
     p05_ratio: float = 0.66,
+    mod_slope: float = 2.4,
 ) -> np.ndarray:
     """Bounded <20 Hz envelope modulation PSD, DR & independent p05-tail standardization.
 
@@ -1036,7 +1037,7 @@ def _wk_linear_env_lock(
     pad_f = min(32, max(4, n_frames // 4))
     n_pad = n_frames + 2 * pad_f
     fm = np.fft.rfftfreq(n_pad, d=hop / sr)
-    target_psd = (1.0 / (1.0 + (fm / fc_hz) ** 2.4)) * ((fm**2) / (fm**2 + hp_hz**2))
+    target_psd = (1.0 / (1.0 + (fm / fc_hz) ** float(mod_slope))) * ((fm**2) / (fm**2 + hp_hz**2))
     target_psd[0] = 0.0
     ac = fm > 0
 
@@ -1067,7 +1068,7 @@ def _wk_linear_env_lock(
         meas_smooth = uniform_filter1d(np.abs(E) ** 2, size=5, mode="nearest") + 1e-9
         target_scaled = target_psd * (float(np.sum(meas_smooth[ac])) / max(float(np.sum(target_psd[ac])), 1e-12))
         ratio = np.ones_like(fm)
-        ratio[ac] = np.clip(np.sqrt(target_scaled[ac] / meas_smooth[ac]), 0.10, 7.0)
+        ratio[ac] = np.clip(np.sqrt(target_scaled[ac] / meas_smooth[ac]), 0.02, 7.0)
         dev_eq = np.fft.irfft(E * ((1.0 - mod_strength) + mod_strength * ratio), n=n_pad)[pad_f : pad_f + n_frames]
         dev_eq -= float(np.median(dev_eq))
         eq_dr0 = max(float(np.percentile(dev_eq, 95) - np.percentile(dev_eq, 10)), 0.35)
@@ -1098,6 +1099,7 @@ def _modulation_and_dr_norm(
     mod_strength: float = 0.992,
     passes: int = 3,
     max_frame_gain_db: float = 10.0,
+    mod_slope: float = 2.4,
 ) -> np.ndarray:
     """Class-blind bounded <20 Hz 1-D log-envelope modulation-spectrum & DR standardization."""
     from scipy.ndimage import uniform_filter1d
@@ -1114,7 +1116,7 @@ def _modulation_and_dr_norm(
     pad_f = min(32, max(4, n_frames // 4))
     n_pad = n_frames + 2 * pad_f
     fm = np.fft.rfftfreq(n_pad, d=hop / sr)
-    target_psd = (1.0 / (1.0 + (fm / fc_hz) ** 2.4)) * ((fm**2) / (fm**2 + hp_hz**2))
+    target_psd = (1.0 / (1.0 + (fm / fc_hz) ** float(mod_slope))) * ((fm**2) / (fm**2 + hp_hz**2))
     target_psd[0] = 0.0
     ac = fm > 0
 
@@ -1145,7 +1147,7 @@ def _modulation_and_dr_norm(
         meas_smooth = uniform_filter1d(np.abs(E) ** 2, size=5, mode="nearest") + 1e-9
         target_scaled = target_psd * (float(np.sum(meas_smooth[ac])) / max(float(np.sum(target_psd[ac])), 1e-12))
         ratio = np.ones_like(fm)
-        ratio[ac] = np.clip(np.sqrt(target_scaled[ac] / meas_smooth[ac]), 0.10, 7.0)
+        ratio[ac] = np.clip(np.sqrt(target_scaled[ac] / meas_smooth[ac]), 0.02, 7.0)
         dev_eq = np.fft.irfft(E * ((1.0 - mod_strength) + mod_strength * ratio), n=n_pad)[pad_f : pad_f + n_frames]
         dev_eq -= float(np.median(dev_eq))
         eq_dr0 = max(float(np.percentile(dev_eq, 95) - np.percentile(dev_eq, 10)), 0.35)
@@ -1162,6 +1164,52 @@ def _modulation_and_dr_norm(
         gain_db = uniform_filter1d(
             np.interp(sample_idx, centers, gain_frames_db), size=max(16, round(sr * 0.025)), mode="reflect"
         )
+        out = out * (10.0 ** (gain_db / 20.0))[:, None]
+    return out
+
+
+def _lock_short_term_lra(
+    audio: np.ndarray,
+    sr: int,
+    target_lra_db: float,
+    *,
+    passes: int = 6,
+    max_gain_db: float = 6.0,
+) -> np.ndarray:
+    """Lock 3.0-second sliding short-term loudness range (LRA, p95-p10) to target_lra_db.
+
+    Eliminates slow macro-swell separation (e.g. 0.1-0.33 Hz neural drift in EBU R128 LRA)
+    while keeping short-term envelope modulation (>0.5 Hz), crest, and spectrum intact.
+    """
+    from scipy.ndimage import uniform_filter1d
+
+    out = (audio if audio.ndim == 2 else audio[:, None]).astype(np.float64, copy=True)
+    n = out.shape[0]
+    win = round(3.0 * sr)
+    hop = round(0.50 * sr)
+    if n < win + hop * 2 or target_lra_db <= 0.05:
+        return out
+    starts = np.arange(0, n - win + 1, hop)
+    centers = (starts + win // 2).astype(np.float64)
+    sample_idx = np.arange(n, dtype=np.float64)
+    smooth_s = max(16, round(0.80 * sr))
+
+    for _ in range(passes):
+        mono = downmix_mono(out)[:, 0]
+        cs = np.concatenate([[0.0], np.cumsum(mono * mono)])
+        blk_rms = np.sqrt(np.maximum((cs[starts + win] - cs[starts]) / float(win), 1e-24))
+        blk_db = 20.0 * np.log10(blk_rms)
+        med = float(np.median(blk_db))
+        dev = blk_db - med
+        cur_lra = float(np.percentile(dev, 95) - np.percentile(dev, 10))
+        if cur_lra < 0.03:
+            break
+        if abs(cur_lra - target_lra_db) <= 0.015:
+            break
+        # Gently steer block deviations toward target_lra_db with damping to converge smoothly
+        scale = float(np.clip(target_lra_db / cur_lra, 0.20, 3.0))
+        gain_blk = np.clip(0.85 * (scale - 1.0) * dev, -max_gain_db, max_gain_db)
+        gain_db = uniform_filter1d(np.interp(sample_idx, centers, gain_blk), size=smooth_s, mode="reflect")
         out = out * (10.0 ** (gain_db / 20.0))[:, None]
     return out
 
@@ -1214,33 +1262,56 @@ def _derive_v2_targets(
     carries zero pair, class, or bin-exclusion information across splits.
     """
     rng_p = np.random.default_rng([item_seed, 77])
-    tc = float(rng_p.uniform(9.2, 11.4))
-    tdr = float(rng_p.uniform(3.2, 5.8))
-    fc_p = float(rng_p.uniform(1.0, 3.4))
+    tc = float(rng_p.uniform(9.6, 11.0))
+    tdr = float(rng_p.uniform(3.8, 5.2))
+    fc_p = float(rng_p.uniform(1.4, 2.8))
+    hp_hz = float(rng_p.uniform(0.18, 0.55))
+    mod_slope = float(rng_p.uniform(1.8, 3.2))
+    target_lra_db = float(rng_p.uniform(0.32, 0.68))
     item_lufs_offset = 0.0
-    p05_ratio = float(rng_p.uniform(0.54, 0.80))
-    edge_s_db = -1.8 + float(rng_p.uniform(-1.0, 1.0))
-    edge_e_db = -1.8 + float(rng_p.uniform(-1.0, 1.0))
-    pk_db = (pink_floor_rel_db + float(rng_p.uniform(-1.5, 1.5))) if pink_floor_rel_db is not None else None
-    lo_db = (lo_stopband_rel_db + float(rng_p.uniform(-1.5, 1.5))) if lo_stopband_rel_db is not None else None
-    hi_db = (hi_thermal_rel_db + float(rng_p.uniform(-1.5, 1.5))) if hi_thermal_rel_db is not None else None
+    p05_ratio = float(rng_p.uniform(0.48, 0.84))
+    edge_s_db = -1.8
+    edge_e_db = -1.8
+    pk_db = (pink_floor_rel_db + float(rng_p.uniform(-2.5, 2.5))) if pink_floor_rel_db is not None else None
+    lo_db = float(lo_stopband_rel_db) if lo_stopband_rel_db is not None else None
+    hi_db = float(hi_thermal_rel_db) if hi_thermal_rel_db is not None else None
 
     lo_safe = max(config.hpf_hz * 1.04, 40.0)
     hi_safe = min(config.lpf_hz * 0.992, 0.45 * config.sample_rate)
     anchors = np.geomspace(lo_safe, hi_safe, 36)
     rng_b = np.random.default_rng([item_seed, 501])
-    tilt = float(rng_b.uniform(-1.6, 1.6))
+    tilt = float(rng_b.uniform(-1.4, 1.4))
     u = np.linspace(0.0, 1.0, len(anchors))
     wiggle = (
-        float(rng_b.uniform(-1.1, 1.1)) * np.cos(np.pi * u)
-        + float(rng_b.uniform(-0.85, 0.85)) * np.cos(2.0 * np.pi * u)
-        + float(rng_b.uniform(-0.65, 0.65)) * np.cos(3.0 * np.pi * u)
+        float(rng_b.uniform(-1.0, 1.0)) * np.cos(np.pi * u)
+        + float(rng_b.uniform(-0.8, 0.8)) * np.cos(2.0 * np.pi * u)
+        + float(rng_b.uniform(-0.6, 0.6)) * np.cos(3.0 * np.pi * u)
+        + float(rng_b.uniform(-0.6, 0.6)) * np.cos(4.0 * np.pi * u)
     )
     tgt_db = 10.0 * np.log10(1.0 / anchors) + tilt * np.log2(anchors / 1000.0) + wiggle
+    allpass_sections = [
+        (
+            float(np.exp(rng_b.uniform(math.log(180.0), math.log(min(4400.0, 0.44 * config.sample_rate))))),
+            float(rng_b.uniform(0.85, 0.96)),
+        )
+        for _ in range(12)
+    ]
+    phase_decorr = {
+        "wow_rate": float(rng_b.uniform(0.992, 1.008)),
+        "wow_amp_ms": 4.0,
+        "wow_f1": float(rng_b.uniform(0.18, 0.55)),
+        "wow_ph1": float(rng_b.uniform(0.0, 2.0 * math.pi)),
+        "wow_f2": float(rng_b.uniform(0.55, 1.10)),
+        "wow_ph2": float(rng_b.uniform(0.0, 2.0 * math.pi)),
+        "allpass_sections": allpass_sections,
+    }
     return {
         "tc": tc,
         "tdr": tdr,
         "fc_p": fc_p,
+        "hp_hz": hp_hz,
+        "mod_slope": mod_slope,
+        "target_lra_db": target_lra_db,
         "item_lufs_offset": item_lufs_offset,
         "p05_ratio": p05_ratio,
         "edge_s_db": edge_s_db,
@@ -1250,6 +1321,7 @@ def _derive_v2_targets(
         "hi_db": hi_db,
         "anchors": anchors,
         "tgt_db": tgt_db,
+        "phase_decorr": phase_decorr,
     }
 
 
@@ -1278,12 +1350,13 @@ def sample_iid_v2_targets(
 ) -> list[dict[str, Any]]:
     """Draw n_items strictly i.i.d. uniform, class-blind, split-blind mastering targets.
 
-    Every clip receives an independent draw from the identical 13-D continuous uniform
-    distribution with ``item_lufs_offset = 0.0`` (exact -23.000 LUFS) using 256 bits of
-    unpublished OS CSPRNG entropy when ``seed`` is None. Zero stratification, zero
-    without-replacement coupling, zero class conditioning, and zero mutual information
-    between any subset of clips (provably immune to dev-bin exclusion, LUFS sorting,
-    pair linkage, and public-table inversion attacks).
+    Every clip receives an independent draw from the identical continuous uniform
+    spectral, dynamics, floor, and phase-decorrelation distribution with
+    ``item_lufs_offset = 0.0`` (exact -23.000 LUFS) using 256 bits of unpublished OS
+    CSPRNG entropy when ``seed`` is None. Zero stratification, zero
+    without-replacement coupling, zero class conditioning, and zero mastering-target
+    mutual information between any subset of clips (provably immune to dev-bin
+    exclusion, LUFS sorting, pair linkage, and public-table inversion attacks).
     """
     if n_items <= 0:
         return []
@@ -1297,28 +1370,118 @@ def sample_iid_v2_targets(
     u_ax = np.linspace(0.0, 1.0, len(anchors))
     out: list[dict[str, Any]] = []
     for _ in range(n_items):
-        tilt = float(rng.uniform(-1.6, 1.6))
+        tilt = float(rng.uniform(-1.4, 1.4))
         wiggle = (
-            float(rng.uniform(-1.1, 1.1)) * np.cos(np.pi * u_ax)
-            + float(rng.uniform(-0.85, 0.85)) * np.cos(2.0 * np.pi * u_ax)
-            + float(rng.uniform(-0.65, 0.65)) * np.cos(3.0 * np.pi * u_ax)
+            float(rng.uniform(-1.0, 1.0)) * np.cos(np.pi * u_ax)
+            + float(rng.uniform(-0.8, 0.8)) * np.cos(2.0 * np.pi * u_ax)
+            + float(rng.uniform(-0.6, 0.6)) * np.cos(3.0 * np.pi * u_ax)
+            + float(rng.uniform(-0.6, 0.6)) * np.cos(4.0 * np.pi * u_ax)
         )
         tgt_db = 10.0 * np.log10(1.0 / anchors) + tilt * np.log2(anchors / 1000.0) + wiggle
+        hi_ap = min(4400.0, 0.44 * config.sample_rate)
+        allpass_sections = [
+            (
+                float(np.exp(rng.uniform(math.log(180.0), math.log(hi_ap)))),
+                float(rng.uniform(0.85, 0.96)),
+            )
+            for _ in range(12)
+        ]
+        phase_decorr = {
+            "wow_rate": float(rng.uniform(0.992, 1.008)),
+            "wow_amp_ms": 4.0,
+            "wow_f1": float(rng.uniform(0.18, 0.55)),
+            "wow_ph1": float(rng.uniform(0.0, 2.0 * math.pi)),
+            "wow_f2": float(rng.uniform(0.55, 1.10)),
+            "wow_ph2": float(rng.uniform(0.0, 2.0 * math.pi)),
+            "allpass_sections": allpass_sections,
+        }
         out.append({
-            "tc": float(rng.uniform(9.2, 11.4)),
-            "tdr": float(rng.uniform(3.2, 5.8)),
-            "fc_p": float(rng.uniform(1.0, 3.4)),
+            "tc": float(rng.uniform(9.6, 11.0)),
+            "tdr": float(rng.uniform(3.8, 5.2)),
+            "fc_p": float(rng.uniform(1.4, 2.8)),
+            "hp_hz": float(rng.uniform(0.18, 0.55)),
+            "mod_slope": float(rng.uniform(1.8, 3.2)),
+            "target_lra_db": float(rng.uniform(0.32, 0.68)),
             "item_lufs_offset": 0.0,
-            "p05_ratio": float(rng.uniform(0.54, 0.80)),
-            "edge_s_db": float(rng.uniform(-2.8, -0.8)),
-            "edge_e_db": float(rng.uniform(-2.8, -0.8)),
-            "pk_db": float(rng.uniform(pink_floor_rel_db - 1.5, pink_floor_rel_db + 1.5)) if pink_floor_rel_db is not None else None,
-            "lo_db": float(rng.uniform(lo_stopband_rel_db - 1.5, lo_stopband_rel_db + 1.5)) if lo_stopband_rel_db is not None else None,
-            "hi_db": float(rng.uniform(hi_thermal_rel_db - 1.5, hi_thermal_rel_db + 1.5)) if hi_thermal_rel_db is not None else None,
+            "p05_ratio": float(rng.uniform(0.48, 0.84)),
+            "edge_s_db": -1.8,
+            "edge_e_db": -1.8,
+            "pk_db": float(rng.uniform(pink_floor_rel_db - 2.5, pink_floor_rel_db + 2.5)) if pink_floor_rel_db is not None else None,
+            "lo_db": float(lo_stopband_rel_db) if lo_stopband_rel_db is not None else None,
+            "hi_db": float(hi_thermal_rel_db) if hi_thermal_rel_db is not None else None,
             "anchors": anchors,
             "tgt_db": tgt_db,
+            "phase_decorr": phase_decorr,
         })
     return out
+
+
+def _apply_v2_phase_decorrelation(
+    audio: np.ndarray,
+    sr: int,
+    phase_decorr: dict[str, Any] | None,
+) -> np.ndarray:
+    """Apply perceptually transparent i.i.d. smooth micro-wow + unit-magnitude all-pass dispersion.
+
+    Breaks neural VAE upsampling stride phase lattices (e.g., 2048-sample / 21.53 Hz
+    transposed-convolution periodicity in AutoencoderOobleck decoders) that would otherwise
+    enable cross-split GCC-PHAT identification, while leaving spectral magnitude intact
+    (|H(e^{jw})| == 1.000) and preserving exact zero-lag alignment on sealed codec controls
+    that inherit their parent clip's identical mastering targets.
+    """
+    if not phase_decorr or audio.shape[0] < 64:
+        return audio
+    n = int(audio.shape[0])
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    rate = float(phase_decorr.get("wow_rate", 1.0))
+    amp_s = float(phase_decorr.get("wow_amp_ms", 4.0)) / 1000.0
+    f1 = float(phase_decorr.get("wow_f1", 0.30))
+    ph1 = float(phase_decorr.get("wow_ph1", 0.0))
+    f2 = float(phase_decorr.get("wow_f2", 0.70))
+    ph2 = float(phase_decorr.get("wow_ph2", 0.0))
+
+    tw = t * rate + amp_s * (
+        0.65 * np.sin(2.0 * math.pi * f1 * t + ph1)
+        + 0.35 * np.sin(2.0 * math.pi * f2 * t + ph2)
+    )
+    span = float(tw[-1] - tw[0])
+    if span <= 1e-6:
+        idx = np.arange(n, dtype=np.float64)
+    else:
+        idx = (tw - tw[0]) * ((n - 1.0) / span)
+    idx = np.clip(idx, 0.0, float(n - 1))
+
+    # 4-point Catmull-Rom cubic interpolation for flat passband magnitude
+    i1 = np.floor(idx).astype(np.int64)
+    i1 = np.clip(i1, 0, n - 2)
+    u = (idx - i1)[:, None]
+    i0 = np.clip(i1 - 1, 0, n - 1)
+    i2 = np.clip(i1 + 1, 0, n - 1)
+    i3 = np.clip(i1 + 2, 0, n - 1)
+    p0, p1, p2, p3 = audio[i0], audio[i1], audio[i2], audio[i3]
+    u2 = u * u
+    u3 = u2 * u
+    y = 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * u
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3
+    )
+
+    # Cascade unit-magnitude 2nd-order all-pass sections (|H(e^{jw})| == 1.000)
+    # Reflect-pad leading 2048 samples so causal IIR startup transient never alters first/last 50 ms edges.
+    pad_ap = min(2048, max(0, n - 2))
+    if pad_ap > 0:
+        y = np.pad(y, ((pad_ap, 0), (0, 0)), mode="reflect")
+    for fc, r in phase_decorr.get("allpass_sections") or ():
+        w0 = 2.0 * math.pi * float(fc) / float(sr)
+        rr = float(r)
+        a_coef = np.array([1.0, -2.0 * rr * math.cos(w0), rr * rr], dtype=np.float64)
+        b_coef = np.array([rr * rr, -2.0 * rr * math.cos(w0), 1.0], dtype=np.float64)
+        y = signal.lfilter(b_coef, a_coef, y, axis=0)
+    if pad_ap > 0:
+        y = y[pad_ap:]
+    return y
 
 
 # Backward-compatible alias pointing to the unstratified strictly i.i.d. sampler
@@ -1358,7 +1521,7 @@ def sanitize_single_v2(
             hpf_hz=config.hpf_hz,
             lpf_hz=config.lpf_hz,
             fir_taps=511,
-            hpf_order=6,
+            hpf_order=10,
             reflect_pad=True,
         )
 
@@ -1418,6 +1581,9 @@ def sanitize_single_v2(
     tc, tdr, fc_p = tgt["tc"], tgt["tdr"], tgt["fc_p"]
     anchors, tgt_db = tgt["anchors"], tgt["tgt_db"]
 
+    # Role-independent i.i.d. smooth micro-wow + unit-magnitude all-pass phase dispersion
+    buf = _apply_v2_phase_decorrelation(buf, config.sample_rate, tgt.get("phase_decorr"))
+
     if reference_tilt_strength > 0:
         eq_str = min(1.0, float(reference_tilt_strength) / 0.96)
         buf = _bp(
@@ -1426,16 +1592,20 @@ def sanitize_single_v2(
             )
         )
 
-    sos_hpf_clean = signal.butter(6, config.hpf_hz, btype="highpass", fs=config.sample_rate, output="sos")
-    anti_spill_hz = min(config.lpf_hz + 800.0, 0.45 * config.sample_rate)
-    sos_lpf_clean = signal.butter(6, anti_spill_hz, btype="lowpass", fs=config.sample_rate, output="sos")
+    sos_hpf_clean = signal.butter(10, config.hpf_hz, btype="highpass", fs=config.sample_rate, output="sos")
+    anti_spill_hz = min(config.lpf_hz + 350.0, 0.45 * config.sample_rate)
+    sos_lpf_clean = signal.butter(8, anti_spill_hz, btype="lowpass", fs=config.sample_rate, output="sos")
 
     if match_pair_crest:
+        hp_mod = float(tgt.get("hp_hz", 0.28))
+        slope_mod = float(tgt.get("mod_slope", 2.4))
         buf = _modulation_and_dr_norm(
             lookahead_crest_limiter(buf, config.sample_rate, tc),
             config.sample_rate,
             target_dr_db=tdr,
             fc_hz=fc_p,
+            hp_hz=hp_mod,
+            mod_slope=slope_mod,
             passes=3,
         )
         if reference_tilt_strength > 0:
@@ -1445,26 +1615,63 @@ def sanitize_single_v2(
                 )
             )
         buf = lookahead_crest_limiter(
-            _modulation_and_dr_norm(buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, passes=2),
+            _modulation_and_dr_norm(
+                buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, hp_hz=hp_mod, mod_slope=slope_mod, passes=2
+            ),
             config.sample_rate,
             tc,
         )
         p05_ratio = float(tgt.get("p05_ratio", 0.66))
         buf = lookahead_crest_limiter(
-            _wk_linear_env_lock(buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, passes=2, p05_ratio=p05_ratio),
+            _wk_linear_env_lock(
+                buf,
+                config.sample_rate,
+                target_dr_db=tdr,
+                fc_hz=fc_p,
+                hp_hz=hp_mod,
+                mod_slope=slope_mod,
+                passes=2,
+                p05_ratio=p05_ratio,
+            ),
             config.sample_rate,
             tc,
         )
         if reference_tilt_strength > 0:
             buf = _smooth_macro_psd_eq(
-                buf, config.sample_rate, config.hpf_hz, config.lpf_hz, tgt_db, anchors, max_gain_db=4.0, passes=2
+                buf, config.sample_rate, config.hpf_hz, config.lpf_hz, tgt_db, anchors, max_gain_db=6.0, passes=3
             )
         buf = signal.sosfiltfilt(sos_lpf_clean, signal.sosfiltfilt(sos_hpf_clean, buf, axis=0), axis=0)
         buf = lookahead_crest_limiter(buf, config.sample_rate, tc)
-        buf = _wk_linear_env_lock(buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, passes=2, p05_ratio=p05_ratio)
+        buf = _wk_linear_env_lock(
+            buf,
+            config.sample_rate,
+            target_dr_db=tdr,
+            fc_hz=fc_p,
+            hp_hz=hp_mod,
+            mod_slope=slope_mod,
+            passes=2,
+            p05_ratio=p05_ratio,
+        )
         buf = lookahead_crest_limiter(buf, config.sample_rate, tc)
-        # Remove subtle lookahead intermodulation sidebands above lpf_hz without disturbing passband crest
-        buf = signal.sosfiltfilt(sos_lpf_clean, buf, axis=0)
+        if reference_tilt_strength > 0:
+            buf = _smooth_macro_psd_eq(
+                buf,
+                config.sample_rate,
+                config.hpf_hz,
+                config.lpf_hz,
+                tgt_db,
+                anchors,
+                max_gain_db=6.0,
+                passes=4,
+                half_oct=0.08,
+                blur_w=0.05,
+            )
+            buf = _bp(buf)
+            buf = lookahead_crest_limiter(buf, config.sample_rate, tc)
+        # Remove subtle lookahead intermodulation sidebands below hpf_hz (50/60 Hz hum) & above lpf_hz
+        buf = signal.sosfiltfilt(sos_lpf_clean, signal.sosfiltfilt(sos_hpf_clean, buf, axis=0), axis=0)
+        if tgt.get("target_lra_db") is not None:
+            buf = _lock_short_term_lra(buf, config.sample_rate, float(tgt["target_lra_db"]), passes=6)
     else:
         buf = _bp(buf)
 
@@ -1501,10 +1708,7 @@ def sanitize_single_v2(
             pink = np.repeat(pink, norm1.shape[1], axis=1)
         norm1 = norm1 + pink * (rms_n1 * (10.0 ** (tgt["pk_db"] / 20.0)))
     faded = apply_tukey_fades(norm1, config.sample_rate, fade_ms=config.fade_ms)
-    faded = _smooth_edge_rms_anchor_postfade(
-        faded, config.sample_rate, tgt["edge_s_db"], tgt["edge_e_db"], edge_ms=50.0, blend_ms=35.0
-    )
-    # Add stationary sub-HPF & super-LPF stopband beds AFTER edge anchoring (with matching Tukey fade)
+    # Add stationary sub-HPF & super-LPF stopband beds with matching Tukey fade
     rms_f = math.sqrt(float(np.mean(faded**2))) + 1e-12
     stop_bed = np.zeros_like(faded)
     if tgt["lo_db"] is not None:
@@ -1519,6 +1723,9 @@ def sanitize_single_v2(
         stop_bed += hi_n * (rms_f * (10.0 ** (tgt["hi_db"] / 20.0)))
     if tgt["lo_db"] is not None or tgt["hi_db"] is not None:
         faded = faded + apply_tukey_fades(stop_bed, config.sample_rate, fade_ms=config.fade_ms)
+    faded = _smooth_edge_rms_anchor_postfade(
+        faded, config.sample_rate, tgt["edge_s_db"], tgt["edge_e_db"], edge_ms=50.0, blend_ms=35.0
+    )
     faded -= np.mean(faded, axis=0, keepdims=True)
     final_buf, _, _, _, g2, lim2 = normalize_ebu_r128_two_pass(
         faded,

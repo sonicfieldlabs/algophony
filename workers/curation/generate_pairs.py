@@ -173,6 +173,22 @@ def run_pair_generation(
     if len(set(pair_ids)) != len(pair_ids):
         raise ValueError("Duplicate matched_pair_id in generation plan.")
 
+    needed_rir_pairs = sum(
+        1 for spec in target_specs
+        if str(spec.get("generation_mode", "text_to_audio")) == "rir_hybrid"
+        and (
+            allowed_providers is None
+            or (provider_override or str(spec.get("generator_id") or "el_sfx")) in allowed_providers
+            or canonical_provider_id(provider_override or str(spec.get("generator_id") or "el_sfx")) in allowed_providers
+        )
+    )
+    if not dry_run and needed_rir_pairs > 0 and len(available_rirs) < needed_rir_pairs:
+        raise FileNotFoundError(
+            f"Tier-3 rir_hybrid requires at least {needed_rir_pairs} distinct Apache-2.0 OpenSLR 28 RIR files "
+            f"(found {len(available_rirs)})."
+        )
+    rir_pair_counter = 0
+
     for spec in target_specs:
         pair_id = str(spec["matched_pair_id"])
         raw_gen_id = provider_override or str(spec.get("generator_id") or "el_sfx")
@@ -275,6 +291,15 @@ def run_pair_generation(
                     r_raw = resample_audio(r_raw, r_sr, 32000)
                 real_crop_arr, _ = select_interior_crop(r_raw, 32000, 320000, source_role="real")
 
+            pair_rir_choice: Path | None = None
+            if gen_mode == "rir_hybrid":
+                if rir_pair_counter >= len(available_rirs):
+                    raise FileNotFoundError(
+                        f"Tier-3 rir_hybrid pair {pair_id} requires an Apache-2.0 OpenSLR 28 RIR directory (--rir-dir)."
+                    )
+                pair_rir_choice = available_rirs[rir_pair_counter]
+                rir_pair_counter += 1
+
             for attempt in range(gate0_5_max_attempts):
                 attempts_used = attempt + 1
                 att_params = dict(gen_params)
@@ -287,18 +312,13 @@ def run_pair_generation(
                 ext = cand_meta.get("file_format", "wav")
                 cand_path = (audio_dir / f"{audio_id}.{ext}").resolve()
 
-                if gen_mode == "rir_hybrid" and spec.get("real_audio_path") and Path(spec["real_audio_path"]).is_file():
-                    if not available_rirs:
-                        raise FileNotFoundError(
-                            f"Tier-3 rir_hybrid pair {pair_id} requires an Apache-2.0 OpenSLR 28 RIR directory (--rir-dir)."
-                        )
-                    rir_choice = available_rirs[(int(base_seed or 0) + attempt) % len(available_rirs)]
+                if gen_mode == "rir_hybrid":
+                    assert pair_rir_choice is not None
                     hyb_path = (audio_dir / f"{audio_id}_rir_hybrid.wav").resolve()
                     hyb_info = build_rir_acoustic_hybrid(
-                        spec["real_audio_path"],
                         cand_path,
                         hyb_path,
-                        rir_path=rir_choice,
+                        rir_path=pair_rir_choice,
                         duration_s=duration_s,
                         seed=int(att_params.get("seed") or 42),
                     )
@@ -339,7 +359,11 @@ def run_pair_generation(
                 "matched_pair_id": pair_id,
                 "split": spec.get("split", "eval_public"),
                 "source_class": "synthetic",
-                "auxiliary_origin": "hybrid_composite" if gen_mode in ("inpaint_hybrid", "rir_hybrid") else "fully_synthetic",
+                "auxiliary_origin": (
+                    "hybrid_composite"
+                    if gen_mode in ("a2a_hybrid", "audio_to_audio", "inpaint_hybrid", "rir_hybrid")
+                    else "fully_synthetic"
+                ),
                 "family_id": spec.get("family_id"),
                 "source_dataset": spec.get("source_dataset"),
                 "contamination_stratum": "synthetic_generated",

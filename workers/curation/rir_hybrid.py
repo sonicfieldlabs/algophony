@@ -1,19 +1,22 @@
-"""Tier-3 Acoustic RIR Hybrid Composite Builder for The Algophony Test.
+"""Tier-3 Acoustic RIR Hybrid Builder for The Algophony Test.
 
-Constructs realistic semi-synthetic soundscapes by combining:
-  1. A real field-recording background bed (gently time-shifted/attenuated to
-     preserve continuous ambient space without duplicating the exact real twin
-     window in Gate 2's temporal descriptor), with
-  2. Neural foreground acoustic events convolved through an Apache-2.0
-     OpenSLR 28 impulse response (``_rirs_apache2_slr28``; note OpenSLR 28
-     contains both real and simulated room/outdoor responses), blended
-     seamlessly at calibrated SNR (typically -2 dB to +4 dB) with smooth
-     Tukey envelopes.
+Constructs zero-shared-waveform acoustic hybrids by convolving a neural
+soundscape (e.g., TangoFlux or MOSS SoundEffect v2.0) through a strictly
+required, distinct Apache-2.0 OpenSLR 28 impulse response
+(``_rirs_apache2_slr28``; OpenSLR 28 includes both real and simulated
+room/outdoor responses), with gentle physical air-absorption filtering on the
+reverberant early/mid reflection tail and smooth dry/wet blending.
 
-Designed so Tier-3 hybrids stay strictly inside the 50/50 primary binary pool
-(``source_class="synthetic"``, ``auxiliary_origin="hybrid_composite"``,
-``prompt_tier="tier3_hybrid"``) while avoiding Gate 2 near-duplicate flags
-against their own real twin!
+CRITICAL SECURITY INVARIANT:
+This module MUST NEVER read, mix, tile, or convolve any real corpus recording
+(neither the real twin nor any other benchmark clip). Mixing real corpus
+waveforms into synthetic clips creates a phase-correlation / time-reversed
+GCC-PHAT side channel that leaks pairings and labels across public splits.
+
+Designed so Tier-3 acoustic RIR hybrids stay strictly inside the 50/50 primary
+binary pool (``source_class="synthetic"``, ``auxiliary_origin="hybrid_composite"``,
+``prompt_tier="tier3_hybrid"``) with zero waveform overlap against every real
+and diagnostic clip in the benchmark.
 """
 
 from __future__ import annotations
@@ -60,57 +63,33 @@ def list_apache2_rirs(rir_dir: str | Path | None = None) -> list[Path]:
 
 
 def build_rir_acoustic_hybrid(
-    real_bg_path: str | Path,
     neural_fg_path: str | Path,
     out_path: str | Path,
     *,
-    rir_path: str | Path | None = None,
+    rir_path: str | Path,
     target_sr: int = 32000,
     duration_s: float = 14.0,
     seed: int = 42,
-    fg_to_bg_db: float = 1.5,
-    wet_mix: float = 0.35,
+    wet_mix: float | None = None,
 ) -> dict[str, Any]:
-    """Composite a real ambient bed + RIR-convolved neural foreground layer.
+    """Project a neural soundscape through an Apache-2.0 physical impulse response.
 
-    Uses a deterministic circular shift (> 1.5 s) + gentle low-shelf bed shaping
-    on the real background layer combined with RIR-convolved neural audio so the
-    resulting hybrid inherits realistic ambient continuity while remaining
-    temporally distinct from the exact unshifted real twin (Gate 2 safe).
+    Never reads or mixes any real corpus recording waveform. Truncates the RIR
+    to at most 0.6 s of early/mid physical reflections, applies realistic
+    air-absorption damping (8.5 kHz lowpass) to the reverberant branch, blends
+    dry + wet at a bounded physical ratio (default per-seed wet_mix in [0.40, 0.55]),
+    and writes headroom-safe 24-bit PCM WAV for downstream Sanitizer v2 mastering.
     """
+    if rir_path is None:
+        raise FileNotFoundError("build_rir_acoustic_hybrid requires an explicit Apache-2.0 rir_path.")
+    rir_file = Path(rir_path).expanduser()
+    if not rir_file.is_file():
+        raise FileNotFoundError(f"Explicit RIR file not found: {rir_file.name}")
+
     rng = np.random.default_rng(seed)
     n_target = int(round(target_sr * duration_s))
-
-    bg, bg_sr = decode_audio_float64(real_bg_path)
-    bg_m = resample_audio(downmix_mono(bg), bg_sr, target_sr)[:, 0]
-    # Tile/crop smoothly to n_target if shorter than 14s
-    if len(bg_m) < n_target:
-        # Seamless crossfade mirror-tile to avoid boundary clicks
-        reps = [bg_m]
-        cur_len = len(bg_m)
-        xf = min(int(0.25 * target_sr), len(bg_m) // 4)
-        flip = True
-        while cur_len < n_target:
-            seg = bg_m[::-1] if flip else bg_m
-            flip = not flip
-            if xf > 0 and len(reps[-1]) >= xf and len(seg) >= xf:
-                fade_out = np.linspace(1.0, 0.0, xf)
-                fade_in = np.linspace(0.0, 1.0, xf)
-                joined = reps[-1].copy()
-                joined[-xf:] = joined[-xf:] * fade_out + seg[:xf] * fade_in
-                reps[-1] = joined
-                reps.append(seg[xf:])
-                cur_len += len(seg) - xf
-            else:
-                reps.append(seg)
-                cur_len += len(seg)
-        bg_m = np.concatenate(reps)[:n_target]
-    else:
-        bg_m = bg_m[:n_target]
-
-    # Deterministic >2.0 s circular shift so temporal structure never collides in Gate 2
-    shift = int(rng.integers(int(2.0 * target_sr), max(int(2.1 * target_sr), n_target - int(2.0 * target_sr))))
-    bg_shifted = np.roll(bg_m, shift)
+    resolved_wet = float(wet_mix) if wet_mix is not None else float(rng.uniform(0.40, 0.55))
+    resolved_wet = max(0.20, min(0.80, resolved_wet))
 
     fg, fg_sr = decode_audio_float64(neural_fg_path)
     fg_m = resample_audio(downmix_mono(fg), fg_sr, target_sr)[:, 0]
@@ -120,34 +99,23 @@ def build_rir_acoustic_hybrid(
     else:
         fg_m = fg_m[:n_target]
 
-    # Optional Apache-2.0 RIR convolution on the neural foreground layer.
-    # Never silently skip an explicitly supplied rir_path that does not exist.
-    rir_used: str | None = None
-    if rir_path is not None:
-        rir_file = Path(rir_path).expanduser()
-        if not rir_file.is_file():
-            raise FileNotFoundError(f"Explicit RIR file not found: {rir_file.name}")
-        rir_raw, rir_sr = decode_audio_float64(rir_file)
-        rir_m = resample_audio(downmix_mono(rir_raw), rir_sr, target_sr)[:, 0]
-        # Truncate to max 0.6 s early/mid reflections so outdoor scenes stay crisp (not cathedral reverb)
-        rir_m = rir_m[: int(0.6 * target_sr)]
-        rir_norm = float(np.sqrt(np.sum(rir_m**2))) + 1e-12
-        rir_m = rir_m / rir_norm
-        wet = signal.oaconvolve(fg_m, rir_m, mode="full")[:n_target]
-        fg_m = (1.0 - wet_mix) * fg_m + wet_mix * wet
-        rir_used = rir_file.name
+    rir_raw, rir_sr = decode_audio_float64(rir_file)
+    rir_m = resample_audio(downmix_mono(rir_raw), rir_sr, target_sr)[:, 0]
+    # Truncate to max 0.6 s early/mid reflections so outdoor scenes stay grounded (not cathedral tails)
+    rir_m = rir_m[: int(0.6 * target_sr)]
+    rir_norm = float(np.sqrt(np.sum(rir_m**2))) + 1e-12
+    rir_m = rir_m / rir_norm
 
-    # Band-clean both layers to match natural mid-air coupling and balance RMS
-    bg_clean = apply_band_filters(bg_shifted[:, None], target_sr, hpf_hz=60.0, lpf_hz=11000.0)[:, 0]
-    fg_clean = apply_band_filters(fg_m[:, None], target_sr, hpf_hz=60.0, lpf_hz=11000.0)[:, 0]
+    wet_raw = signal.oaconvolve(fg_m, rir_m, mode="full")[:n_target]
+    # Physical air absorption on reflected path
+    wet_damped = apply_band_filters(wet_raw[:, None], target_sr, hpf_hz=60.0, lpf_hz=8500.0)[:, 0]
+    dry_clean = apply_band_filters(fg_m[:, None], target_sr, hpf_hz=60.0, lpf_hz=11000.0)[:, 0]
 
-    bg_rms = math.sqrt(float(np.mean(bg_clean**2))) + 1e-12
-    fg_rms = math.sqrt(float(np.mean(fg_clean**2))) + 1e-12
-    bg_u = bg_clean / bg_rms
-    fg_u = fg_clean / fg_rms
+    dry_rms = math.sqrt(float(np.mean(dry_clean**2))) + 1e-12
+    wet_rms = math.sqrt(float(np.mean(wet_damped**2))) + 1e-12
+    wet_matched = wet_damped * (dry_rms / wet_rms)
 
-    fg_gain = 10.0 ** (fg_to_bg_db / 20.0)
-    mix = bg_u + fg_gain * fg_u
+    mix = (1.0 - resolved_wet) * dry_clean + resolved_wet * wet_matched
     peak = float(np.max(np.abs(mix))) + 1e-12
     mix = (mix / peak) * 0.50  # generous headroom before sanitizer EBU R128 pass
 
@@ -160,8 +128,7 @@ def build_rir_acoustic_hybrid(
         "sha256": sha,
         "sample_rate_hz": target_sr,
         "duration_s": round(len(mix) / target_sr, 6),
-        "rir_name": rir_used,
-        "fg_to_bg_db": fg_to_bg_db,
-        "wet_mix": wet_mix,
-        "bg_shift_samples": shift,
+        "rir_name": rir_file.name,
+        "wet_mix": round(resolved_wet, 4),
+        "real_waveform_mixed": False,
     }

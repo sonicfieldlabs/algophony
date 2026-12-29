@@ -52,7 +52,6 @@ from workers.analysis.sanitize import (
 )
 from workers.analysis.shortcut_audit import (
     EmbeddingExtractor,
-    _extract_gate2_lag_envelope,
     run_full_shortcut_audit,
 )
 from workers.report_identity import build_blind_item_id
@@ -281,80 +280,76 @@ def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any
     return _walk(summary)
 
 
-def _extract_fine_10ms_envelope(audio: Any, sr: int) -> Any:
-    """Double-centered 20 ms window / 10 ms hop 12-band passband log-energy for fine lag verification."""
-    import numpy as np
-
-    x = audio[:, 0] if getattr(audio, "ndim", 1) == 2 else audio
-    win = max(64, round(0.020 * sr))
-    hop = max(32, round(0.010 * sr))
-    n_f = 1 + (len(x) - win) // hop
-    if n_f < 20:
-        return np.zeros((0, 12), dtype=np.float64)
-    hann = np.hanning(win)
-    freqs = np.fft.rfftfreq(win, 1.0 / sr)
-    edges = np.geomspace(120.0, min(4400.0, 0.45 * sr), 13)
-    masks = [(freqs >= edges[i]) & (freqs < edges[i + 1]) for i in range(12)]
-    mat = np.zeros((n_f, 12), dtype=np.float64)
-    for i in range(n_f):
-        seg = x[i * hop : i * hop + win] * hann
-        p = np.abs(np.fft.rfft(seg)) ** 2
-        for b, m in enumerate(masks):
-            mat[i, b] = math.log10(float(np.mean(p[m])) + 1e-12) if np.any(m) else 0.0
-    mat -= mat.mean(axis=0, keepdims=True)
-    mat -= mat.mean(axis=1, keepdims=True)
-    return mat
-
-
 def _verify_zero_lag_waveform_alignment(
     path_a: Path,
     path_b: Path,
     *,
-    min_corr: float = 0.50,
-    max_lag_frames: int = 60,
+    max_lag_ms: float = 2.0,
+    min_phat_z: float = 15.0,
+    max_shift_s: float = 0.5,
 ) -> tuple[bool, float]:
-    """Verify two sanitized WAVs peak strictly at exact zero lag (rejecting >= 25 ms shifts).
+    """Verify two sanitized WAVs align strictly at zero lag via band-limited GCC-PHAT.
 
-    Stage 1 (25 ms hop): requires exact best_lag == 0 AND either strong correlation (>= 0.50)
-    or a statistically sharp zero-lag peak (corr >= 0.10, z >= 2.8 vs |lag| >= 4).
-    Stage 2 (10 ms hop): whenever measurable fine-envelope correlation is present (>= 0.05),
-    additionally requires exact best_lag_10ms == 0 so 25 ms and 50 ms shifts are strictly rejected.
+    Computes passband-limited (100-4600 Hz) Generalized Cross-Correlation with
+    Phase Transform (GCC-PHAT) over +/- max_shift_s (default +/- 0.5 s).
+    Requires:
+      1. Peak lag |best_lag| <= max_lag_ms (default 2.0 ms, i.e. <= 64 samples at
+         32 kHz), accepting genuine zero-lag neural codec round-trips (0.00 ms)
+         while rejecting >= 2 ms zero-padded or circularly shifted copies (including
+         +/- 25 ms and +/- 50 ms shifts) at 100% specificity.
+      2. Sharpness z-score >= min_phat_z (default 15.0) relative to off-peak lags
+         (|lag - best_lag| > 10 ms), rejecting unrelated waveforms.
     """
     import numpy as np
 
     a, sr_a = decode_audio_float64(path_a)
     b, sr_b = decode_audio_float64(path_b)
-    if sr_a != sr_b or a.shape[0] != b.shape[0]:
+    if sr_a != sr_b or a.shape[0] != b.shape[0] or a.shape[0] < 1024:
         return False, 0.0
 
-    def _scan(ea: np.ndarray, eb: np.ndarray, max_l: int, off_min: int) -> tuple[float, int, float, float]:
-        t = min(ea.shape[0], eb.shape[0])
-        if t < 20:
-            return 0.0, 999, 0.0, 0.0
-        ea_t, eb_t = ea[:t], eb[:t]
-        lag_lim = min(max_l, max(off_min + 2, t // 4))
-        corrs: dict[int, float] = {}
-        for lag in range(-lag_lim, lag_lim + 1):
-            x, y = (ea_t[lag:], eb_t[: t - lag]) if lag >= 0 else (ea_t[: t + lag], eb_t[-lag:])
-            xf, yf = x.ravel(), y.ravel()
-            na, nb = float(np.linalg.norm(xf)), float(np.linalg.norm(yf))
-            corrs[lag] = float(np.dot(xf, yf) / (na * nb)) if (na >= 1e-8 and nb >= 1e-8) else 0.0
-        z0 = corrs[0]
-        bl = max(corrs, key=lambda k: corrs[k])
-        bc = corrs[bl]
-        off = np.array([v for k, v in corrs.items() if abs(k) >= off_min], dtype=np.float64)
-        z = (z0 - float(off.mean())) / max(float(off.std()), 1e-6) if off.size else 0.0
-        return z0, bl, z, bc
+    xa = a[:, 0].astype(np.float64) if a.ndim == 2 else a.astype(np.float64)
+    xb = b[:, 0].astype(np.float64) if b.ndim == 2 else b.astype(np.float64)
+    if not (np.isfinite(xa).all() and np.isfinite(xb).all()):
+        return False, 0.0
 
-    z0_25, bl_25, z_25, _ = _scan(_extract_gate2_lag_envelope(a, sr_a), _extract_gate2_lag_envelope(b, sr_b), max_lag_frames, 4)
-    if bl_25 != 0 or not (z0_25 >= min_corr or (z0_25 >= 0.10 and z_25 >= 2.8)):
-        return False, float(z0_25)
+    n_lin = len(xa) + len(xb) - 1
+    nfft = 1 << (n_lin - 1).bit_length()
+    X = np.fft.rfft(xa, n=nfft)
+    Y = np.fft.rfft(xb, n=nfft)
+    R = X * np.conj(Y)
 
-    # Fine 10 ms hop check rejects 25 ms / 50 ms shifts whenever fine envelope has a real peak
-    _, bl_10, _, bc_10 = _scan(_extract_fine_10ms_envelope(a, sr_a), _extract_fine_10ms_envelope(b, sr_b), 20, 6)
-    if bc_10 >= 0.08 and bl_10 != 0:
-        return False, float(z0_25)
-    return True, float(z0_25)
+    freqs = np.fft.rfftfreq(nfft, 1.0 / float(sr_a))
+    mask = (freqs >= 100.0) & (freqs <= min(4600.0, 0.45 * sr_a))
+    if not np.any(mask):
+        return False, 0.0
+    mag = np.abs(R[mask])
+    rms_mag = float(np.sqrt(np.mean(mag * mag)))
+    if rms_mag < 1e-18:
+        return False, 0.0
+
+    W = np.zeros_like(R)
+    W[mask] = R[mask] / (mag + 0.05 * rms_mag + 1e-18)
+    cc = np.fft.irfft(W, n=nfft)
+
+    max_s = min(int(round(max_shift_s * sr_a)), len(xa) // 2)
+    if max_s < 16:
+        return False, 0.0
+    cc_shift = np.concatenate([cc[-max_s:], cc[: max_s + 1]])
+    lags = np.arange(-max_s, max_s + 1)
+    abs_cc = np.abs(cc_shift)
+    idx = int(np.argmax(abs_cc))
+    peak = float(abs_cc[idx])
+    best_lag = int(lags[idx])
+
+    excl = max(16, int(round(0.010 * sr_a)))
+    off = abs_cc[np.abs(lags - best_lag) > excl]
+    if off.size < 16:
+        return False, 0.0
+    z = (peak - float(off.mean())) / max(float(off.std()), 1e-12)
+
+    tol_samples = int(round(max_lag_ms * sr_a / 1000.0))
+    aligned = bool(abs(best_lag) <= tol_samples and z >= min_phat_z)
+    return aligned, round(float(z), 4)
 
 
 def _export_webdataset_tar(split_dir: Path, records: list[dict[str, Any]], tar_path: Path) -> str:
@@ -1233,6 +1228,10 @@ def _build_bundle(
             "gate2_max_cross_split_similarity": gate2["max_cross_split_sim"],
             "gate2_max_cross_class_lag_sim": gate2.get("max_cross_class_lag_sim"),
             "gate2_max_cross_split_lag_sim": gate2.get("max_cross_split_lag_sim"),
+            "gate2_max_waveform_phat_z": gate2.get("max_waveform_phat_z"),
+            "gate2_max_cross_class_phat_z": gate2.get("max_cross_class_phat_z"),
+            "gate2_max_cross_split_phat_z": gate2.get("max_cross_split_phat_z"),
+            "gate2_waveform_phat_z_threshold": gate2.get("waveform_phat_z_threshold"),
             "gate2_ablation_16k_mono_passed": gate2["ablation_16k_mono_passed"],
             "gate2_ablation_16k_mono_status": gate2["ablation_16k_mono_status"],
             "gate2_ablation_16k_mono_pooled_permutation_qualified": bool(ab16.get("pooled_permutation_qualified")),
