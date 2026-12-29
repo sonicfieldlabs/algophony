@@ -1181,6 +1181,99 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate impulse-response content"):
                 preassign_unique_rirs(specs[:2], sorted(dup_dir.glob("*.wav")))
 
+            # 4. Missing RIR hash and conflicting nested adapter_parameters in checkpoints MUST be rejected
+            ckpt_file = tdir / "resume_out" / "pair_generations.jsonl"
+            orig_lines = [json.loads(l) for l in ckpt_file.read_text().splitlines() if l.strip()]
+
+            # Case 4a: strip both top-level and nested rir_sha256
+            missing_hash_dir = tdir / "bad_missing_hash"
+            missing_hash_dir.mkdir()
+            bad_rows = [dict(r) for r in orig_lines]
+            bad_rows[0] = dict(bad_rows[0])
+            bad_rows[0].pop("rir_sha256", None)
+            bad_rows[0]["adapter_parameters"] = {
+                k: v for k, v in (bad_rows[0].get("adapter_parameters") or {}).items() if k != "rir_sha256"
+            }
+            bad_ckpt = missing_hash_dir / "pair_generations.jsonl"
+            bad_ckpt.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n")
+            with self.assertRaisesRegex(ValueError, "RIR SHA-256 missing or mismatched"):
+                run_pair_generation(specs, output_dir=missing_hash_dir, checkpoint_path=bad_ckpt, rir_dir=rir_dir)
+
+            # Case 4b: keep top-level rir_name/rir_sha256 valid but corrupt nested adapter_parameters
+            conflict_dir = tdir / "bad_nested_conflict"
+            conflict_dir.mkdir()
+            conf_rows = [dict(r) for r in orig_lines]
+            conf_rows[0] = dict(conf_rows[0])
+            conf_rows[0]["adapter_parameters"] = {
+                **(conf_rows[0].get("adapter_parameters") or {}),
+                "rir_name": "slr28_rir_05.wav",
+            }
+            conf_ckpt = conflict_dir / "pair_generations.jsonl"
+            conf_ckpt.write_text("\n".join(json.dumps(r) for r in conf_rows) + "\n")
+            with self.assertRaisesRegex(ValueError, "Conflicting top-level and nested RIR names"):
+                run_pair_generation(specs, output_dir=conflict_dir, checkpoint_path=conf_ckpt, rir_dir=rir_dir)
+
+            # 5. Normal release builder CLI must preserve execution provenance + both audio hashes strictly in sealed/
+            src_real = tdir / "real_src.wav"
+            _write_noise_flac(src_real, sr=32000, duration_s=10.5, seed=91)
+            cli_specs = [
+                {
+                    **specs[i],
+                    "real_audio_path": str(src_real),
+                    "license_spdx": "CC-BY-4.0",
+                    "redistribution_allowed": True,
+                    "attribution": "Field Recordist",
+                    "target_generation_duration_s": 10.5,
+                }
+                for i in range(2)
+            ]
+            cli_specs_path = tdir / "cli_specs.jsonl"
+            cli_specs_path.write_text("\n".join(json.dumps(s) for s in cli_specs) + "\n")
+            cli_out = tdir / "cli_release_out"
+
+            def _mock_adapter_10s(provider_id, storage_dir=".", **kw):
+                class _Stub10:
+                    def generate(self_s, prompt_rec, params):
+                        aid = f"{provider_id}_{prompt_rec['prompt_id']}_{params.get('seed')}"
+                        outp = Path(storage_dir) / f"{aid}.wav"
+                        _write_noise_flac(outp, sr=32000, duration_s=10.5, seed=int(params.get("seed") or 1) + 7)
+                        return {
+                            "audio_id": aid,
+                            "file_format": "wav",
+                            "sha256": sha256_file(outp),
+                            "duration": 10.5,
+                            "seed": int(params.get("seed") or 1) + 9973,
+                            "parameters": {"steps": 25},
+                        }
+                return _Stub10()
+
+            with patch("workers.curation.generate_pairs.get_adapter", side_effect=_mock_adapter_10s):
+                rc = build_benchmark_release.main([
+                    "--pair-specs", str(cli_specs_path),
+                    "--out-dir", str(cli_out),
+                    "--rir-dir", str(rir_dir),
+                    "--gate0-5-max-attempts", "2",
+                    "--audit-permutations", "0",
+                    "--allow-audit-fail",
+                ])
+            self.assertEqual(rc, 0)
+            prov_path = cli_out / "sealed" / "generation_provenance.json"
+            self.assertTrue(prov_path.is_file())
+            self.assertFalse((cli_out / "public" / "generation_provenance.json").exists())
+            prov = json.loads(prov_path.read_text())
+            self.assertEqual(prov["total_pairs"], 2)
+            self.assertEqual(prov["distinct_rir_sha256"], 2)
+            for idx_e, entry in enumerate(prov["entries"]):
+                self.assertTrue(entry["raw_synth_sha256"])
+                self.assertTrue(entry["packaged_synth_sha256"])
+                self.assertEqual(entry["rir_name"], f"slr28_rir_{idx_e:02d}.wav")
+                self.assertEqual(entry["rir_sha256"], sha256_file(rir_dir / f"slr28_rir_{idx_e:02d}.wav"))
+                self.assertEqual(entry["seed"], cli_specs[idx_e]["seed"] + 9973)
+                self.assertEqual(entry["requested_seed"], cli_specs[idx_e]["seed"])
+                self.assertIn("gate0_5_attempts", entry)
+                self.assertIsNotNone(entry["gate0_5_attempts"])
+                self.assertEqual(entry["adapter_parameters"]["steps"], 25)
+
     def test_audit_public_dev_bin_exclusion_reproducible(self):
         """Reproducible 200-bin dev-bin exclusion catches stratified loudness and stays chance on i.i.d."""
         from workers.analysis.shortcut_audit import audit_public_dev_bin_exclusion

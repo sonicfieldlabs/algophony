@@ -674,10 +674,10 @@ def _build_bundle(
             eval_entry_ids.add(str(pair["real_entry_id"]))
 
     # Under Sanitizer v2, draw strictly i.i.d. uniform, class-blind, split-blind, pair-blind
-    # 13-D mastering targets with item_lufs_offset = 0.0 (exact -23.000 LUFS) from 256 bits of
-    # unpublished OS CSPRNG entropy. Zero stratification and zero cross-clip coupling make dev-bin
-    # exclusion, LUFS sorting, pair linkage, and public-table inversion information-theoretically
-    # impossible (0 bits mutual information across any subset of clips).
+    # mastering targets with item_lufs_offset = 0.0 (exact -23.000 LUFS) from 256 bits of
+    # unpublished OS CSPRNG entropy. Zero stratification and zero cross-clip mastering-target
+    # coupling eliminate target-induced correlation across clips by construction; resistance to
+    # dev-bin exclusion, LUFS sorting, pair linkage, and waveform attacks is verified empirically.
     if sanitizer_mode == "v2":
         effective_v2_seed = secrets.randbits(256) if v2_mastering_seed is None else int(v2_mastering_seed)
         v2_iid_targets = sample_iid_v2_targets(
@@ -1157,6 +1157,12 @@ def _build_bundle(
         rsha = pair.get("rir_sha256")
         aparams = pair.get("adapter_parameters")
         if gmode is not None or rname is not None or rsha is not None or aparams is not None:
+            raw_synth_sha = pair.get("raw_synth_sha256") or pair.get("raw_sha256")
+            if raw_synth_sha is None and pair.get("synth_audio_path"):
+                sp_path = Path(str(pair["synth_audio_path"]))
+                if sp_path.is_file():
+                    with sp_path.open("rb") as sf_handle:
+                        raw_synth_sha = hashlib.file_digest(sf_handle, "sha256").hexdigest()
             gen_prov_entries.append({
                 "matched_pair_id": pid,
                 "synth_item_id": srec.get("item_id"),
@@ -1167,6 +1173,8 @@ def _build_bundle(
                 "auxiliary_origin": srec.get("auxiliary_origin"),
                 "seed": pair.get("seed"),
                 "requested_seed": pair.get("requested_seed", pair.get("seed")),
+                "raw_synth_sha256": raw_synth_sha,
+                "packaged_synth_sha256": srec.get("sha256"),
                 "gate0_5_passed": pair.get("gate0_5_passed"),
                 "gate0_5_attempts": pair.get("gate0_5_attempts"),
                 "gate0_5_distance": pair.get("gate0_5_distance"),

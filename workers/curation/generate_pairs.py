@@ -102,15 +102,29 @@ def _validate_generation(
     if plan.get("generation_mode") == "rir_hybrid" and expected_rir is not None:
         exp_path, exp_sha = expected_rir
         rec_params = record.get("adapter_parameters") or {}
-        rec_rir_name = record.get("rir_name") or rec_params.get("rir_name")
-        rec_rir_sha = record.get("rir_sha256") or rec_params.get("rir_sha256")
-        if rec_rir_name != exp_path.name:
+        top_name = record.get("rir_name")
+        top_sha = record.get("rir_sha256")
+        nested_name = rec_params.get("rir_name")
+        nested_sha = rec_params.get("rir_sha256")
+        resolved_name = top_name if top_name is not None else nested_name
+        resolved_sha = top_sha if top_sha is not None else nested_sha
+        if resolved_name != exp_path.name:
             raise ValueError(
-                f"Checkpoint RIR mismatch for {pair_id}: expected {exp_path.name}, found {rec_rir_name!r}."
+                f"Checkpoint RIR mismatch for {pair_id}: expected {exp_path.name}, found {resolved_name!r}."
             )
-        if rec_rir_sha is not None and rec_rir_sha != exp_sha:
+        if not resolved_sha or resolved_sha != exp_sha:
             raise ValueError(
-                f"Checkpoint RIR SHA-256 mismatch for {pair_id}: expected {exp_sha[:12]}, found {str(rec_rir_sha)[:12]}."
+                f"Checkpoint RIR SHA-256 missing or mismatched for {pair_id}: "
+                f"expected {exp_sha[:12]}, found {str(resolved_sha)[:12]!r}."
+            )
+        if top_name is not None and nested_name is not None and top_name != nested_name:
+            raise ValueError(
+                f"Conflicting top-level and nested RIR names for {pair_id}: {top_name!r} vs {nested_name!r}."
+            )
+        if top_sha is not None and nested_sha is not None and top_sha != nested_sha:
+            raise ValueError(
+                f"Conflicting top-level and nested RIR hashes for {pair_id}: "
+                f"{str(top_sha)[:12]} vs {str(nested_sha)[:12]}."
             )
     if not isinstance(record.get("audio_path"), str):
         raise ValueError(f"Invalid checkpoint audio path for {pair_id}.")

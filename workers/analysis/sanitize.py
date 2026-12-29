@@ -1355,8 +1355,8 @@ def sample_iid_v2_targets(
     ``item_lufs_offset = 0.0`` (exact -23.000 LUFS) using 256 bits of unpublished OS
     CSPRNG entropy when ``seed`` is None. Zero stratification, zero
     without-replacement coupling, zero class conditioning, and zero mastering-target
-    mutual information between any subset of clips (provably immune to dev-bin
-    exclusion, LUFS sorting, pair linkage, and public-table inversion attacks).
+    mutual information between any subset of clips by construction (designed against
+    dev-bin exclusion, LUFS sorting, pair linkage, and public-table inversion attacks).
     """
     if n_items <= 0:
         return []

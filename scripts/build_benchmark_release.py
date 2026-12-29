@@ -100,15 +100,23 @@ def _build(args: argparse.Namespace) -> int:
         if gen_result["failed_count"] or not specs or [r["matched_pair_id"] for r in completed] != requested_ids:
             raise ValueError(f"Incomplete generation checkpoint ({len(completed)}/{len(specs)} pairs).")
         for sp, rec in zip(specs, completed, strict=True):
-            staged_pairs.append(
-                {
-                    **sp,
-                    "synth_audio_path": rec["audio_path"],
-                    "generator_id": rec["generator_id"],
-                    "provider_openness": rec["provider_openness"],
-                    "source_class_synth": "hybrid" if rec.get("auxiliary_origin") == "hybrid_composite" else rec["source_class"],
-                }
-            )
+            staged_entry = {
+                **sp,
+                "synth_audio_path": rec["audio_path"],
+                "generator_id": rec["generator_id"],
+                "provider_openness": rec["provider_openness"],
+                "generation_mode": rec.get("generation_mode", sp.get("generation_mode")),
+                "source_class_synth": "hybrid" if rec.get("auxiliary_origin") == "hybrid_composite" else rec["source_class"],
+                "seed": rec.get("seed", sp.get("seed")),
+                "requested_seed": rec.get("requested_seed", sp.get("seed")),
+                "raw_sha256": rec.get("raw_sha256"),
+                "raw_synth_sha256": rec.get("raw_sha256"),
+                "adapter_parameters": rec.get("adapter_parameters"),
+            }
+            for opt_key in ("rir_name", "rir_sha256", "gate0_5_passed", "gate0_5_attempts", "gate0_5_distance"):
+                if opt_key in rec:
+                    staged_entry[opt_key] = rec[opt_key]
+            staged_pairs.append(staged_entry)
     else:
         staged_pairs = _read_jsonl(Path(args.staged_pairs))[:args.max_clips]
 
