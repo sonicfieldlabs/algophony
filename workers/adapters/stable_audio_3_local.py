@@ -510,7 +510,7 @@ class StableAudio3LocalAdapter(GenerationAdapter):
 
     def generate(self, prompt_record: dict, generation_params: dict) -> dict:
         mode = str(generation_params.get("mode", "text_to_audio")).strip().lower()
-        if mode not in ("text_to_audio", "same_roundtrip", "inpaint_hybrid"):
+        if mode not in ("text_to_audio", "a2a_hybrid", "audio_to_audio", "same_roundtrip", "inpaint_hybrid"):
             raise GenerationError("config_error", f"Unsupported Stable Audio 3 mode: {mode}")
 
         prompt_text = str(prompt_record.get("prompt_text") or "")
@@ -533,9 +533,11 @@ class StableAudio3LocalAdapter(GenerationAdapter):
         negative_prompt = generation_params.get("negative_prompt")
         init_audio_path = generation_params.get("init_audio_path") or prompt_record.get("init_audio_path")
         init_noise_level = generation_params.get("init_noise_level")
+        if init_noise_level is None and mode in ("a2a_hybrid", "audio_to_audio"):
+            init_noise_level = float(generation_params.get("strength", 0.65))
 
         inpaint_ranges = _inpaint_ranges(generation_params, duration) if mode == "inpaint_hybrid" else None
-        if mode in ("inpaint_hybrid", "same_roundtrip") and not init_audio_path:
+        if mode in ("a2a_hybrid", "audio_to_audio", "inpaint_hybrid", "same_roundtrip") and not init_audio_path:
             raise GenerationError("config_error", f"{mode} requires init_audio_path.")
         if init_audio_path:
             if not isinstance(init_audio_path, (str, Path)) or not Path(init_audio_path).expanduser().is_file():
@@ -606,7 +608,7 @@ class StableAudio3LocalAdapter(GenerationAdapter):
             sha256=sha256,
             file_format="wav",
         )
-        if mode == "inpaint_hybrid":
+        if mode in ("a2a_hybrid", "audio_to_audio", "inpaint_hybrid"):
             record["source_type"] = "hybrid"
         return record
 

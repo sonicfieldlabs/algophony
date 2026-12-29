@@ -245,8 +245,8 @@ def run_pair_generation(
             if gen_mode in ("a2a_hybrid", "inpaint_hybrid", "same_roundtrip") and adapter_provider_id in ("stable_audio_3_local", "stable_audio_3_mlx"):
                 gen_params["init_audio_path"] = spec.get("real_audio_path")
                 if gen_mode == "a2a_hybrid":
-                    gen_params["mode"] = "audio_to_audio"
-                    gen_params["strength"] = float(spec.get("a2a_strength", 0.65))
+                    gen_params["mode"] = "a2a_hybrid"
+                    gen_params["init_noise_level"] = float(spec.get("init_noise_level", spec.get("a2a_strength", 0.65)))
                 elif gen_mode == "inpaint_hybrid":
                     gen_params["mode"] = "inpaint_hybrid"
                     gen_params["inpaint_ranges"] = [(1.5, min(duration_s - 1.5, 8.5))]

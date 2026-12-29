@@ -1208,17 +1208,16 @@ def _derive_v2_targets(
     lo_stopband_rel_db: float | None,
     hi_thermal_rel_db: float | None,
 ) -> dict[str, Any]:
-    """Derive class-blind independent per-item mastering targets from item_seed.
+    """Derive strictly independent per-item mastering targets from item_seed.
 
-    Draws LUFS offset strictly within ±0.09 LU so any two clips automatically
-    satisfy pair_match_tolerance_lu (<= 0.20 LU) WITHOUT sharing loudness or
-    spectral targets across matched twins (preventing pair-recovery side channels).
+    Locks ``item_lufs_offset`` to exact 0.0 LU (-23.000 LUFS) so measured loudness
+    carries zero pair, class, or bin-exclusion information across splits.
     """
     rng_p = np.random.default_rng([item_seed, 77])
     tc = float(rng_p.uniform(9.2, 11.4))
     tdr = float(rng_p.uniform(3.2, 5.8))
     fc_p = float(rng_p.uniform(1.0, 3.4))
-    item_lufs_offset = float(rng_p.uniform(-0.09, 0.09))
+    item_lufs_offset = 0.0
     p05_ratio = float(rng_p.uniform(0.54, 0.80))
     edge_s_db = -1.8 + float(rng_p.uniform(-1.0, 1.0))
     edge_e_db = -1.8 + float(rng_p.uniform(-1.0, 1.0))
@@ -1268,7 +1267,7 @@ def sample_class_blind_v2_target_seeds(n_items: int, *, seed: int | None = None)
     return [int(x) for x in rng.integers(1, 2**62, size=n_items)]
 
 
-def sample_class_blind_v2_lhc_targets(
+def sample_iid_v2_targets(
     n_items: int,
     config: SanitizeTrackConfig = CORE_MONO_V1_CONFIG,
     *,
@@ -1277,74 +1276,53 @@ def sample_class_blind_v2_lhc_targets(
     lo_stopband_rel_db: float | None = -30.0,
     hi_thermal_rel_db: float | None = -29.0,
 ) -> list[dict[str, Any]]:
-    """Draw n_items strictly class-blind, pair-blind jittered Latin-Hypercube mastering targets.
+    """Draw n_items strictly i.i.d. uniform, class-blind, split-blind mastering targets.
 
-    Every clip receives an independent target vector across all 14 mastering axes
-    (with LUFS offset bounded in [-0.09, +0.09] LU and independent p05_ratio in
-    [0.54, 0.80]). When ``seed`` is None (the default for releases), draws 256 bits
-    of unpublished OS CSPRNG entropy so published audio cannot be inverted against
-    any deterministic public table, followed by an independent permutation of rows.
+    Every clip receives an independent draw from the identical 13-D continuous uniform
+    distribution with ``item_lufs_offset = 0.0`` (exact -23.000 LUFS) using 256 bits of
+    unpublished OS CSPRNG entropy when ``seed`` is None. Zero stratification, zero
+    without-replacement coupling, zero class conditioning, and zero mutual information
+    between any subset of clips (provably immune to dev-bin exclusion, LUFS sorting,
+    pair linkage, and public-table inversion attacks).
     """
     if n_items <= 0:
         return []
     import secrets as _secrets
 
     effective_seed = _secrets.randbits(256) if seed is None else int(seed)
-    ss_main, ss_p05, ss_perm = np.random.SeedSequence(effective_seed).spawn(3)
-    rng = np.random.default_rng(ss_main)
-    dims = [
-        ("tc", 9.2, 11.4),
-        ("tdr", 3.2, 5.8),
-        ("fc_p", 1.0, 3.4),
-        ("item_lufs_offset", -0.09, 0.09),
-        ("edge_s_db", -2.8, -0.8),
-        ("edge_e_db", -2.8, -0.8),
-        ("pk_db", (pink_floor_rel_db - 1.5) if pink_floor_rel_db is not None else 0.0, (pink_floor_rel_db + 1.5) if pink_floor_rel_db is not None else 0.0),
-        ("lo_db", (lo_stopband_rel_db - 1.5) if lo_stopband_rel_db is not None else 0.0, (lo_stopband_rel_db + 1.5) if lo_stopband_rel_db is not None else 0.0),
-        ("hi_db", (hi_thermal_rel_db - 1.5) if hi_thermal_rel_db is not None else 0.0, (hi_thermal_rel_db + 1.5) if hi_thermal_rel_db is not None else 0.0),
-        ("tilt", -1.6, 1.6),
-        ("w1", -1.1, 1.1),
-        ("w2", -0.85, 0.85),
-        ("w3", -0.65, 0.65),
-    ]
-    cols: dict[str, np.ndarray] = {}
-    for name, lo, hi in dims:
-        u = (np.arange(n_items, dtype=np.float64) + rng.uniform(0.0, 1.0, size=n_items)) / float(n_items)
-        rng.shuffle(u)
-        cols[name] = lo + u * (hi - lo)
-    rng_p05 = np.random.default_rng(ss_p05)
-    u_p05 = (np.arange(n_items, dtype=np.float64) + rng_p05.uniform(0.0, 1.0, size=n_items)) / float(n_items)
-    rng_p05.shuffle(u_p05)
-    cols["p05_ratio"] = 0.54 + u_p05 * (0.80 - 0.54)
-
+    rng = np.random.default_rng(np.random.SeedSequence(effective_seed))
     lo_safe = max(config.hpf_hz * 1.04, 40.0)
     hi_safe = min(config.lpf_hz * 0.992, 0.45 * config.sample_rate)
     anchors = np.geomspace(lo_safe, hi_safe, 36)
     u_ax = np.linspace(0.0, 1.0, len(anchors))
     out: list[dict[str, Any]] = []
-    for i in range(n_items):
+    for _ in range(n_items):
+        tilt = float(rng.uniform(-1.6, 1.6))
         wiggle = (
-            float(cols["w1"][i]) * np.cos(np.pi * u_ax)
-            + float(cols["w2"][i]) * np.cos(2.0 * np.pi * u_ax)
-            + float(cols["w3"][i]) * np.cos(3.0 * np.pi * u_ax)
+            float(rng.uniform(-1.1, 1.1)) * np.cos(np.pi * u_ax)
+            + float(rng.uniform(-0.85, 0.85)) * np.cos(2.0 * np.pi * u_ax)
+            + float(rng.uniform(-0.65, 0.65)) * np.cos(3.0 * np.pi * u_ax)
         )
-        tgt_db = 10.0 * np.log10(1.0 / anchors) + float(cols["tilt"][i]) * np.log2(anchors / 1000.0) + wiggle
+        tgt_db = 10.0 * np.log10(1.0 / anchors) + tilt * np.log2(anchors / 1000.0) + wiggle
         out.append({
-            "tc": float(cols["tc"][i]),
-            "tdr": float(cols["tdr"][i]),
-            "fc_p": float(cols["fc_p"][i]),
-            "item_lufs_offset": float(cols["item_lufs_offset"][i]),
-            "p05_ratio": float(cols["p05_ratio"][i]),
-            "edge_s_db": float(cols["edge_s_db"][i]),
-            "edge_e_db": float(cols["edge_e_db"][i]),
-            "pk_db": float(cols["pk_db"][i]) if pink_floor_rel_db is not None else None,
-            "lo_db": float(cols["lo_db"][i]) if lo_stopband_rel_db is not None else None,
-            "hi_db": float(cols["hi_db"][i]) if hi_thermal_rel_db is not None else None,
+            "tc": float(rng.uniform(9.2, 11.4)),
+            "tdr": float(rng.uniform(3.2, 5.8)),
+            "fc_p": float(rng.uniform(1.0, 3.4)),
+            "item_lufs_offset": 0.0,
+            "p05_ratio": float(rng.uniform(0.54, 0.80)),
+            "edge_s_db": float(rng.uniform(-2.8, -0.8)),
+            "edge_e_db": float(rng.uniform(-2.8, -0.8)),
+            "pk_db": float(rng.uniform(pink_floor_rel_db - 1.5, pink_floor_rel_db + 1.5)) if pink_floor_rel_db is not None else None,
+            "lo_db": float(rng.uniform(lo_stopband_rel_db - 1.5, lo_stopband_rel_db + 1.5)) if lo_stopband_rel_db is not None else None,
+            "hi_db": float(rng.uniform(hi_thermal_rel_db - 1.5, hi_thermal_rel_db + 1.5)) if hi_thermal_rel_db is not None else None,
             "anchors": anchors,
             "tgt_db": tgt_db,
         })
-    perm = np.random.default_rng(ss_perm).permutation(n_items)
-    return [out[int(idx)] for idx in perm]
+    return out
+
+
+# Backward-compatible alias pointing to the unstratified strictly i.i.d. sampler
+sample_class_blind_v2_lhc_targets = sample_iid_v2_targets
 
 
 def sanitize_single_v2(
@@ -1400,7 +1378,7 @@ def sanitize_single_v2(
     audio = resample_audio(audio, orig_sr, config.sample_rate)
     if codec_match_bitrate:
         audio = apply_symmetric_codec_match(audio, config.sample_rate, bitrate=codec_match_bitrate)
-    # Role-independent highest-activity interior window crop (0.5s step; identical rule for all clips)
+    # Role-independent highest-activity interior window crop (0.25 s step, 0.5 s edge margin)
     cropped, crop_start = select_interior_crop(
         audio,
         config.sample_rate,

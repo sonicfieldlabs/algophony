@@ -766,10 +766,12 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "test_hidden"):
                 package_blind_release(staged, out_dir=tdir / "bad_diag", diagnostic_items=bad_diag, allow_audit_fail=True, run_16k_ablation=False)
 
-            # Disallowed per-item provenance, nested text, real_entry_id, pair_* keys, or nested/opaque policy MUST be blocked
+            # Disallowed per-item provenance, nested text, real_entry_id, pair_* keys, embedded IDs in generator keys, or nested/opaque policy MUST be blocked
             for bad_adm in (
                 {"matched_pair_id": "pair_000"},
                 {"by_generator": {"pair_000": {"pairs": 1}}},
+                {"by_generator": {"stable_audio_pair_001": {"pairs": 1}}},
+                {"by_generator": {"moss_sfx_alg_v1_eval_0123456789": {"pairs": 1}}},
                 {"real_entry_id": "entry_000"},
                 {"by_generator": {"moss_sfx_v2_local": {"note": "free text scene card"}}},
                 {"policy": "alg_v1_eval_0123456789"},
@@ -870,14 +872,13 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             sealed = Path(res["sealed_dir"])
             self.assertEqual(res["audit_report"]["gate0"]["n_checked"], 15)
 
-            # Sealed mastering_provenance.json stores independent 256-bit unpublished CSPRNG seeds (NEVER in public/)
+            # Sealed mastering_provenance.json stores unpublished 256-bit strictly i.i.d. CSPRNG seed (NEVER in public/)
             prov_path = sealed / "mastering_provenance.json"
             self.assertTrue(prov_path.is_file())
             self.assertFalse((pub / "mastering_provenance.json").exists())
             prov = json.loads(prov_path.read_text(encoding="utf-8"))
-            self.assertEqual(len(prov["v2_mastering_seed_real_hex"]), 64)
-            self.assertEqual(len(prov["v2_mastering_seed_synth_hex"]), 64)
-            self.assertNotEqual(prov["v2_mastering_seed_real_hex"], prov["v2_mastering_seed_synth_hex"])
+            self.assertEqual(len(prov["v2_mastering_seed_hex"]), 64)
+            self.assertEqual(prov["assignment_policy"], "csprng_256bit_strictly_iid_uniform_zero_lufs_offset")
 
             # 25ms and 50ms shifted copies MUST be rejected by _verify_zero_lag_waveform_alignment
             from workers.curation.blind_packager import _verify_zero_lag_waveform_alignment
@@ -1016,8 +1017,28 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                 modes[p["generation_mode"]] = modes.get(p["generation_mode"], 0) + 1
             self.assertEqual(modes.get("a2a_hybrid"), 30)
             self.assertEqual(modes.get("rir_hybrid"), 30)
-            a2a_plan = run_pair_generation([next(p for p in v1_pairs if p["generation_mode"] == "a2a_hybrid")], output_dir=tdir / "a2a_dry", dry_run=True)
+            a2a_spec = next(p for p in v1_pairs if p["generation_mode"] == "a2a_hybrid")
+            a2a_plan = run_pair_generation([a2a_spec], output_dir=tdir / "a2a_dry", dry_run=True)
             self.assertEqual(a2a_plan["planned"][0]["duration_seconds"], 14.0)
+
+            # Verify StableAudio3LocalAdapter accepts a2a_hybrid + init_noise_level at 14.0s
+            from workers.adapters.stable_audio_3_local import StableAudio3LocalAdapter
+            sa3 = StableAudio3LocalAdapter(storage_dir=str(tdir / "sa3_mock"))
+            captured: dict = {}
+            def _fake_mlx(**kw):
+                captured.update(kw)
+                _write_noise_flac(Path(kw["out_path"]), sr=32000, duration_s=1.0, seed=55)
+                return {"backend": "mlx_mock"}
+            with patch.object(sa3, "_select_backend", return_value="mlx"), patch.object(sa3, "_run_mlx", side_effect=_fake_mlx):
+                rec = sa3.generate(
+                    {"prompt_id": a2a_spec["matched_pair_id"], "prompt_text": a2a_spec["compiled_prompt"], "duration_target": 14.0},
+                    {"mode": "a2a_hybrid", "duration_seconds": 14.0, "init_audio_path": a2a_spec["real_audio_path"], "init_noise_level": 0.65, "seed": 77},
+                )
+            self.assertEqual(captured["mode"], "a2a_hybrid")
+            self.assertAlmostEqual(captured["init_noise_level"], 0.65)
+            self.assertEqual(captured["duration"], 14.0)
+            self.assertEqual(rec.get("source_type"), "hybrid")
+            self.assertTrue(Path(captured["out_path"]).is_file())
 
             # Missing RIR directory MUST raise FileNotFoundError instead of silently falling back
             rir_spec = next(p for p in v1_pairs if p["generation_mode"] == "rir_hybrid")

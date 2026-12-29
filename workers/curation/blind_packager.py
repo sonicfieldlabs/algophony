@@ -44,7 +44,7 @@ from workers.analysis.sanitize import (
     STEREO_COMPANION_CONFIG,
     SanitizeTrackConfig,
     decode_audio_float64,
-    sample_class_blind_v2_lhc_targets,
+    sample_iid_v2_targets,
     sanitize_file,
     sanitize_pair,
     sanitize_pair_v2,
@@ -106,9 +106,19 @@ _ADMISSION_ALLOWED_STATIC_KEYS = frozenset({
     "test_hidden",
 })
 
-_ADMISSION_ALLOWED_GENERATOR_KEY_RE = re.compile(
-    r"^(?:stable_audio|tangoflux|moss_sfx|el_sfx|audiogen|synth_baseline|spectral_fm)[a-z0-9_.-]{0,48}$"
-)
+_ADMISSION_ALLOWED_GENERATOR_KEYS = frozenset({
+    "stable_audio_3_local",
+    "stable_audio_3_mlx",
+    "stable_audio_3_medium",
+    "stable_audio_3_small_sfx",
+    "stable_audio_3_stability_api",
+    "tangoflux_local",
+    "moss_sfx_v2_local",
+    "el_sfx",
+    "audiogen_local",
+    "synth_baseline",
+    "spectral_fm",
+})
 
 _AUDIO_FILENAME_RE = re.compile(r"\.(?:wav|flac|mp3|ogg|m4a|aiff?|opus)\b", re.IGNORECASE)
 
@@ -260,7 +270,7 @@ def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any
                         raise ValueError("test_hidden inside admission_summary may only hold an aggregate integer count.")
                 elif k in _ADMISSION_ALLOWED_STATIC_KEYS:
                     pass
-                elif _ADMISSION_ALLOWED_GENERATOR_KEY_RE.fullmatch(k) and isinstance(v, dict):
+                elif k in _ADMISSION_ALLOWED_GENERATOR_KEYS and isinstance(v, dict):
                     pass
                 else:
                     raise ValueError(f"Disallowed key {k!r} in public admission_summary.")
@@ -668,39 +678,23 @@ def _build_bundle(
         if str(pair.get("split") or "eval_public") == "eval_public" and pair.get("real_entry_id"):
             eval_entry_ids.add(str(pair["real_entry_id"]))
 
-    # Under Sanitizer v2, draw two independent 256-bit OS CSPRNG 14-D Latin-Hypercube target
-    # tables from the identical marginal distribution (one per class arm, independently shuffled
-    # with SystemRandom) so: (1) zero public seed exists to invert against published audio,
-    # (2) matched twins share zero target or loudness correlation, and (3) real/synthetic arms
-    # carry identical global target marginals without finite-sample target-mean drift.
-    # Store the unpublished 256-bit release seeds EXCLUSIVELY inside sealed/.
+    # Under Sanitizer v2, draw strictly i.i.d. uniform, class-blind, split-blind, pair-blind
+    # 13-D mastering targets with item_lufs_offset = 0.0 (exact -23.000 LUFS) from 256 bits of
+    # unpublished OS CSPRNG entropy. Zero stratification and zero cross-clip coupling make dev-bin
+    # exclusion, LUFS sorting, pair linkage, and public-table inversion information-theoretically
+    # impossible (0 bits mutual information across any subset of clips).
     if sanitizer_mode == "v2":
-        import numpy as _np
-
-        if v2_mastering_seed is None:
-            real_seed = secrets.randbits(256)
-            synth_seed = secrets.randbits(256)
-        else:
-            c1, c2 = _np.random.SeedSequence(int(v2_mastering_seed)).spawn(2)
-            real_seed = int.from_bytes(c1.generate_state(8, dtype=_np.uint32).tobytes(), "big")
-            synth_seed = int.from_bytes(c2.generate_state(8, dtype=_np.uint32).tobytes(), "big")
-        real_lhc_targets = sample_class_blind_v2_lhc_targets(
-            len(staged_pairs), config=config, seed=real_seed
+        effective_v2_seed = secrets.randbits(256) if v2_mastering_seed is None else int(v2_mastering_seed)
+        v2_iid_targets = sample_iid_v2_targets(
+            len(staged_pairs) * 2, config=config, seed=effective_v2_seed
         )
-        synth_lhc_targets = sample_class_blind_v2_lhc_targets(
-            len(staged_pairs), config=config, seed=synth_seed
-        )
-        csprng_t = secrets.SystemRandom()
-        csprng_t.shuffle(real_lhc_targets)
-        csprng_t.shuffle(synth_lhc_targets)
         (sealed_dir / "mastering_provenance.json").write_text(
             json.dumps(
                 {
                     "sanitizer_mode": "v2",
-                    "v2_mastering_seed_real_hex": format(real_seed, "064x"),
-                    "v2_mastering_seed_synth_hex": format(synth_seed, "064x"),
-                    "assignment_policy": "csprng_256bit_independent_arm_14d_lhc_shuffled",
-                    "n_pairs": len(staged_pairs),
+                    "v2_mastering_seed_hex": format(effective_v2_seed, "064x"),
+                    "assignment_policy": "csprng_256bit_strictly_iid_uniform_zero_lufs_offset",
+                    "n_primary_targets": len(v2_iid_targets),
                 },
                 indent=2,
             )
@@ -708,8 +702,7 @@ def _build_bundle(
             encoding="utf-8",
         )
     else:
-        real_lhc_targets = []
-        synth_lhc_targets = []
+        v2_iid_targets = []
 
     for pair_idx, pair in enumerate(staged_pairs):
         split_name = str(pair.get("split") or "eval_public")
@@ -726,8 +719,8 @@ def _build_bundle(
         real_out = audio_out_dir / f"{real_id}.wav"
         synth_out = audio_out_dir / f"{synth_id}.wav"
 
-        real_targets = real_lhc_targets[pair_idx] if sanitizer_mode == "v2" else None
-        synth_targets = synth_lhc_targets[pair_idx] if sanitizer_mode == "v2" else None
+        real_targets = v2_iid_targets[2 * pair_idx] if sanitizer_mode == "v2" else None
+        synth_targets = v2_iid_targets[2 * pair_idx + 1] if sanitizer_mode == "v2" else None
         if sanitizer_mode == "v2":
             real_rep = sanitize_single_v2(
                 pair["real_audio_path"],

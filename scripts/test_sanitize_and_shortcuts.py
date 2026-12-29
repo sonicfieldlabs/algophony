@@ -609,12 +609,13 @@ class ForensicsAndShortcutAuditTests(unittest.TestCase):
             self.assertTrue(shortcut_audit._gate1b_engineering_in_top5(tiny_eng_probe))
             self.assertTrue(shortcut_audit._gate1b_engineering_in_top5(inf_eng_probe))
 
-            # 9. Global class-blind LHC targets have strictly bounded independent per-item LUFS offsets
-            lhc = sanitize.sample_class_blind_v2_lhc_targets(40, config=CORE_MONO_V1_CONFIG, seed=20261229)
-            self.assertEqual(len(lhc), 40)
-            lufs_offsets = [float(t["item_lufs_offset"]) for t in lhc]
-            self.assertLessEqual(max(abs(x) for x in lufs_offsets), 0.090001)
-            self.assertEqual(len(set(round(x, 6) for x in lufs_offsets)), 40)
+            # 9. Strictly i.i.d. uniform targets lock item_lufs_offset == 0.0 (zero LUFS bin/pair leakage)
+            #    while drawing independent continuous mastering values per clip
+            iid = sanitize.sample_iid_v2_targets(40, config=CORE_MONO_V1_CONFIG, seed=20261229)
+            self.assertEqual(len(iid), 40)
+            self.assertTrue(all(float(t["item_lufs_offset"]) == 0.0 for t in iid))
+            self.assertEqual(len(set(round(float(t["tdr"]), 6) for t in iid)), 40)
+            self.assertEqual(len(set(round(float(t["p05_ratio"]), 6) for t in iid)), 40)
 
 
 if __name__ == "__main__":

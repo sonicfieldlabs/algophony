@@ -20,6 +20,7 @@ from .sanitize import (
     sanitize_pair_v2,
     sanitize_single_v2,
     sample_class_blind_v2_lhc_targets,
+    sample_iid_v2_targets,
     symmetric_midpoint_spectral_balance,
     symmetric_pair_crest_balance,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "sanitize_pair_v2",
     "sanitize_single_v2",
     "sample_class_blind_v2_lhc_targets",
+    "sample_iid_v2_targets",
     "symmetric_midpoint_spectral_balance",
     "symmetric_pair_crest_balance",
 ]
