@@ -10,25 +10,29 @@ surface over that store:
 - ``akousma_to_prompt_record(...)``  — convert a record into an Algophony prompt/eval
   input, carrying summary, relations, consent, pipeline effects, spec v1.2
   ``location`` (where the sound was heard) and ``capture`` (past/future
-  direction + window seconds), and a schema-conformant ``earworm_trace``
-  bridge; reads both raw (v1.0) and enveloped (v1.1
-  ``{contract, created_at, summary, payload}``) listening entries
+  direction + window seconds), spec v1.6 ``subject``, ``schema_version``, and
+  ``auditum`` metadata, and a schema-conformant ``earworm_trace`` bridge; reads
+  raw (v1.0), enveloped (v1.1 ``{contract, created_at, summary, payload}``),
+  and Oída ``oida.listen`` / ``oida.human`` listening entries
 - ``write_eval(...)``                — append evaluation results as a non-destructive
   ``evaluation`` overlay (surfaced via ``effective_record()["extensions"]["algophony.eval"]``
   without rewriting the stored canonical record)
 - ``ancestry(...)``                  — what's behind a sound (causal lineage ids)
 - ``related(...)`` / ``add_relation(...)`` — typed kinship links (variants,
-  recurrences, series, ``compares_with`` appended as a non-destructive ``relation`` overlay)
+  recurrences, series, ``compares_with`` appended as a non-destructive ``relation``
+  overlay, with optional sub-clip millisecond ranges)
 - ``export_eval_auditum(...)``       — export an encounter plus its additive evaluation
-  and relation overlays as a verified portable ``.auditum`` archive
+  and relation overlays as a verified portable ``.auditum`` archive (defaulting
+  to ``target_projection="redacted"``; also exposed via ``--export-auditum``)
 - ``find_by_hash(...)``              — recurrence/dedupe lookup by audio content hash
 - ``verify_store(...)``              — integrity report; absence is information
 
-Use an overlay-capable Earworm checkout (py-akousma >= 0.12) for writes::
+Use an overlay-capable Earworm checkout (``akousma >= 0.12.0``) for writes::
 
     pip install -e ../earworm/packages/py-akousma
 
-Portable exports also require Akousmata's governed Auditum exporter.
+Portable exports also require Akousmata's governed Auditum exporter
+(``akousmata >= 0.11.0`` and ``auditum >= 0.2.0``).
 
 The dependency is optional: without it, calls raise ``AkousmataUnavailable`` and the
 rest of Algophony is unaffected. The store uses the platform application-data
@@ -40,8 +44,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import shutil
 import sys
+import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -153,26 +161,110 @@ def _entry_payload(block: dict[str, Any]) -> dict[str, Any]:
     return block
 
 
+_AUDITUM_LISTENER_TYPES = (
+    "human",
+    "agent",
+    "hybrid",
+    "community",
+    "institution",
+    "sensor",
+    "habitat",
+    "other_animal",
+    "ensemble",
+    "other",
+)
+_PRECAPTURE_STOP_GATES = frozenset({"input", "capture"})
+_PRECAPTURE_STOP_OUTCOMES = frozenset({"pause", "defer", "abstain", "refuse", "withhold"})
+
+
 def _listening_text(record: dict[str, Any]) -> str:
     summary = record.get("summary")
     if isinstance(summary, str) and summary.strip():
         return summary.strip()
     listening = record.get("listening") or {}
-    for namespace in ("akouo.describe", "oida.moss", "oida.signal"):
+    for namespace in ("akouo.describe", "oida.listen", "oida.human", "oida.moss", "oida.signal"):
         block = listening.get(namespace)
         if isinstance(block, dict):
             envelope_summary = block.get("summary")
             if isinstance(envelope_summary, str) and envelope_summary.strip() and "payload" in block:
                 return envelope_summary.strip()
             payload = _entry_payload(block)
-            for key in ("summary", "caption", "description", "text"):
+            for key in ("summary", "caption", "description", "text", "note", "title"):
                 value = payload.get(key)
                 if isinstance(value, str) and value.strip():
                     return value.strip()
     prompt = (record.get("lineage") or {}).get("prompt")
     if isinstance(prompt, str) and prompt.strip():
         return prompt.strip()
+    subject = record.get("subject")
+    if isinstance(subject, str) and subject.strip():
+        return subject.strip()
     return ", ".join(str(t) for t in record.get("tags") or [])
+
+
+def _auditum_metadata(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Summarize spec v1.6 ``auditum`` metadata without relabelling listener types."""
+    auditum_block = record.get("auditum")
+    if not isinstance(auditum_block, dict):
+        return None
+    listenings = auditum_block.get("listenings")
+    valid_listenings = listenings if isinstance(listenings, list) else []
+    present_types = {
+        item.get("listener_type")
+        for item in valid_listenings
+        if isinstance(item, dict) and item.get("listener_type") in _AUDITUM_LISTENER_TYPES
+    }
+    ordered_types = [t for t in _AUDITUM_LISTENER_TYPES if t in present_types]
+
+    decisions = auditum_block.get("route_decisions")
+    has_precapture_stop = isinstance(decisions, list) and any(
+        isinstance(item, dict)
+        and item.get("gate") in _PRECAPTURE_STOP_GATES
+        and item.get("outcome") in _PRECAPTURE_STOP_OUTCOMES
+        for item in decisions
+    )
+
+    if not isinstance(listenings, list):
+        rec_class = "legacy"
+    elif not valid_listenings:
+        rec_class = "decision_only" if has_precapture_stop else "legacy"
+    elif any(
+        not isinstance(item, dict) or item.get("listener_type") not in _AUDITUM_LISTENER_TYPES
+        for item in valid_listenings
+    ):
+        rec_class = "legacy"
+    elif present_types == {"human"}:
+        rec_class = "human"
+    elif present_types == {"agent"}:
+        rec_class = "agent"
+    elif present_types and present_types.issubset({"human", "agent", "hybrid"}):
+        rec_class = "hybrid"
+    else:
+        rec_class = "plural_other"
+
+    meta: dict[str, Any] = {
+        "record_class": rec_class,
+        "listener_types": ordered_types,
+    }
+    if len(ordered_types) == 1:
+        meta["listener_type"] = ordered_types[0]
+    contract = auditum_block.get("contract")
+    if isinstance(contract, str) and contract.strip():
+        meta["contract"] = contract.strip()
+    if isinstance(decisions, list):
+        meta["route_decision_count"] = len(decisions)
+    absences = auditum_block.get("honest_absences")
+    if isinstance(absences, list):
+        meta["honest_absence_count"] = len(absences)
+    disagreements = auditum_block.get("disagreements")
+    if isinstance(disagreements, list):
+        meta["disagreement_count"] = len(disagreements)
+    revision = auditum_block.get("revision")
+    if isinstance(revision, dict):
+        revises = revision.get("revises_akousma_id")
+        if isinstance(revises, str) and revises.strip():
+            meta["revises_akousma_id"] = revises.strip()
+    return meta
 
 
 _PROVENANCE_SOURCE_TYPES = {"generated", "recorded", "imported", "cloned", "designed", "unknown"}
@@ -331,6 +423,20 @@ def akousma_to_prompt_record(record: dict[str, Any]) -> dict[str, Any]:
         out["covenant"] = dict(covenant)
         if covenant.get("id"):
             out["covenant_id"] = covenant.get("id")
+    # Spec v1.6+: schema_version, decision/listening-only subject, and lossless
+    # auditum metadata (record_class, listener_types / listener_type, counts).
+    schema_version = record.get("schema_version")
+    if isinstance(schema_version, str) and schema_version.strip():
+        out["schema_version"] = schema_version.strip()
+    subject = record.get("subject")
+    if isinstance(subject, str) and subject.strip():
+        out["subject"] = subject.strip()
+    auditum_meta = _auditum_metadata(record)
+    if auditum_meta is not None:
+        out["auditum"] = auditum_meta
+        out["record_class"] = auditum_meta["record_class"]
+        if "listener_type" in auditum_meta:
+            out["listener_type"] = auditum_meta["listener_type"]
     return out
 
 
@@ -527,12 +633,116 @@ def add_relation(
             store.close()
 
 
+_SANITIZED_ABSENCE_KEYS = frozenset({"id", "status", "absence_kind", "attributed_to"})
+
+
+class _FullAbsenceExportProxy:
+    """Forward governed export while transiently allowing absence metadata prior to sanitization."""
+
+    def __init__(self, store: Any):
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def export_record_as_auditum(
+        self,
+        akousma_id: str,
+        output_path: Path | str | None = None,
+        **kwargs: Any,
+    ):
+        ctx = dict(kwargs.get("export_context") or {})
+        approved = list(ctx.get("approved_absence_metadata") or [])
+        if "m0" not in approved:
+            approved.append("m0")
+        ctx["approved_absence_metadata"] = approved
+        kwargs["export_context"] = ctx
+        return self._store.export_record_as_auditum(akousma_id, output_path=output_path, **kwargs)
+
+
+def _sanitize_full_withheld_media(
+    raw_bytes: bytes,
+    output_path: str | Path | None,
+    *,
+    audience: str,
+    approved_features: list[str] | None,
+) -> Path | bytes:
+    """Strip unsanitized absence fields from non-embedded media entries on full+no-audio exports."""
+    import auditum
+    from auditum.jcs import canonicalize_bytes
+
+    auth_ctx: dict[str, Any] = {
+        "destination_audience": audience,
+        "evaluation_time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "public_fields_reviewed": True,
+        "reviewed_profiles": ["org.sonicfieldlabs.akousma/1"],
+    }
+    if approved_features is not None:
+        auth_ctx["approved_feature"] = approved_features
+
+    with tempfile.TemporaryDirectory(prefix="algophony-auditum-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        in_archive = tmp_root / "in.auditum"
+        in_archive.write_bytes(raw_bytes)
+        work_dir = tmp_root / "unpacked.auditum.d"
+        auditum.unpack(in_archive, work_dir)
+        manifest_path = work_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        changed = False
+        sanitized_media = []
+        for entry in manifest.get("media") or []:
+            if isinstance(entry, dict) and entry.get("status") not in ("embedded", "external"):
+                cleaned = {k: v for k, v in entry.items() if k in _SANITIZED_ABSENCE_KEYS}
+                if cleaned != entry:
+                    changed = True
+                sanitized_media.append(cleaned)
+            else:
+                sanitized_media.append(entry)
+        if changed:
+            manifest["media"] = sanitized_media
+            manifest_path.write_bytes(canonicalize_bytes(manifest))
+
+        auditum.verify(work_dir, verify_signatures=False).raise_if_invalid()
+        auditum.authorize_export(work_dir, auth_ctx)
+
+        if output_path is None:
+            if not changed:
+                return raw_bytes
+            out_tmp = tmp_root / "out.auditum"
+            auditum.pack(work_dir, out_tmp, overwrite=True)
+            return out_tmp.read_bytes()
+
+        dst = Path(output_path)
+        if dst.suffix == ".auditum":
+            if dst.is_dir():
+                raise IsADirectoryError(f"Output path is a directory: {dst}")
+            if dst.exists():
+                raise FileExistsError(f"Destination bundle already exists: {dst}")
+            if not changed:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with dst.open("xb") as fp:
+                    fp.write(raw_bytes)
+                return dst
+            try:
+                return auditum.pack(work_dir, dst, overwrite=False)
+            except auditum.AuditumError as exc:
+                if getattr(exc, "code", None) == "AUDITUM_E_TARGET_EXISTS":
+                    raise FileExistsError(f"Destination bundle already exists: {dst}") from exc
+                raise
+
+        if dst.exists():
+            raise FileExistsError(f"Destination bundle already exists: {dst}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(work_dir, dst, symlinks=False)
+        return dst
+
+
 def export_eval_auditum(
     akousma_id: str,
     output_path: str | Path | None = None,
     *,
     store=None,
-    target_projection: str = "full",
+    target_projection: str = "redacted",
     include_audio: bool = False,
     media_release_audience: str | None = None,
     media_release_authority: str | None = None,
@@ -544,8 +754,15 @@ def export_eval_auditum(
     """Export an akousma encounter and its additive evaluation/relation
     overlays as a verified portable ``.auditum`` archive.
 
+    Defaults to ``target_projection="redacted"`` (matching Oída's
+    cross-boundary exporters) so records carrying ``owner_local`` disclosures
+    such as ``location`` export safely out of the box. Pass
+    ``target_projection="full"`` explicitly when exporting disclosure-free
+    records as full archives.
+
     Returns ``Path(output_path)`` when ``output_path`` is provided, or packed
-    ``.auditum`` bytes otherwise. Requires py-akousma >= 0.12.
+    ``.auditum`` bytes otherwise. Requires ``akousma >= 0.12.0``,
+    ``akousmata >= 0.11.0``, and ``auditum >= 0.2.0``.
     """
     owns = store is None
     store = store or open_store()
@@ -572,15 +789,29 @@ def export_eval_auditum(
         extra_kwargs: dict[str, Any] = {}
         if approved_features is not None:
             extra_kwargs["approved_features"] = approved_features
+        audience = media_release_audience or "public"
+        sanitize_full_absence = target_projection == "full" and not include_audio
         exported = export_auditum(
-            store, akousma_id, output_path=output_path, projection=target_projection,
-            include_audio=include_audio, local_only=False,
-            media_release_audience=media_release_audience or "public",
+            _FullAbsenceExportProxy(store) if sanitize_full_absence else store,
+            akousma_id,
+            output_path=None if sanitize_full_absence else output_path,
+            projection=target_projection,
+            include_audio=include_audio,
+            local_only=False,
+            media_release_audience=audience,
             media_release_authority=media_release_authority,
-            media_release_basis=media_release_basis, authority=authority,
+            media_release_basis=media_release_basis,
+            authority=authority,
             strip_audiences=sorted({"owner_local", *(strip_audiences or [])}),
             **extra_kwargs,
         )
+        if sanitize_full_absence:
+            return _sanitize_full_withheld_media(
+                exported["archive_bytes"],
+                output_path,
+                audience=audience,
+                approved_features=approved_features,
+            )
         return Path(output_path) if output_path is not None else exported["archive_bytes"]
     finally:
         if owns:
@@ -633,6 +864,32 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--related", metavar="AKOUSMA_ID", help="print typed kinship links around one record")
     parser.add_argument("--verify", action="store_true", help="print a store integrity report")
+    parser.add_argument(
+        "--export-auditum",
+        metavar="AKOUSMA_ID",
+        help="export one record and its overlays as a verified .auditum archive",
+    )
+    parser.add_argument(
+        "--output",
+        metavar="PATH",
+        help="output path for --export-auditum (default: <AKOUSMA_ID>.auditum)",
+    )
+    parser.add_argument(
+        "--projection",
+        choices=("full", "redacted", "absent"),
+        default="redacted",
+        help="target Auditum projection for --export-auditum (default: redacted; thin requires external resolvers via API)",
+    )
+    parser.add_argument(
+        "--include-audio",
+        action="store_true",
+        help="embed audio in --export-auditum (requires --audience)",
+    )
+    parser.add_argument(
+        "--audience",
+        metavar="STR",
+        help="explicit non-local media release audience for --export-auditum",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -642,6 +899,35 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.related:
             print(json.dumps(related(args.related), indent=2, ensure_ascii=False))
+            return 0
+
+        if args.export_auditum:
+            if args.output:
+                out_path = Path(args.output)
+            else:
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", args.export_auditum)
+                out_path = Path(f"{safe_name}.auditum")
+            written = export_eval_auditum(
+                args.export_auditum,
+                output_path=out_path,
+                target_projection=args.projection,
+                include_audio=args.include_audio,
+                media_release_audience=args.audience,
+            )
+            written_path = Path(written)
+            print(
+                json.dumps(
+                    {
+                        "akousma_id": args.export_auditum,
+                        "output": str(written_path),
+                        "projection": args.projection,
+                        "include_audio": args.include_audio,
+                        "bytes": written_path.stat().st_size if written_path.is_file() else None,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
             return 0
 
         if args.show:
@@ -665,6 +951,14 @@ def main(argv: list[str] | None = None) -> int:
     except AkousmataUnavailable as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except (KeyError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        if type(exc).__name__ == "AuditumError":
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == "__main__":

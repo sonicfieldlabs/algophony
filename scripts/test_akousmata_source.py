@@ -10,10 +10,13 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -147,6 +150,177 @@ class PromptRecordShapeTests(unittest.TestCase):
         self.assertEqual(asset_ok["duration_seconds"], 4.5)
         self.assertEqual(asset_ok["sample_rate"], 48000)
         self.assertEqual(asset_ok["channels"], 2)
+
+    def test_v16_decision_only_subject_and_auditum_metadata(self):
+        record = {
+            "akousma_id": "akm_refusal_1",
+            "schema_version": "1.6.0",
+            "created_at": "2026-12-28T00:00:00Z",
+            "subject": "restricted indoor speech",
+            "provenance": {
+                "originating_app": "oida",
+                "source_type": "recorded",
+                "origin": "live-input",
+            },
+            "lineage": {"parent_akousma_ids": []},
+            "auditum": {
+                "contract": "earworm/auditum/v2",
+                "listenings": [],
+                "disagreements": [],
+                "honest_absences": [
+                    {
+                        "id": "abs_1",
+                        "kind": "refused",
+                        "subject": "raw audio",
+                        "attributed_to": "covenant",
+                    }
+                ],
+                "actions": [],
+                "route_decisions": [
+                    {
+                        "decision_id": "dec_1",
+                        "gate": "capture",
+                        "outcome": "refuse",
+                        "subject": "restricted indoor speech",
+                        "reason": "covenant prohibits capture",
+                        "decided_at": "2026-12-28T00:00:00Z",
+                        "authority": {
+                            "mode": "observe_only",
+                            "actor": "oida",
+                            "requires_confirmation": False,
+                            "reversible": True,
+                        },
+                    }
+                ],
+            },
+        }
+        prompt = akousmata_source.akousma_to_prompt_record(record)
+        self.assertEqual(prompt["prompt_text"], "restricted indoor speech")
+        self.assertEqual(prompt["subject"], "restricted indoor speech")
+        self.assertEqual(prompt["schema_version"], "1.6.0")
+        self.assertEqual(prompt["record_class"], "decision_only")
+        self.assertNotIn("listener_type", prompt)
+        self.assertEqual(
+            prompt["auditum"],
+            {
+                "record_class": "decision_only",
+                "listener_types": [],
+                "contract": "earworm/auditum/v2",
+                "route_decision_count": 1,
+                "honest_absence_count": 1,
+                "disagreement_count": 0,
+            },
+        )
+
+    def test_oida_listen_oida_human_and_plural_auditum_metadata(self):
+        oida_listen_rec = {
+            "akousma_id": "akm_listen_1",
+            "schema_version": "1.6.0",
+            "audio": {"asset_id": "a_l1"},
+            "provenance": {"originating_app": "oida"},
+            "lineage": {"parent_akousma_ids": []},
+            "listening": {
+                "oida.listen": {
+                    "contract": "oida/listening-event/v0.3",
+                    "summary": "distant rain against metal roof",
+                    "title": "rain roof",
+                }
+            },
+            "auditum": {
+                "contract": "earworm/auditum/v2",
+                "listenings": [
+                    {
+                        "listening_id": "lsn_1",
+                        "listener_id": "oida-moss",
+                        "listener_type": "agent",
+                        "created_at": "2026-12-28T00:00:00Z",
+                        "report_namespace": "oida.listen",
+                        "contract": "oida/listening-event/v0.3",
+                    }
+                ],
+                "disagreements": [],
+                "honest_absences": [],
+                "actions": [],
+                "route_decisions": [],
+            },
+        }
+        prompt_listen = akousmata_source.akousma_to_prompt_record(oida_listen_rec)
+        self.assertEqual(prompt_listen["prompt_text"], "distant rain against metal roof")
+        self.assertEqual(prompt_listen["record_class"], "agent")
+        self.assertEqual(prompt_listen["listener_type"], "agent")
+        self.assertEqual(prompt_listen["auditum"]["listener_types"], ["agent"])
+
+        # Fallback to oida.listen title when summary is omitted
+        oida_listen_rec["listening"]["oida.listen"].pop("summary")
+        self.assertEqual(
+            akousmata_source.akousma_to_prompt_record(oida_listen_rec)["prompt_text"],
+            "rain roof",
+        )
+
+        # oida.human note extraction (enveloped without top-level summary) + revision ref
+        human_rec = {
+            "akousma_id": "akm_human_1",
+            "schema_version": "1.6.0",
+            "subject": "harbor foghorn",
+            "provenance": {"originating_app": "oida"},
+            "lineage": {"parent_akousma_ids": []},
+            "listening": {
+                "oida.human": {
+                    "contract": "oida/human-listening/v1",
+                    "created_at": "2026-12-28T00:01:00Z",
+                    "payload": {"note": "two low horn blasts from the west pier"},
+                }
+            },
+            "auditum": {
+                "contract": "earworm/auditum/v2",
+                "listenings": [
+                    {
+                        "listening_id": "lsn_h1",
+                        "listener_id": "listener-1",
+                        "listener_type": "human",
+                        "created_at": "2026-12-28T00:01:00Z",
+                        "report_namespace": "oida.human",
+                        "contract": "oida/human-listening/v1",
+                    }
+                ],
+                "disagreements": [],
+                "honest_absences": [],
+                "actions": [],
+                "route_decisions": [],
+                "revision": {"revises_akousma_id": "akm_human_0"},
+            },
+        }
+        prompt_human = akousmata_source.akousma_to_prompt_record(human_rec)
+        self.assertEqual(prompt_human["prompt_text"], "two low horn blasts from the west pier")
+        self.assertEqual(prompt_human["subject"], "harbor foghorn")
+        self.assertEqual(prompt_human["record_class"], "human")
+        self.assertEqual(prompt_human["listener_type"], "human")
+        self.assertEqual(prompt_human["auditum"]["revises_akousma_id"], "akm_human_0")
+
+        # Plural listeners preserve all canonical types without collapsing to one
+        plural_rec = {
+            "akousma_id": "akm_plural_1",
+            "schema_version": "1.6.0",
+            "audio": {"asset_id": "a_p1"},
+            "provenance": {"originating_app": "oida"},
+            "lineage": {"parent_akousma_ids": []},
+            "auditum": {
+                "contract": "earworm/auditum/v2",
+                "listenings": [
+                    {"listener_type": "sensor"},
+                    {"listener_type": "community"},
+                ],
+                "disagreements": [{"id": "d1"}],
+                "honest_absences": [],
+                "actions": [],
+                "route_decisions": [],
+            },
+        }
+        prompt_plural = akousmata_source.akousma_to_prompt_record(plural_rec)
+        self.assertEqual(prompt_plural["record_class"], "plural_other")
+        self.assertNotIn("listener_type", prompt_plural)
+        self.assertEqual(prompt_plural["auditum"]["listener_types"], ["community", "sensor"])
+        self.assertEqual(prompt_plural["auditum"]["disagreement_count"], 1)
 
 
 @unittest.skipUnless(HAVE_AKOUSMA, "akousma package not available")
@@ -546,7 +720,9 @@ class AkousmataSourceTests(unittest.TestCase):
         self.assertIn("relation", ann_types)
 
         # In-memory bytes mode also returns a verified, deterministic archive
-        raw_bytes = akousmata_source.export_eval_auditum(cid, store=self.store)
+        raw_bytes = akousmata_source.export_eval_auditum(
+            cid, store=self.store, target_projection="full",
+        )
         self.assertIsInstance(raw_bytes, bytes)
         self.assertEqual(raw_bytes, out_path.read_bytes())
         mem_path = Path(self.tmp.name) / f"{cid}-mem.auditum"
@@ -759,7 +935,6 @@ class AkousmataSourceTests(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
     def test_export_eval_auditum_strips_inline_wav_when_include_audio_false(self):
-        import io
         import wave
 
         buf = io.BytesIO()
@@ -796,6 +971,237 @@ class AkousmataSourceTests(unittest.TestCase):
         self.assertNotIn(b"RIFF", all_bytes)
         self.assertNotIn(wav_bytes, all_bytes)
         self.assertNotIn(wav_b64.encode("ascii"), all_bytes)
+
+    @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_export_eval_auditum_defaults_to_redacted_with_private_location(self):
+        rec = akousma.new_akousma(
+            audio={"asset_id": "loc_clip_1", "duration_seconds": 6.0},
+            originating_app="oida",
+            summary="river bend at dusk",
+            location={"lat": 6.2442, "lon": -75.5812, "label": "secret-field-site", "source": "gps"},
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        sha_before = self.store.record_sha256(rid)
+        akousmata_source.write_eval(rid, {"suite": "spatial_eval", "score": 0.88}, store=self.store)
+
+        # Calling export_eval_auditum(rid) with default arguments succeeds on a
+        # record carrying private location by projecting to "redacted".
+        raw_bytes = akousmata_source.export_eval_auditum(rid, store=self.store)
+        self.assertIsInstance(raw_bytes, bytes)
+        out_path = Path(self.tmp.name) / "default-redacted.auditum"
+        out_path.write_bytes(raw_bytes)
+        report = auditum.verify(out_path, verify_signatures=False)
+        self.assertTrue(report.ok, f"auditum.verify failed: {report}")
+        self.assertEqual(report.manifest["projection"], "redacted")
+
+        container = auditum.load_container(out_path)
+        self.assertFalse(any(p.startswith("disclosures/") for p in container.payloads))
+        all_bytes = container.manifest_raw + b"".join(container.payloads.values())
+        self.assertNotIn(b"secret-field-site", all_bytes)
+        eval_layers = [
+            json.loads(container.payloads[p])
+            for p, e in container.manifest["entries"].items()
+            if e["role"] == "layer" and json.loads(container.payloads[p]).get("annotation_type") == "evaluation"
+        ]
+        self.assertEqual(len(eval_layers), 1)
+        self.assertEqual(self.store.record_sha256(rid), sha_before)
+
+    @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_cli_export_auditum(self):
+        audio_bytes = b"cli audio payload"
+        uri = self.store.put_audio(audio_bytes, ext="wav")
+        rec = akousma.new_akousma(
+            audio={
+                "asset_id": "cli_clip_1",
+                "uri": uri,
+                "content_hash": "sha256:" + hashlib.sha256(audio_bytes).hexdigest(),
+                "duration_seconds": 2.0,
+            },
+            originating_app="oida",
+            summary="cli export encounter",
+            location={"lat": 6.2442, "lon": -75.5812, "label": "cli-private-site", "source": "gps"},
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        akousmata_source.write_eval(rid, {"suite": "cli_suite", "score": 0.95}, store=self.store)
+
+        out_path = Path(self.tmp.name) / "cli-redacted.auditum"
+        with patch.dict(os.environ, {"AKOUSMATA_PATH": self.tmp.name}):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = akousmata_source.main(["--export-auditum", rid, "--output", str(out_path)])
+            self.assertEqual(code, 0, stderr.getvalue())
+            meta = json.loads(stdout.getvalue())
+            self.assertEqual(meta["akousma_id"], rid)
+            self.assertEqual(meta["output"], str(out_path))
+            self.assertEqual(meta["projection"], "redacted")
+            self.assertFalse(meta["include_audio"])
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(meta["bytes"], out_path.stat().st_size)
+
+            report = auditum.verify(out_path, verify_signatures=False)
+            self.assertTrue(report.ok)
+            self.assertEqual(report.manifest["projection"], "redacted")
+            container = auditum.load_container(out_path)
+            all_bytes = container.manifest_raw + b"".join(container.payloads.values())
+            self.assertNotIn(b"cli-private-site", all_bytes)
+            self.assertFalse(any(m["status"] == "embedded" for m in container.manifest["media"]))
+
+            # --include-audio without --audience fails cleanly with exit code 1
+            err_buf = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err_buf):
+                bad_code = akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(Path(self.tmp.name) / "no-aud.auditum"),
+                    "--include-audio",
+                ])
+            self.assertEqual(bad_code, 1)
+            self.assertIn("audience", err_buf.getvalue().lower())
+
+            # --include-audio with explicit --audience succeeds and embeds audio
+            audio_out = Path(self.tmp.name) / "cli-audio.auditum"
+            stdout_aud = io.StringIO()
+            stderr_aud = io.StringIO()
+            with redirect_stdout(stdout_aud), redirect_stderr(stderr_aud):
+                aud_code = akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(audio_out),
+                    "--projection", "redacted",
+                    "--include-audio",
+                    "--audience", "research",
+                ])
+            self.assertEqual(aud_code, 0, stderr_aud.getvalue())
+            aud_report = auditum.verify(audio_out, verify_signatures=False)
+            self.assertTrue(aud_report.ok)
+            self.assertTrue(any(m["status"] == "embedded" for m in aud_report.manifest["media"]))
+
+            # Explicit --projection full works on a disclosure-free record
+            full_out = Path(self.tmp.name) / "cli-full.auditum"
+            stdout_full = io.StringIO()
+            with redirect_stdout(stdout_full), redirect_stderr(io.StringIO()):
+                full_code = akousmata_source.main([
+                    "--export-auditum", self.child["akousma_id"],
+                    "--output", str(full_out),
+                    "--projection", "full",
+                ])
+            self.assertEqual(full_code, 0)
+            self.assertEqual(auditum.verify(full_out, verify_signatures=False).manifest["projection"], "full")
+
+            # Omitting --output defaults to <AKOUSMA_ID>.auditum in current directory
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(self.tmp.name)
+                stdout_def = io.StringIO()
+                with redirect_stdout(stdout_def), redirect_stderr(io.StringIO()):
+                    def_code = akousmata_source.main(["--export-auditum", rid])
+                self.assertEqual(def_code, 0)
+                def_meta = json.loads(stdout_def.getvalue())
+                default_out = Path(self.tmp.name) / f"{rid}.auditum"
+                self.assertEqual(Path(def_meta["output"]).resolve(), default_out.resolve())
+                self.assertTrue(default_out.is_file())
+                self.assertTrue(auditum.verify(default_out, verify_signatures=False).ok)
+            finally:
+                os.chdir(prev_cwd)
+
+            # Missing record returns exit code 1 cleanly
+            miss_err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(miss_err):
+                miss_code = akousmata_source.main([
+                    "--export-auditum", "akm_does_not_exist",
+                    "--output", str(Path(self.tmp.name) / "missing.auditum"),
+                ])
+            self.assertEqual(miss_code, 1)
+
+            # --projection thin is rejected by CLI (cannot invoke thin export without resolvers)
+            thin_err = io.StringIO()
+            with (
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(thin_err),
+                self.assertRaises(SystemExit) as thin_ctx,
+            ):
+                akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(Path(self.tmp.name) / "thin.auditum"),
+                    "--projection", "thin",
+                ])
+            self.assertEqual(thin_ctx.exception.code, 2)
+            self.assertIn("invalid choice: 'thin'", thin_err.getvalue())
+
+            # Existing file (FileExistsError) and existing directory (IsADirectoryError) return exit code 1
+            exists_err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(exists_err):
+                exists_code = akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(out_path),
+                ])
+            self.assertEqual(exists_code, 1)
+            self.assertIn("error:", exists_err.getvalue())
+
+            dir_out = Path(self.tmp.name) / "existing-dir.auditum"
+            dir_out.mkdir()
+            dir_err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(dir_err):
+                dir_code = akousmata_source.main([
+                    "--export-auditum", rid,
+                    "--output", str(dir_out),
+                ])
+            self.assertEqual(dir_code, 1)
+            self.assertIn("error:", dir_err.getvalue())
+
+    @unittest.skipUnless(HAVE_AUDITUM and HAVE_GOVERNED_IO, "governed Auditum IO not available")
+    def test_export_eval_auditum_full_without_audio_sanitizes_duration_absence(self):
+        from datetime import UTC, datetime
+
+        rec = akousma.new_akousma(
+            audio={"asset_id": "dur_full_1", "duration_seconds": 8.0},
+            originating_app="oida",
+            summary="disclosure-free duration-bearing take",
+        )
+        rec["provenance"]["consent_status"] = "owned"
+        rid = self.store.put(rec)
+        sha_before = self.store.record_sha256(rid)
+        akousmata_source.write_eval(rid, {"suite": "full_absence", "score": 0.93}, store=self.store)
+
+        out_path = Path(self.tmp.name) / "full-duration-sanitized.auditum"
+        written = akousmata_source.export_eval_auditum(
+            rid,
+            output_path=out_path,
+            store=self.store,
+            target_projection="full",
+            include_audio=False,
+        )
+        self.assertEqual(written, out_path)
+        self.assertTrue(out_path.is_file())
+
+        report = auditum.verify(out_path, verify_signatures=False)
+        self.assertTrue(report.ok, f"auditum.verify failed: {report}")
+        self.assertEqual(report.manifest["projection"], "full")
+        self.assertEqual(
+            report.manifest["media"],
+            [{"absence_kind": "refused", "attributed_to": "oida", "id": "m0", "status": "withheld"}],
+        )
+
+        # Must pass auditum.authorize_export() with NO approved_absence_metadata waiver.
+        ctx = {
+            "destination_audience": "public",
+            "evaluation_time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "public_fields_reviewed": True,
+            "reviewed_profiles": ["org.sonicfieldlabs.akousma/1"],
+        }
+        self.assertTrue(auditum.authorize_export(out_path, ctx))
+
+        # Bytes mode matches file output deterministically and restores losslessly with duration intact.
+        raw_bytes = akousmata_source.export_eval_auditum(
+            rid, store=self.store, target_projection="full", include_audio=False,
+        )
+        self.assertEqual(raw_bytes, out_path.read_bytes())
+        with akousma.AkousmataStore(Path(self.tmp.name) / "restore-full-dur") as target:
+            import_auditum(target, raw_bytes, import_akousma=True)
+            self.assertEqual(target.get(rid)["audio"]["duration_seconds"], 8.0)
+            self.assertEqual(target.effective_record(rid), effective_record(self.store, rid))
+        self.assertEqual(self.store.record_sha256(rid), sha_before)
 
     def test_find_by_hash_and_verify(self):
         first = akousma.new_akousma(
