@@ -22,6 +22,7 @@ const PROVIDER_LIMITS: Record<string, number> = {
   audiogen_local: 30,
   moss_sfx_local: 30,
   moss_sfx_mlx: 30,
+  moss_sfx_v2_local: 30,
   stable_audio_open_local: 47,
   tangoflux_local: 30,
   audiogen_hf_endpoint: 30,

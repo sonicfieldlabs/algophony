@@ -26,9 +26,12 @@ private notes are mounted at runtime and are not part of Git history.
 ## The Algophony Test (Dual-Track Acousmatic Benchmark)
 
 The Algophony Test evaluates both sides of Artificial Audio Intelligence over a
-standardized, shortcut-audited acoustic channel (`32 kHz` mono, `10.000 s` exact,
-`30 Hz–14 kHz` band-limited, `30 ms` Tukey fades, `-23.0 LUFS` pair-matched,
-44-byte metadata-stripped PCM WAV):
+standardized, shortcut-audited acoustic channel (**Release v1.0-Core**,
+Sanitizer v2: `32 kHz` mono, `10.000 s` exact, `100 Hz–4.6 kHz` common-band
+mastered with independent per-item targets, `20 ms` Tukey fades, `-23.0 LUFS`
+within `±0.25 LU`, 44-byte metadata-stripped `PCM_16` WAV; companion
+`v1.0-Wideband` / archived Pilot v0.1 channel uses `30 Hz–14 kHz` loudness-only
+standardization):
 
 - **Track 1 (`Algophony-Listen`)**: Two-phase anti-priming listening protocol
   (unprimed Phase A ecological listening $\to$ Phase B origin audit) scoring
@@ -48,10 +51,14 @@ standardized, shortcut-audited acoustic channel (`32 kHz` mono, `10.000 s` exact
   divergence $\text{JSD}_{\text{cues}}$, expertise gap, and self-recognition asymmetry
   over identical coupled clips.
 
-Read the full specification in [`docs/algophony-test-protocol.md`](docs/algophony-test-protocol.md)
+Read the full specification in [`docs/algophony-test-protocol.md`](docs/algophony-test-protocol.md),
+the technical report in [`docs/algophony-test-report.md`](docs/algophony-test-report.md),
 and the split-licensed Hugging Face dataset card in [`benchmark/DATASET_CARD.md`](benchmark/DATASET_CARD.md).
-The [Pilot v0.1 leaderboard](benchmark/exports/algophony-test-leaderboard.json)
-is for calibration only. Gate 1 and the Gate 2 bandwidth probe remain blocked.
+**Release `v1.0.0` (`v1.0-Core`)** (`400` primary clips across four local
+open-weights generators plus `60` quarantined controls) is zero-override
+qualified with disclosed minor warnings across Gate 0, Gate 1a/1b, and Gate 2.
+The archived [Pilot v0.1 leaderboard](benchmark/exports/algophony-test-leaderboard.json)
+remains strictly for calibration only (`allow_audit_fail_override: true`).
 The [schema preview](benchmark/exports/algophony-test-leaderboard.preview.json)
 contains illustrative profiles.
 

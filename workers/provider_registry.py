@@ -13,6 +13,7 @@ import importlib.util
 import os
 import platform
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ DEFAULT_PROVIDER_CHAIN = (
     "stable_audio_open_local,"
     "audiogen_local,"
     "moss_sfx_mlx,"
+    "moss_sfx_v2_local,"
     "moss_sfx_local"
 )
 
@@ -143,6 +145,21 @@ PROVIDER_REGISTRY: dict[str, ProviderSpec] = {
         optional_dependencies=["mlx"],
         max_duration_seconds=30,
         supports_seed=True,
+    ),
+    "moss_sfx_v2_local": ProviderSpec(
+        provider_id="moss_sfx_v2_local",
+        name="MOSS SoundEffect v2.0 Local",
+        type="ml_model",
+        runtime="local",
+        module="workers.adapters.moss_soundeffect_v2_local",
+        class_name="MOSSSoundEffectV2LocalAdapter",
+        version="OpenMOSS-Team/MOSS-SoundEffect-v2.0",
+        license_status="OpenMOSS SoundEffect v2.0 generated output - Apache-2.0 model; verify upstream terms",
+        install_hint="Set ALGOPHONY_MOSS_V2_MODEL_DIR and ALGOPHONY_MOSS_V2_REPO_DIR (and optionally ALGOPHONY_MOSS_V2_PYTHON).",
+        env_requirements=["ALGOPHONY_MOSS_V2_MODEL_DIR", "ALGOPHONY_MOSS_V2_REPO_DIR"],
+        max_duration_seconds=30,
+        supports_seed=True,
+        default_parameters={"steps": 25, "cfg_scale": 4.0, "sigma_shift": 5.0},
     ),
     "stable_audio_open_local": ProviderSpec(
         provider_id="stable_audio_open_local",
@@ -331,6 +348,8 @@ ALIASES = {
     "audiocraft": "audiogen_local",
     "moss": "moss_sfx_local",
     "moss_sfx": "moss_sfx_local",
+    "moss_sfx_v2": "moss_sfx_v2_local",
+    "moss_v2": "moss_sfx_v2_local",
     "moss_mlx": "moss_sfx_mlx",
     "stable_audio": "stable_audio_open_local",
     "stable_audio_open": "stable_audio_open_local",
@@ -455,6 +474,36 @@ def provider_status(provider_id: str) -> dict[str, Any]:
             record["status"] = "configured_missing_key"
             record["status_reason"] = f"Missing existing path(s): {', '.join(missing_paths)}"
             return record
+
+    if key == "moss_sfx_v2_local":
+        raw_model = os.getenv("ALGOPHONY_MOSS_V2_MODEL_DIR", "").strip()
+        raw_repo = os.getenv("ALGOPHONY_MOSS_V2_REPO_DIR", "").strip()
+        raw_py = os.getenv("ALGOPHONY_MOSS_V2_PYTHON", "").strip()
+        model_dir = Path(raw_model).expanduser() if raw_model else None
+        repo_dir = Path(raw_repo).expanduser() if raw_repo else None
+        if model_dir is None or not model_dir.is_dir():
+            record["status"] = "configured_missing_key"
+            record["status_reason"] = "Missing existing directory: ALGOPHONY_MOSS_V2_MODEL_DIR"
+            return record
+        has_model_files = any(
+            (model_dir / marker).exists()
+            for marker in ("config.json", "model_index.json", "dit", "vae", "text_encoder")
+        ) or any(model_dir.glob("*.json")) or any(model_dir.glob("*.safetensors"))
+        if not has_model_files:
+            record["status"] = "configured_missing_key"
+            record["status_reason"] = "ALGOPHONY_MOSS_V2_MODEL_DIR is missing expected MOSS v2 model files."
+            return record
+        if repo_dir is None or not (repo_dir / "moss_soundeffect_v2").is_dir():
+            record["status"] = "configured_missing_key"
+            record["status_reason"] = "ALGOPHONY_MOSS_V2_REPO_DIR must contain moss_soundeffect_v2/."
+            return record
+        if raw_py:
+            py_p = Path(raw_py).expanduser()
+            if not ((py_p.is_file() and os.access(py_p, os.X_OK)) or shutil.which(raw_py)):
+                record["status"] = "configured_missing_key"
+                record["status_reason"] = "ALGOPHONY_MOSS_V2_PYTHON is not an executable Python interpreter."
+                return record
+        return record
 
     if key == "stable_audio_3_mlx":
         if platform.system() != "Darwin" or platform.machine() != "arm64":

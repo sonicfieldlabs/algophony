@@ -76,8 +76,10 @@
       "type": ["string", "null"],
       "enum": [
         "sa3_same_roundtrip",
+        "dac_48k_roundtrip",
         "impossible_ecology",
         "procedural_anchor",
+        "attention_real",
         "inpaint_hybrid",
         null
       ]
@@ -144,6 +146,13 @@
     "is_attention_check": {
       "type": "boolean",
       "default": false
+    },
+    "attention_expected_class": {
+      "type": ["string", "null"],
+      "enum": ["real", "synthetic", null]
+    },
+    "sample_aligned": {
+      "type": ["boolean", "null"]
     },
     "reference_scene_card": {
       "type": ["object", "null"],

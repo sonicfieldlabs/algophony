@@ -187,9 +187,10 @@ def test_probability_shifts_penalties_signed_sdt_and_leaderboard():
 def test_codec_requires_alignment_and_valid_controls():
     r, s, x, y = items = refs()
     r.source_entry_id = "source"
-    r.sanitize_metrics = {"crop_start_s": 2}
+    r.sanitize_metrics = {"crop_start_s": 2, "crop_end_s": 12}
     control = ReferenceItem("control", "diagnostic", diagnostic_stratum="sa3_same_roundtrip",
-                            family_id=r.family_id, source_entry_id="source", sanitize_metrics={"crop_start_s": 2})
+                            family_id=r.family_id, source_entry_id="source",
+                            sanitize_metrics={"crop_start_s": 2, "crop_end_s": 12})
     subs = [sub(r, .1), sub(s, .8), sub(x, .9), sub(y, .7), sub(control, .3), sub(control, .5, flip=True)]
     assert score_codec_subtraction(subs, items)["delta_codec"] is None
     items.append(control)
@@ -198,7 +199,10 @@ def test_codec_requires_alignment_and_valid_controls():
     assert report["n_aligned_controls"] == report["n_triples"] == 1
     assert score_codec_subtraction([sub(r, .1), sub(control, .2)], items)["delta_residual"] is None
     assert score_codec_subtraction(subs[:4] + [sub(control, None)], items)["delta_codec"] is None
-    control.sanitize_metrics = {"crop_start_s": 0}
+    # Missing crop_end_s without sample_aligned=True MUST be rejected
+    control.sanitize_metrics = {"crop_start_s": 2}
+    assert score_codec_subtraction(subs, items)["delta_codec"] is None
+    control.sanitize_metrics = {"crop_start_s": 0, "crop_end_s": 10}
     assert score_codec_subtraction(subs, items)["delta_codec"] is None
     control.sanitize_metrics = None
     control.sample_aligned = False
@@ -209,6 +213,60 @@ def test_codec_requires_alignment_and_valid_controls():
     assert score_codec_subtraction(subs, items)["delta_codec"] is None
     control.matched_pair_id = r.matched_pair_id
     assert score_codec_subtraction(subs, items)["delta_residual"] == .5
+
+    # Missing alignment evidence (no crop bounds AND sample_aligned=None) MUST be rejected
+    unverified = ReferenceItem(
+        "ctrl_unverified", "diagnostic", diagnostic_stratum="dac_48k_roundtrip",
+        matched_pair_id=r.matched_pair_id, family_id=r.family_id, source_entry_id="source",
+        sanitize_metrics=None, sample_aligned=None,
+    )
+    assert score_codec_subtraction(subs + [sub(unverified, 0.4)], items[:4] + [unverified])["n_aligned_controls"] == 0
+
+    # Separate SAME vs DAC reporting in by_codec + unique synthetic twin check
+    dac = ReferenceItem(
+        "ctrl_dac", "diagnostic", diagnostic_stratum="dac_48k_roundtrip",
+        matched_pair_id=r.matched_pair_id, family_id=r.family_id, source_entry_id="source",
+        sanitize_metrics={"crop_start_s": 2, "crop_end_s": 12},
+    )
+    both = score_codec_subtraction(subs + [sub(dac, 0.4)], items + [dac])
+    assert set(both["by_codec"].keys()) == {"sa3_same_roundtrip", "dac_48k_roundtrip"}
+    assert both["by_codec"]["sa3_same_roundtrip"]["delta_codec"] == pytest.approx(0.2, abs=1e-6)
+    assert both["by_codec"]["dac_48k_roundtrip"]["delta_codec"] == pytest.approx(0.3, abs=1e-6)
+    assert both["by_codec"]["dac_48k_roundtrip"]["delta_residual"] == pytest.approx(0.4, abs=1e-6)
+
+
+def test_track2_attention_real_stratum_grading():
+    from algophony_bench.contracts import HumanResponseRecord
+    from algophony_bench.scoring.synth import filter_valid_human_responses
+
+    r, s, _, _ = refs()
+    attn = ReferenceItem(
+        "attn_real_1", "diagnostic", diagnostic_stratum="attention_real",
+        is_attention_check=True,
+    )
+    ref_map = {it.item_id: it for it in (r, s, attn)}
+
+    def _hr(sid: str, item_id: str, rating: int, is_attn: bool = False) -> HumanResponseRecord:
+        return HumanResponseRecord(
+            response_id=f"{sid}_{item_id}", session_id=sid, rater_id_hash=f"rater_{sid}",
+            item_id=item_id, submitted_at="2026-12-29T00:00:00Z", cohort="general",
+            playback_device="studio_headphones", headphone_check_passed=True,
+            authenticity_rating=rating, spatial_coherence=4, ecological_plausibility=4,
+            cue_types=[], perceived_layers=["biophony"], note=None,
+            playback_ratio=1.0, play_count=1, reaction_time_ms=4000.0,
+            is_attention_check=is_attn,
+        )
+
+    # s1 passes attention_real (rating 2 <= 3), s2 fails attention_real (rating 5 >= 4)
+    resps = [
+        _hr("s1", r.item_id, 2),
+        _hr("s1", attn.item_id, 2, is_attn=True),
+        _hr("s2", r.item_id, 2),
+        _hr("s2", attn.item_id, 5, is_attn=True),
+    ]
+    valid, rep = filter_valid_human_responses(resps, ref_map)
+    assert rep["failed_attention_sessions"] == 1
+    assert [v.session_id for v in valid] == ["s1"]
 
 
 def test_cli_provenance_blocks_changed_or_missing_settings(tmp_path, temp_dataset_bundle):
