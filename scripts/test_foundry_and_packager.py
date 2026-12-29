@@ -766,21 +766,53 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "test_hidden"):
                 package_blind_release(staged, out_dir=tdir / "bad_diag", diagnostic_items=bad_diag, allow_audit_fail=True, run_16k_ablation=False)
 
-            # Disallowed per-item provenance inside admission_summary MUST be blocked
-            with self.assertRaisesRegex(ValueError, "forbidden|disallowed"):
+            # Disallowed per-item provenance, nested text, real_entry_id, or pair_* keys inside admission_summary MUST be blocked
+            for bad_adm in (
+                {"matched_pair_id": "pair_000"},
+                {"by_generator": {"pair_000": {"pairs": 1}}},
+                {"real_entry_id": "entry_000"},
+                {"by_generator": {"moss_sfx_v2_local": {"note": "free text scene card"}}},
+            ):
+                with self.assertRaisesRegex(ValueError, "forbidden|Disallowed|disallowed"):
+                    package_blind_release(
+                        staged,
+                        out_dir=tdir / "bad_adm",
+                        allow_audit_fail=True,
+                        run_16k_ablation=False,
+                        admission_summary=bad_adm,
+                    )
+
+            # /tmp/ paths in public attribution MUST be rejected; Freesound filenames MUST be stripped from ledger
+            with self.assertRaisesRegex(ValueError, "forbidden"):
                 package_blind_release(
-                    staged,
-                    out_dir=tdir / "bad_adm",
+                    [dict(staged[0], attribution="/tmp/secret_field.wav")],
+                    out_dir=tdir / "bad_attr",
                     allow_audit_fail=True,
                     run_16k_ablation=False,
-                    admission_summary={"matched_pair_id": "pair_000"},
+                )
+            staged[0]["attribution"] = '"20100803.surf.seagulls.wav" by dobroide (Freesound #102852, https://freesound.org/s/102852/) — CC-BY-4.0'
+            staged[1]["attribution"] = '"river-loop.wav" by Erbsland-Music (Freesound #184630, https://freesound.org/people/Erbsland-Music/sounds/184630/) — CC-BY-4.0'
+
+            # Missing family_id MUST fail under release strictness (allow_audit_fail=False)
+            with self.assertRaisesRegex(ValueError, "family_id"):
+                package_blind_release(
+                    [dict(staged[0], family_id="")],
+                    out_dir=tdir / "missing_fam",
+                    allow_audit_fail=False,
+                    run_16k_ablation=False,
                 )
 
-            # Valid public diagnostics: sealed provenance stays in sealed/key_diagnostic.jsonl ONLY;
-            # Gate 0 audits all primary + diagnostic containers (12 + 2 = 14)
+            # Build one truly sample-aligned codec control (exact copy of r_1.wav) and one unaligned codec control
+            aligned_codec_wav = tdir / "diag_same_aligned.wav"
+            sf.write(str(aligned_codec_wav), sf.read(str(tdir / "r_1.wav"))[0], 32000)
+
+            # Valid diagnostics:
+            # - eval_public-derived codec controls are SEALED in sealed/codec_controls/ (NEVER in public/diagnostic/)
+            # - Independent non-eval diagnostics stay in public/diagnostic/ with sealed provenance stripped
+            # - Gate 0 audits all primary + public diagnostic + sealed codec containers (12 + 1 + 2 = 15)
             good_diags = [
                 {
-                    "diagnostic_id": "diag_dac_000",
+                    "diagnostic_id": "diag_dac_unaligned",
                     "split": "diagnostic",
                     "diagnostic_stratum": "dac_48k_roundtrip",
                     "matched_pair_id": "pair_000",
@@ -791,6 +823,20 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
                     "redistribution_allowed": True,
                     "audio_path": str(diag_wav),
                     "compiled_prompt": "secret prompt",
+                    "parent_crop_start_s": 0.25,
+                    "parent_crop_end_s": 10.25,
+                },
+                {
+                    "diagnostic_id": "diag_same_aligned",
+                    "split": "diagnostic",
+                    "diagnostic_stratum": "sa3_same_roundtrip",
+                    "matched_pair_id": "pair_001",
+                    "family_id": "fam_001",
+                    "source_dataset": "isd_binaural",
+                    "source_entry_id": "entry_001",
+                    "license_spdx": "CC-BY-4.0",
+                    "redistribution_allowed": True,
+                    "audio_path": str(aligned_codec_wav),
                     "parent_crop_start_s": 0.25,
                     "parent_crop_end_s": 10.25,
                 },
@@ -819,20 +865,142 @@ class PairGeneratorAndBlindPackagerTests(unittest.TestCase):
             )
             pub = Path(res["public_dir"])
             sealed = Path(res["sealed_dir"])
-            self.assertEqual(res["audit_report"]["gate0"]["n_checked"], 14)
+            self.assertEqual(res["audit_report"]["gate0"]["n_checked"], 15)
 
+            # Attribution ledger strips original Freesound audio filenames & URLs (including hyphenated authors)
+            ledger_text = (pub / "ATTRIBUTION_LEDGER.json").read_text(encoding="utf-8")
+            self.assertNotIn("20100803.surf.seagulls.wav", ledger_text)
+            self.assertNotIn("river-loop.wav", ledger_text)
+            self.assertNotIn("freesound.org", ledger_text)
+            self.assertIn("dobroide (Freesound, CC-BY-4.0)", ledger_text)
+            self.assertIn("Erbsland-Music (Freesound, CC-BY-4.0)", ledger_text)
+
+            # Public diagnostic contains ONLY the independent attention_real control (ZERO eval-derived codec audio!)
             pub_diags = [json.loads(l) for l in (pub / "diagnostic" / "manifest.jsonl").read_text().splitlines() if l.strip()]
-            self.assertEqual(len(pub_diags), 2)
+            self.assertEqual(len(pub_diags), 1)
+            self.assertEqual(pub_diags[0]["diagnostic_stratum"], "attention_real")
             for row in pub_diags:
                 self.assertEqual(set(row.keys()), set(PUBLIC_DIAGNOSTIC_KEYS))
                 for forbidden in ("matched_pair_id", "family_id", "source_entry_id", "compiled_prompt", "reference_scene_card"):
                     self.assertNotIn(forbidden, row)
 
             sealed_diags = [json.loads(l) for l in (sealed / "key_diagnostic.jsonl").read_text().splitlines() if l.strip()]
-            self.assertEqual(len(sealed_diags), 2)
-            attn_row = next(r for r in sealed_diags if r["diagnostic_stratum"] == "attention_real")
-            self.assertTrue(attn_row["is_attention_check"])
-            self.assertEqual(attn_row["attention_expected_class"], "real")
+            self.assertEqual(len(sealed_diags), 1)
+            self.assertTrue(sealed_diags[0]["is_attention_check"])
+            self.assertEqual(sealed_diags[0]["attention_expected_class"], "real")
+
+            # eval_public-derived codec controls are sealed cleanly with waveform-verified alignment flags
+            sealed_codecs = [json.loads(l) for l in (sealed / "key_codec_controls.jsonl").read_text().splitlines() if l.strip()]
+            self.assertEqual(len(sealed_codecs), 2)
+            by_stratum = {r["diagnostic_stratum"]: r for r in sealed_codecs}
+            self.assertFalse(by_stratum["dac_48k_roundtrip"]["sample_aligned"])
+            self.assertTrue(by_stratum["sa3_same_roundtrip"]["sample_aligned"])
+            self.assertTrue(res["audit_report"]["gate2"]["public_diagnostic_eval_overlap"]["passed"])
+
+            # Gate 2 MUST flag a public diagnostic that reuses an eval_public waveform
+            leaky_attn_diag = [{
+                "diagnostic_id": "diag_attn_reuse",
+                "split": "diagnostic",
+                "diagnostic_stratum": "attention_real",
+                "family_id": "fam_attn_reuse",
+                "source_dataset": "isd_binaural",
+                "license_spdx": "CC-BY-4.0",
+                "redistribution_allowed": True,
+                "is_attention_check": True,
+                "audio_path": str(tdir / "r_0.wav"),
+            }]
+            res_leak = package_blind_release(
+                staged,
+                out_dir=tdir / "leaky_diag",
+                diagnostic_items=leaky_attn_diag,
+                benchmark_version="1.0.0-rc",
+                sanitizer_mode="v2",
+                allow_audit_fail=True,
+                audit_permutations=0,
+                run_16k_ablation=False,
+            )
+            self.assertFalse(res_leak["audit_report"]["gate2"]["public_diagnostic_eval_overlap"]["passed"])
+            self.assertFalse(res_leak["audit_report"]["gate2"]["passed"])
+
+    def test_v1_reproducibility_microsound_cc0_gate_and_missing_rir_guard(self):
+        from workers.curation.foundry_curate import load_microsound_anchors
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Microsound loader rejects non-CC0 licenses
+            ms_root = tdir / "foundry"
+            (ms_root / "ledgers").mkdir(parents=True)
+            a_cc0 = ms_root / "audio" / "ok.wav"
+            a_ccby = ms_root / "audio" / "bad.wav"
+            _write_noise_flac(a_cc0, sr=32000, duration_s=10.5, seed=11)
+            _write_noise_flac(a_ccby, sr=32000, duration_s=10.5, seed=12)
+            (ms_root / "ledgers" / "stage1_s0_public_tier_a.ledger.json").write_text(
+                json.dumps({
+                    "entries": [
+                        {
+                            "entry_id": "ms_cc0",
+                            "source_dataset": "acoulogy_microsound_synth_v1",
+                            "family_id": "ms_f1",
+                            "split": "reserved_test",
+                            "license_spdx": "CC0-1.0",
+                            "raw_audio_redistributed": True,
+                            "relative_path": "audio/ok.wav",
+                            "sample_rate_hz": 32000,
+                            "duration_sec": 10.5,
+                        },
+                        {
+                            "entry_id": "ms_ccby",
+                            "source_dataset": "acoulogy_microsound_synth_v1",
+                            "family_id": "ms_f2",
+                            "split": "reserved_test",
+                            "license_spdx": "CC-BY-4.0",
+                            "raw_audio_redistributed": True,
+                            "relative_path": "audio/bad.wav",
+                            "sample_rate_hz": 32000,
+                            "duration_sec": 10.5,
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            ms = load_microsound_anchors(ms_root, n_clips=5, seed=7)
+            self.assertEqual([r["entry_id"] for r in ms], ["ms_cc0"])
+
+            # Tier 3 split produces 30 inpaint_hybrid (SA3) + 30 rir_hybrid (TangoFlux/MOSS) on v1_core
+            fake_curated = [
+                {
+                    "entry_id": f"e_{i:03d}",
+                    "split": "dev" if i < 20 else ("eval_public" if i < 140 else "test_hidden"),
+                    "family_id": f"f_{i:03d}",
+                    "source_dataset": "isd_binaural" if i < 140 else "eme_owned_archive",
+                    "contamination_stratum": "low_exposure_public" if i < 140 else "unseen_private_owned",
+                    "license_spdx": "CC-BY-4.0" if i < 140 else "OWNED-WEIGHTS-OPEN-RAW-PRIVATE",
+                    "redistribution_allowed": i < 140,
+                    "audio_path": str(a_cc0),
+                    "acoustic_caption": "Ambient forest breeze with distant birds.",
+                    "acousmatic_caption": "Soft broadband texture.",
+                    "dsp_summary": {},
+                    "category": "binaural_soundscape",
+                    "raw_tags": ["forest"],
+                }
+                for i in range(200)
+            ]
+            v1_pairs = compile_pair_specs(fake_curated)
+            modes = {}
+            for p in v1_pairs:
+                modes[p["generation_mode"]] = modes.get(p["generation_mode"], 0) + 1
+            self.assertEqual(modes.get("inpaint_hybrid"), 30)
+            self.assertEqual(modes.get("rir_hybrid"), 30)
+
+            # Missing RIR directory MUST raise FileNotFoundError instead of silently falling back
+            rir_spec = next(p for p in v1_pairs if p["generation_mode"] == "rir_hybrid")
+            with self.assertRaises(FileNotFoundError):
+                run_pair_generation(
+                    [rir_spec],
+                    output_dir=tdir / "gen_out",
+                    provider_override="synth_baseline",
+                    rir_dir=tdir / "missing_rirs",
+                )
 
 
 if __name__ == "__main__":

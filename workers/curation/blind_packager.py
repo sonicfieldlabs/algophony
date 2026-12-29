@@ -43,12 +43,18 @@ from workers.analysis.sanitize import (
     CORE_MONO_V1_CONFIG,
     STEREO_COMPANION_CONFIG,
     SanitizeTrackConfig,
+    decode_audio_float64,
+    sample_class_blind_v2_lhc_targets,
     sanitize_file,
     sanitize_pair,
     sanitize_pair_v2,
     sanitize_single_v2,
 )
-from workers.analysis.shortcut_audit import EmbeddingExtractor, run_full_shortcut_audit
+from workers.analysis.shortcut_audit import (
+    EmbeddingExtractor,
+    _extract_gate2_lag_envelope,
+    run_full_shortcut_audit,
+)
 from workers.report_identity import build_blind_item_id
 
 
@@ -74,10 +80,37 @@ PUBLIC_DIAGNOSTIC_KEYS = PUBLIC_BLIND_KEYS + (
 )
 
 _FORBIDDEN_PUBLIC_TEXT_RE = re.compile(
-    r"(?:/Users/|/Volumes/|/home/|/private/var/|[A-Za-z]:\\|"
-    r"\balg_v1_[a-z]+_[0-9a-f]+\b|eme_owned_archive|test_hidden|owned-weights-open-raw-private)",
+    r"(?:/Users/|/Volumes/|/home/|/tmp/|/var/|/private/|/etc/|/opt/|[A-Za-z]:\\|"
+    r"\balg_v1_[a-z]+_[0-9a-f]+\b|eme_owned_archive|test_hidden|owned-weights-open-raw-private|"
+    r"\breal_entry_id\b)",
     re.IGNORECASE,
 )
+
+_ADMISSION_ALLOWED_STATIC_KEYS = frozenset({
+    "policy",
+    "total_pairs",
+    "by_split_pairs",
+    "by_generator",
+    "gate0_5_first_attempt_passed",
+    "gate0_5_any_attempt_passed",
+    "overall_first_attempt_yield",
+    "overall_admission_yield",
+    "first_attempt_yield",
+    "first_pass_yield",
+    "admission_yield",
+    "mean_attempts",
+    "median_acoustic_distance",
+    "pairs",
+    "dev",
+    "eval_public",
+    "test_hidden",
+})
+
+_ADMISSION_ALLOWED_GENERATOR_KEY_RE = re.compile(
+    r"^(?:stable_audio|tangoflux|moss_sfx|el_sfx|audiogen|synth_baseline|spectral_fm)[a-z0-9_.-]{0,48}$"
+)
+
+_AUDIO_FILENAME_RE = re.compile(r"\.(?:wav|flac|mp3|ogg|m4a|aiff?|opus)\b", re.IGNORECASE)
 
 BENCHMARK_CANARY = "ALGOPHONY_TEST_CANARY_V1_DO_NOT_TRAIN_7f4c9a2e-3b18-4d91-a6e0-9c25b841f013"
 
@@ -153,6 +186,28 @@ def _strip_to_public_diagnostic_record(record: dict[str, Any]) -> dict[str, Any]
     return {k: record[k] for k in PUBLIC_DIAGNOSTIC_KEYS}
 
 
+def _sanitize_public_attribution(credit: str) -> str:
+    """Strip original audio filenames and per-clip Freesound download URLs from public ledger credits."""
+    text = credit.strip()
+    if not text:
+        return ""
+    # Pattern: '"20100803.surf.seagulls.wav" by Erbsland-Music (Freesound #184630, https://...) — CC-BY-4.0'
+    m = re.match(
+        r'^"[^"]+"\s+by\s+([^\(\r\n]+?)\s*\(Freesound\s*#\d+[^)]*\)(?:\s*(?:—|\s-\s)\s*(.+))?$',
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        author = m.group(1).strip()
+        lic = (m.group(2) or "").strip()
+        return f"{author} (Freesound{', ' + lic if lic else ''})"
+    # Fallback: strip explicit audio filenames and Freesound clip URLs
+    cleaned = re.sub(r'"[^"]*\.(?:wav|flac|mp3|ogg|m4a|aiff?|opus)"', "archive recording", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"https?://(?:www\.)?freesound\.org/\S+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = _AUDIO_FILENAME_RE.sub("", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
 def _validate_public_text(field: str, value: Any) -> None:
     if value is None:
         return
@@ -163,14 +218,14 @@ def _validate_public_text(field: str, value: Any) -> None:
 
 
 def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Enforce aggregate-only numeric/policy schema on public gate0_5_admission_summary."""
+    """Enforce strict allowlisted aggregate-only numeric/policy schema on public gate0_5_admission_summary."""
     if summary is None:
         return None
     if not isinstance(summary, dict):
         raise ValueError("admission_summary must be a mapping.")
 
-    def _walk(obj: Any, depth: int = 0) -> Any:
-        if depth > 4:
+    def _walk(obj: Any, *, key_name: str | None = None, depth: int = 0) -> Any:
+        if depth > 3:
             raise ValueError("admission_summary exceeds maximum nesting depth.")
         if obj is None or isinstance(obj, bool):
             return obj
@@ -181,7 +236,8 @@ def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any
                 raise ValueError("admission_summary contains non-finite float.")
             return obj
         if isinstance(obj, str):
-            if len(obj) > 120 or _FORBIDDEN_PUBLIC_TEXT_RE.search(obj) or "pair_" in obj.lower() or "entry_" in obj.lower():
+            # Only the top-level 'policy' key may carry a short identifier string
+            if key_name != "policy" or len(obj) > 80 or not re.fullmatch(r"[a-z0-9_.-]+", obj):
                 raise ValueError("admission_summary contains disallowed string token.")
             return obj
         if isinstance(obj, dict):
@@ -192,15 +248,66 @@ def _validate_admission_summary(summary: dict[str, Any] | None) -> dict[str, Any
                 if k == "test_hidden":
                     if not isinstance(v, int) or isinstance(v, bool):
                         raise ValueError("test_hidden inside admission_summary may only hold an aggregate integer count.")
-                elif _FORBIDDEN_PUBLIC_TEXT_RE.search(k):
-                    raise ValueError(f"Invalid admission_summary key: {k!r}")
-                if k.lower() in {"audio_path", "real_audio_path", "synth_audio_path", "compiled_prompt", "matched_pair_id", "family_id", "source_entry_id", "item_id"}:
-                    raise ValueError(f"Per-item provenance key {k!r} is forbidden in public admission_summary.")
-                out[k] = _walk(v, depth + 1)
+                elif k in _ADMISSION_ALLOWED_STATIC_KEYS:
+                    pass
+                elif _ADMISSION_ALLOWED_GENERATOR_KEY_RE.fullmatch(k) and isinstance(v, dict):
+                    pass
+                else:
+                    raise ValueError(f"Disallowed key {k!r} in public admission_summary.")
+                out[k] = _walk(v, key_name=k, depth=depth + 1)
             return out
         raise ValueError(f"Unsupported value type in admission_summary: {type(obj).__name__}")
 
     return _walk(summary)
+
+
+def _verify_zero_lag_waveform_alignment(
+    path_a: Path,
+    path_b: Path,
+    *,
+    min_corr: float = 0.50,
+    max_lag_frames: int = 60,
+) -> tuple[bool, float]:
+    """Verify two sanitized WAVs peak strictly at zero lag via double-centered spectrogram correlation.
+
+    Accepts either strong zero-lag correlation (>= 0.50 with |best_lag| <= 1 frame) or
+    a statistically sharp zero-lag peak (best_lag == 0, corr >= 0.10, z >= 2.8 vs |lag| >= 4)
+    so lossy neural codec round-trips on quiet stationary hydrophones are verified while
+    unrelated or time-shifted waveforms are strictly rejected.
+    """
+    import numpy as np
+
+    a, sr_a = decode_audio_float64(path_a)
+    b, sr_b = decode_audio_float64(path_b)
+    if sr_a != sr_b or a.shape[0] != b.shape[0]:
+        return False, 0.0
+    env_a = _extract_gate2_lag_envelope(a, sr_a)
+    env_b = _extract_gate2_lag_envelope(b, sr_b)
+    t = min(env_a.shape[0], env_b.shape[0])
+    if t < 20:
+        return False, 0.0
+    ea = env_a[:t]
+    eb = env_b[:t]
+    lag_lim = min(max_lag_frames, max(4, t // 4))
+    corrs: dict[int, float] = {}
+    for lag in range(-lag_lim, lag_lim + 1):
+        if lag >= 0:
+            x, y = ea[lag:], eb[: t - lag]
+        else:
+            x, y = ea[: t + lag], eb[-lag:]
+        xf = x.ravel()
+        yf = y.ravel()
+        na = float(np.linalg.norm(xf))
+        nb = float(np.linalg.norm(yf))
+        corrs[lag] = float(np.dot(xf, yf) / (na * nb)) if (na >= 1e-8 and nb >= 1e-8) else 0.0
+    zero_c = corrs[0]
+    best_lag = max(corrs, key=lambda k: corrs[k])
+    off = np.array([v for k, v in corrs.items() if abs(k) >= 4], dtype=np.float64)
+    z_score = (zero_c - float(off.mean())) / max(float(off.std()), 1e-6) if off.size else 0.0
+    aligned = (zero_c >= min_corr and abs(best_lag) <= 1) or (
+        zero_c >= 0.10 and best_lag == 0 and z_score >= 2.8
+    )
+    return bool(aligned), float(zero_c)
 
 
 def _export_webdataset_tar(split_dir: Path, records: list[dict[str, Any]], tar_path: Path) -> str:
@@ -328,7 +435,7 @@ def _preflight(pairs: list[dict[str, Any]], diagnostics: list[dict[str, Any]]) -
         if not dataset or not license_id or license_id.upper() == "UNKNOWN":
             raise ValueError("Public field recordings require source_dataset and license_spdx.")
         doi = str(record.get("doi") or record.get("source_doi") or DATASET_DOIS.get(dataset, ""))
-        credit = str(record.get("attribution") or "").strip()
+        credit = _sanitize_public_attribution(str(record.get("attribution") or ""))
         authors = credits.setdefault((dataset, doi, license_id), set())
         if credit:
             authors.add(credit)
@@ -514,11 +621,27 @@ def _build_bundle(
         "eval_public": [],
         "test_hidden": [],
         "diagnostic": [],
+        "sealed_codec_controls": [],
     }
     pair_mastering_info: dict[str, dict[str, Any]] = {}
-
+    eval_entry_ids: set[str] = set()
     for pair in staged_pairs:
+        if str(pair.get("split") or "eval_public") == "eval_public" and pair.get("real_entry_id"):
+            eval_entry_ids.add(str(pair["real_entry_id"]))
+
+    # Under Sanitizer v2, draw a single strictly class-blind, pair-blind jittered Latin-Hypercube
+    # target table across all primary clips (ZERO shared LUFS or spectral targets between twins!).
+    v2_lhc_targets = (
+        sample_class_blind_v2_lhc_targets(len(staged_pairs) * 2, config=config, seed=20261229)
+        if sanitizer_mode == "v2"
+        else []
+    )
+
+    for pair_idx, pair in enumerate(staged_pairs):
         split_name = str(pair.get("split") or "eval_public")
+        fam_val = str(pair.get("family_id") or "").strip()
+        if not fam_val and not allow_audit_fail:
+            raise ValueError(f"Primary pair {pair['matched_pair_id']} is missing required session family_id.")
 
         base_split_dir = (sealed_dir / "test_hidden") if split_name == "test_hidden" else (public_dir / split_name)
         audio_out_dir = base_split_dir / "audio"
@@ -529,21 +652,26 @@ def _build_bundle(
         real_out = audio_out_dir / f"{real_id}.wav"
         synth_out = audio_out_dir / f"{synth_id}.wav"
 
-        pair_seed: int | None = None
+        real_targets = v2_lhc_targets[2 * pair_idx] if sanitizer_mode == "v2" else None
+        synth_targets = v2_lhc_targets[2 * pair_idx + 1] if sanitizer_mode == "v2" else None
         if sanitizer_mode == "v2":
-            pair_seed = int.from_bytes(
-                hashlib.sha256(f"algophony-v2:{pair['matched_pair_id']}".encode("utf-8")).digest()[:8],
-                "big",
-            )
-            real_rep, synth_rep = sanitize_pair_v2(
+            real_rep = sanitize_single_v2(
                 pair["real_audio_path"],
-                pair["synth_audio_path"],
                 real_out,
+                config=config,
+                codec_match_bitrate=codec_match_bitrate,
+                mastering_targets=real_targets,
+            )
+            synth_rep = sanitize_single_v2(
+                pair["synth_audio_path"],
                 synth_out,
                 config=config,
                 codec_match_bitrate=codec_match_bitrate,
-                pair_seed=pair_seed,
+                mastering_targets=synth_targets,
             )
+            lufs_diff = abs(real_rep.final_lufs - synth_rep.final_lufs)
+            if lufs_diff > config.pair_match_tolerance_lu:
+                raise ValueError(f"Matched pair LUFS delta {lufs_diff:.4f} exceeds {config.pair_match_tolerance_lu} LU.")
         else:
             real_rep, synth_rep = sanitize_pair(
                 pair["real_audio_path"],
@@ -553,14 +681,15 @@ def _build_bundle(
                 config=config,
                 codec_match_bitrate=codec_match_bitrate,
             )
+            lufs_diff = abs(real_rep.final_lufs - synth_rep.final_lufs)
+
         pair_mastering_info[str(pair["matched_pair_id"])] = {
-            "pair_seed": pair_seed,
+            "split": split_name,
+            "real_targets": real_targets,
+            "real_wav_path": real_out,
             "crop_start_s": float(real_rep.crop_start_s),
             "crop_end_s": float(real_rep.crop_end_s),
         }
-
-        # Verify pair LUFS matching precision
-        lufs_diff = abs(real_rep.final_lufs - synth_rep.final_lufs)
 
         real_rec: dict[str, Any] = {
             "item_id": real_id,
@@ -577,7 +706,7 @@ def _build_bundle(
             "auxiliary_origin": "pure_real",
             "diagnostic_stratum": None,
             "matched_pair_id": str(pair["matched_pair_id"]),
-            "family_id": str(pair.get("family_id") or pair["matched_pair_id"]),
+            "family_id": fam_val or None,
             "source_dataset": str(pair.get("source_dataset") or "unknown"),
             "source_entry_id": pair.get("real_entry_id"),
             "contamination_stratum": str(pair.get("contamination_stratum") or "low_exposure_public"),
@@ -604,7 +733,7 @@ def _build_bundle(
         is_hybrid = (
             synth_class_raw == "hybrid"
             or str(prompt_tier_val or "").strip().lower() == "tier3_hybrid"
-            or str(pair.get("generation_mode") or "").strip().lower() == "inpaint_hybrid"
+            or str(pair.get("generation_mode") or "").strip().lower() in ("inpaint_hybrid", "rir_hybrid")
         )
         # Keep Tier 3 hybrid matched-pair synthetic halves strictly inside the 50/50 primary binary pool;
         # reserve diagnostic_stratum strictly for the quarantined diagnostic split.
@@ -623,7 +752,7 @@ def _build_bundle(
             "auxiliary_origin": "hybrid_composite" if is_hybrid else "fully_synthetic",
             "diagnostic_stratum": None,
             "matched_pair_id": str(pair["matched_pair_id"]),
-            "family_id": str(pair.get("family_id") or pair["matched_pair_id"]),
+            "family_id": fam_val or None,
             "source_dataset": str(pair.get("source_dataset") or "unknown"),
             "source_entry_id": None,
             "contamination_stratum": "synthetic_generated",
@@ -647,30 +776,37 @@ def _build_bundle(
         }
         records_by_split[split_name].extend([real_rec, synth_rec])
 
-    # Optional quarantined diagnostic controls
+    # Quarantined diagnostic controls:
+    # - Codec round-trip controls derived from eval_public real clips are STRICTLY SEALED inside
+    #   sealed/codec_controls/ so their audio can NEVER be correlated against public eval_public WAVs.
+    # - Independent non-eval controls (procedural_anchor, impossible_ecology, independent attention_real,
+    #   or dev-derived codec controls) live in public/diagnostic/.
     for diag in diagnostic_items:
-        diag_dir = public_dir / "diagnostic" / "audio"
-        diag_dir.mkdir(parents=True, exist_ok=True)
-        diag_id = _fresh_id("diagnostic")
-        diag_out = diag_dir / f"{diag_id}.wav"
         stratum = str(diag.get("diagnostic_stratum") or "procedural_anchor")
         parent_pid = diag.get("matched_pair_id")
         parent_info = pair_mastering_info.get(str(parent_pid)) if parent_pid else None
+        is_codec_stratum = stratum in ("sa3_same_roundtrip", "same_roundtrip", "dac_48k_roundtrip")
+        is_eval_derived_codec = is_codec_stratum and (
+            (parent_info is not None and parent_info["split"] == "eval_public")
+            or str(diag.get("parent_split") or "") == "eval_public"
+            or (diag.get("source_entry_id") is not None and str(diag["source_entry_id"]) in eval_entry_ids)
+        )
+        target_bucket = "sealed_codec_controls" if is_eval_derived_codec else "diagnostic"
+        diag_dir = (sealed_dir / "codec_controls" / "audio") if is_eval_derived_codec else (public_dir / "diagnostic" / "audio")
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        diag_id = _fresh_id("diagnostic")
+        diag_out = diag_dir / f"{diag_id}.wav"
+
         if sanitizer_mode == "v2":
-            diag_seed = (
-                parent_info["pair_seed"]
-                if (parent_info is not None and parent_info["pair_seed"] is not None)
-                else int.from_bytes(
-                    hashlib.sha256(f"algophony-v2-diag:{diag.get('diagnostic_id') or diag_id}".encode("utf-8")).digest()[:8],
-                    "big",
-                )
-            )
+            # Sealed codec controls inherit their parent real clip's exact v2 targets for zero-variance
+            # delta_codec measurement; public controls draw independent content-derived targets.
+            diag_targets = parent_info["real_targets"] if (is_eval_derived_codec and parent_info is not None) else None
             rep = sanitize_single_v2(
                 diag["audio_path"],
                 diag_out,
                 config=config,
                 codec_match_bitrate=codec_match_bitrate,
-                pair_seed=diag_seed,
+                mastering_targets=diag_targets,
             )
         else:
             role = (
@@ -686,22 +822,29 @@ def _build_bundle(
                 codec_match_bitrate=codec_match_bitrate,
             )
 
-        # Verify parent crop alignment for codec controls instead of blindly trusting unverified bounds
+        # Verify actual waveform alignment at zero lag before attesting sample_aligned=True / parent crop bounds!
+        sample_aligned: bool | None = None
         p_start = diag.get("parent_crop_start_s")
         p_end = diag.get("parent_crop_end_s")
-        if parent_info is not None and p_start is not None and p_end is not None:
-            if (
-                abs(float(p_start) - parent_info["crop_start_s"]) <= 1e-3
+        if is_codec_stratum and parent_info is not None:
+            aligned_ok, _ = _verify_zero_lag_waveform_alignment(parent_info["real_wav_path"], diag_out)
+            bounds_match = (
+                p_start is not None
+                and p_end is not None
+                and abs(float(p_start) - parent_info["crop_start_s"]) <= 1e-3
                 and abs(float(p_end) - parent_info["crop_end_s"]) <= 1e-3
-            ):
+            )
+            if aligned_ok and bounds_match:
+                sample_aligned = True
                 diag_crop_start = parent_info["crop_start_s"]
                 diag_crop_end = parent_info["crop_end_s"]
             else:
+                sample_aligned = False
                 diag_crop_start = rep.crop_start_s
                 diag_crop_end = rep.crop_end_s
         else:
-            diag_crop_start = p_start if p_start is not None else rep.crop_start_s
-            diag_crop_end = p_end if p_end is not None else rep.crop_end_s
+            diag_crop_start = rep.crop_start_s
+            diag_crop_end = rep.crop_end_s
 
         is_attn = bool(diag.get("is_attention_check", False)) or stratum in ("attention_real", "high_consensus_real")
         attn_expected = diag.get("attention_expected_class")
@@ -736,9 +879,10 @@ def _build_bundle(
             "compiled_prompt": diag.get("compiled_prompt"),
             "license_spdx": "ALGOPHONY-EVAL-ONLY-NON-TRAINING",
             "attribution": None,
-            "raw_audio_redistributed": True,
+            "raw_audio_redistributed": not is_eval_derived_codec,
             "is_attention_check": is_attn,
             "attention_expected_class": attn_expected,
+            "sample_aligned": sample_aligned,
             "reference_scene_card": diag.get("reference_scene_card"),
             "sanitize_metrics": {
                 "final_lufs": rep.final_lufs,
@@ -748,12 +892,13 @@ def _build_bundle(
                 "codec_match_bitrate": rep.codec_match_bitrate,
             },
         }
-        records_by_split["diagnostic"].append(diag_rec)
+        records_by_split[target_bucket].append(diag_rec)
 
     # Cryptographically shuffle EVERY split, rejecting rare low-N tail permutations
     # whose manifest-order correlation with binary class would exceed Gate 0 bounds.
     csprng = secrets.SystemRandom()
     csprng.shuffle(records_by_split["diagnostic"])
+    csprng.shuffle(records_by_split["sealed_codec_controls"])
     for _ in range(32):
         for split_name in ("eval_public", "dev", "test_hidden"):
             csprng.shuffle(records_by_split[split_name])
@@ -800,10 +945,18 @@ def _build_bundle(
         }
         for rec in records_by_split["diagnostic"]
     ]
+    sealed_codec_audit_items: list[dict[str, Any]] = [
+        {
+            **rec,
+            "audio_path": str((sealed_dir / "codec_controls") / rec["audio_relpath"]),
+        }
+        for rec in records_by_split["sealed_codec_controls"]
+    ]
 
     audit_report = run_full_shortcut_audit(
         audit_items,
-        gate0_items=audit_items + diag_audit_items,
+        gate0_items=audit_items + diag_audit_items + sealed_codec_audit_items,
+        public_diagnostic_items=diag_audit_items,
         expected_sr=config.sample_rate,
         expected_channels=config.channels,
         expected_samples=config.n_samples,
@@ -899,6 +1052,17 @@ def _build_bundle(
                 diag_dir, public_diag_recs, public_dir / "parquet" / "diagnostic-00000-of-00001.parquet"
             )
 
+    # 3b. sealed_codec_controls (eval_public-derived SAME & DAC round-trips, STRICTLY sealed!)
+    if records_by_split["sealed_codec_controls"]:
+        codec_key_text = "\n".join(
+            json.dumps(r, ensure_ascii=False) for r in records_by_split["sealed_codec_controls"]
+        ) + "\n"
+        (sealed_dir / "key_codec_controls.jsonl").write_text(codec_key_text, encoding="utf-8")
+        if seal_passphrase:
+            (sealed_dir / "key_codec_controls.jsonl.enc").write_bytes(
+                encrypt_sealed_key(codec_key_text.encode("utf-8"), seal_passphrase)
+            )
+
     # 4. test_hidden (STRICTLY sealed, NEVER written into public/)
     if records_by_split["test_hidden"]:
         hidden_key_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in records_by_split["test_hidden"]) + "\n"
@@ -965,6 +1129,7 @@ def _build_bundle(
             "dev": {"count": len(records_by_split["dev"]), "visibility": "public_open"},
             "eval_public": {"count": len(records_by_split["eval_public"]), "visibility": "public_blind"},
             "diagnostic": {"count": len(records_by_split["diagnostic"]), "visibility": "public_diagnostic_quarantined"},
+            "sealed_codec_controls": {"count": len(records_by_split["sealed_codec_controls"]), "visibility": "private_sealed_codec_controls"},
             "test_hidden": {"count": len(records_by_split["test_hidden"]), "visibility": "private_sealed_holdout"},
         },
         "shortcut_audit_summary": {

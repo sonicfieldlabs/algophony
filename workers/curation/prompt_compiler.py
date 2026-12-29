@@ -544,13 +544,15 @@ def compile_pair_specs(
     for item in curated_real_items:
         by_split.setdefault(str(item.get("split", "eval_public")), []).append(item)
 
-    global_idx = 0
+    tier_counters: dict[str, int] = {}
     for split_name, split_items in by_split.items():
         n = len(split_items)
         for i, item in enumerate(split_items):
             compiled = compile_scene_and_prompts(item)
             tier = _assign_prompt_tier(i, n, tier_ratios=tier_ratios)
-            generator_id = default_pool[global_idx % len(default_pool)]
+            tier_idx = tier_counters.get(tier, 0)
+            tier_counters[tier] = tier_idx + 1
+            generator_id = default_pool[tier_idx % len(default_pool)]
             if tier == "tier1_naive":
                 prompt_text = compiled["tier1_naive"]
                 gen_mode = "text_to_audio"
@@ -559,10 +561,8 @@ def compile_pair_specs(
                 gen_mode = "text_to_audio"
             else:
                 prompt_text = compiled["tier3_hybrid_inpaint"]
-                if "stable_audio_3_local" in default_pool and generator_id == "stable_audio_3_local":
+                if generator_id in ("stable_audio_3_local", "stable_audio_3_medium", "stable_audio_3_small_sfx"):
                     gen_mode = "inpaint_hybrid"
-                elif generator_id in ("stable_audio_3_medium", "stable_audio_3_small_sfx"):
-                    gen_mode = "rir_hybrid"
                 else:
                     gen_mode = "rir_hybrid"
 
@@ -594,7 +594,6 @@ def compile_pair_specs(
                     "reference_scene_card": compiled["reference_scene_card"],
                 }
             )
-            global_idx += 1
 
     return specs
 
@@ -617,6 +616,8 @@ def build_diagnostic_specs(
     curated_real_items: list[dict[str, Any]],
     *,
     pair_specs: list[dict[str, Any]] | None = None,
+    microsound_anchors: list[dict[str, Any]] | None = None,
+    attention_real_pool: list[dict[str, Any]] | None = None,
     n_same_roundtrip: int = 8,
     n_dac_roundtrip: int = 0,
     n_impossible_ecology: int = 6,
@@ -627,7 +628,8 @@ def build_diagnostic_specs(
 
     These clips live strictly in ``split='diagnostic'`` and are NEVER scored
     inside primary binary ALI/ASI metrics. Public diagnostic controls never
-    reference private ``test_hidden`` items.
+    reference private ``test_hidden`` items, and ``attention_real`` controls
+    never reuse ``eval_public`` sources.
     """
     controls: list[dict[str, Any]] = []
     pair_by_entry = {
@@ -639,10 +641,10 @@ def build_diagnostic_specs(
         item for item in curated_real_items
         if item.get("split") != "test_hidden" and item.get("source_dataset") != "eme_owned_archive"
     ]
-    # Prefer eval_public parents first so codec subtraction triples live inside eval_public
+    # Prefer eval_public parents first so sealed codec-subtraction triples align with eval_public
     eval_first = sorted(public_real, key=lambda it: (0 if it.get("split") == "eval_public" else 1, str(it.get("entry_id") or "")))
 
-    # 1. SAME autoencoder round-trip codec sensitivity controls (real audio -> SAME encode/decode)
+    # 1. SAME autoencoder round-trip codec sensitivity controls (sealed when derived from eval_public)
     for idx, item in enumerate(eval_first[:n_same_roundtrip]):
         compiled = compile_scene_and_prompts(item)
         cid = f"diag_same_{idx:03d}"
@@ -652,6 +654,7 @@ def build_diagnostic_specs(
                 "split": "diagnostic",
                 "source_class": "diagnostic_control",
                 "diagnostic_stratum": "sa3_same_roundtrip",
+                "parent_split": item.get("split"),
                 "matched_pair_id": pair_by_entry.get(str(item.get("entry_id"))),
                 "family_id": item["family_id"],
                 "source_dataset": item["source_dataset"],
@@ -671,7 +674,7 @@ def build_diagnostic_specs(
             }
         )
 
-    # 2. DAC 48 kHz VAE round-trip codec sensitivity controls (MOSS v2 DAC encode/decode)
+    # 2. DAC 48 kHz VAE round-trip codec sensitivity controls (sealed when derived from eval_public)
     dac_pool = eval_first[n_same_roundtrip : n_same_roundtrip + n_dac_roundtrip]
     for idx, item in enumerate(dac_pool):
         compiled = compile_scene_and_prompts(item)
@@ -682,6 +685,7 @@ def build_diagnostic_specs(
                 "split": "diagnostic",
                 "source_class": "diagnostic_control",
                 "diagnostic_stratum": "dac_48k_roundtrip",
+                "parent_split": item.get("split"),
                 "matched_pair_id": pair_by_entry.get(str(item.get("entry_id"))),
                 "family_id": item["family_id"],
                 "source_dataset": item["source_dataset"],
@@ -715,6 +719,11 @@ def build_diagnostic_specs(
                 "family_id": f"diag_impossible_fam_{idx:03d}",
                 "source_dataset": "algophony_impossible_ecology",
                 "source_entry_id": None,
+                "license_spdx": "ALGOPHONY-EVAL-ONLY-NON-TRAINING",
+                "attribution": "",
+                "redistribution_allowed": True,
+                "raw_audio_redistributed": True,
+                "is_private": False,
                 "init_audio_path": None,
                 "contamination_stratum": "diagnostic_control",
                 "generator_id": V1_CORE_GENERATORS[idx % len(V1_CORE_GENERATORS)],
@@ -736,8 +745,42 @@ def build_diagnostic_specs(
             }
         )
 
-    # 4. Procedural sanity floor / synthetic attention-check anchors
-    for idx in range(n_procedural):
+    # 4. Procedural sanity floor / synthetic attention-check anchors (CC0 microsound + deterministic DSP)
+    ms_list = list(microsound_anchors or [])[:n_procedural]
+    for idx, ms in enumerate(ms_list):
+        controls.append(
+            {
+                "diagnostic_id": f"diag_microsound_{idx:03d}",
+                "split": "diagnostic",
+                "source_class": "diagnostic_control",
+                "diagnostic_stratum": "procedural_anchor",
+                "matched_pair_id": None,
+                "family_id": ms["family_id"],
+                "source_dataset": ms.get("source_dataset", "acoulogy_microsound_synth_v1"),
+                "source_entry_id": ms.get("entry_id"),
+                **_source_rights(ms),
+                "audio_path": ms["audio_path"],
+                "init_audio_path": ms["audio_path"],
+                "contamination_stratum": "diagnostic_control",
+                "generator_id": "acoulogy_microsound_synth_v1",
+                "generation_mode": "passthrough_procedural",
+                "prompt_tier": "tier4_diagnostic",
+                "compiled_prompt": "CC0 procedural microsound sanity control anchor.",
+                "target_generation_duration_s": 10.0,
+                "seed": 2500 + idx,
+                "is_attention_check": True,
+                "attention_expected_class": "synthetic",
+                "reference_scene_card": _build_reference_scene_card(
+                    summary="Procedural microsound synthesis anchor.",
+                    layers={"biophony": [], "geophony": [], "anthrophony": [], "technophony": ["procedural microsound synthesis"]},
+                    fg=["procedural granular synthesis"],
+                    bg=["synthetic harmonic texture"],
+                    perspective="procedural",
+                    habitat="procedural_anchor",
+                ),
+            }
+        )
+    for idx in range(max(0, n_procedural - len(ms_list))):
         provider = "synth_baseline" if idx % 2 == 0 else "spectral_fm"
         controls.append(
             {
@@ -749,6 +792,11 @@ def build_diagnostic_specs(
                 "family_id": f"diag_proc_fam_{idx:03d}",
                 "source_dataset": "algophony_procedural_anchor",
                 "source_entry_id": None,
+                "license_spdx": "MIT",
+                "attribution": "",
+                "redistribution_allowed": True,
+                "raw_audio_redistributed": True,
+                "is_private": False,
                 "init_audio_path": None,
                 "contamination_stratum": "diagnostic_control",
                 "generator_id": provider,
@@ -770,34 +818,58 @@ def build_diagnostic_specs(
             }
         )
 
-    # 5. High-consensus real attention-check controls (strictly public real recordings)
-    attn_offset = n_same_roundtrip + n_dac_roundtrip
-    for idx, item in enumerate(eval_first[attn_offset : attn_offset + n_attention_real]):
-        compiled = compile_scene_and_prompts(item)
-        controls.append(
-            {
-                "diagnostic_id": f"diag_attn_real_{idx:03d}",
-                "split": "diagnostic",
-                "source_class": "diagnostic_control",
-                "diagnostic_stratum": "attention_real",
-                "matched_pair_id": None,
-                "family_id": item["family_id"],
-                "source_dataset": item["source_dataset"],
-                "source_entry_id": item["entry_id"],
-                **_source_rights(item),
-                "audio_path": item["audio_path"],
-                "init_audio_path": item["audio_path"],
-                "contamination_stratum": "diagnostic_control",
-                "generator_id": None,
-                "generation_mode": "passthrough_real",
-                "prompt_tier": "tier4_diagnostic",
-                "compiled_prompt": "",
-                "target_generation_duration_s": 10.0,
-                "seed": 4000 + idx,
-                "is_attention_check": True,
-                "attention_expected_class": "real",
-                "reference_scene_card": compiled["reference_scene_card"],
-            }
-        )
+    # 5. High-consensus real attention-check controls (strictly disjoint from eval_public & test_hidden!)
+    if n_attention_real > 0:
+        curated_entries = {str(it.get("entry_id")) for it in curated_real_items if it.get("entry_id")}
+        curated_eval_hidden_fams = {
+            str(it.get("family_id"))
+            for it in curated_real_items
+            if it.get("split") in ("eval_public", "test_hidden") and it.get("family_id")
+        }
+        if attention_real_pool is not None:
+            attn_candidates = [
+                it for it in attention_real_pool
+                if it.get("source_dataset") != "eme_owned_archive"
+                and str(it.get("entry_id")) not in curated_entries
+                and str(it.get("family_id")) not in curated_eval_hidden_fams
+            ]
+        else:
+            # Safe fallback strictly within open dev split (never eval_public or test_hidden!)
+            attn_candidates = [
+                it for it in public_real
+                if it.get("split") == "dev" and str(it.get("family_id")) not in curated_eval_hidden_fams
+            ]
+        if len(attn_candidates) < n_attention_real:
+            raise ValueError(
+                f"Insufficient independent attention_real candidates ({len(attn_candidates)} < {n_attention_real}). "
+                "Supply a disjoint attention_real_pool so eval_public/test_hidden sources are never reused."
+            )
+        for idx, item in enumerate(attn_candidates[:n_attention_real]):
+            compiled = compile_scene_and_prompts(item)
+            controls.append(
+                {
+                    "diagnostic_id": f"diag_attn_real_{idx:03d}",
+                    "split": "diagnostic",
+                    "source_class": "diagnostic_control",
+                    "diagnostic_stratum": "attention_real",
+                    "matched_pair_id": None,
+                    "family_id": item["family_id"],
+                    "source_dataset": item["source_dataset"],
+                    "source_entry_id": item["entry_id"],
+                    **_source_rights(item),
+                    "audio_path": item["audio_path"],
+                    "init_audio_path": item["audio_path"],
+                    "contamination_stratum": "diagnostic_control",
+                    "generator_id": None,
+                    "generation_mode": "passthrough_real",
+                    "prompt_tier": "tier4_diagnostic",
+                    "compiled_prompt": "",
+                    "target_generation_duration_s": 10.0,
+                    "seed": 4000 + idx,
+                    "is_attention_check": True,
+                    "attention_expected_class": "real",
+                    "reference_scene_card": compiled["reference_scene_card"],
+                }
+            )
 
     return controls

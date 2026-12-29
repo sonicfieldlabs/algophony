@@ -187,9 +187,10 @@ def test_probability_shifts_penalties_signed_sdt_and_leaderboard():
 def test_codec_requires_alignment_and_valid_controls():
     r, s, x, y = items = refs()
     r.source_entry_id = "source"
-    r.sanitize_metrics = {"crop_start_s": 2}
+    r.sanitize_metrics = {"crop_start_s": 2, "crop_end_s": 12}
     control = ReferenceItem("control", "diagnostic", diagnostic_stratum="sa3_same_roundtrip",
-                            family_id=r.family_id, source_entry_id="source", sanitize_metrics={"crop_start_s": 2})
+                            family_id=r.family_id, source_entry_id="source",
+                            sanitize_metrics={"crop_start_s": 2, "crop_end_s": 12})
     subs = [sub(r, .1), sub(s, .8), sub(x, .9), sub(y, .7), sub(control, .3), sub(control, .5, flip=True)]
     assert score_codec_subtraction(subs, items)["delta_codec"] is None
     items.append(control)
@@ -198,7 +199,10 @@ def test_codec_requires_alignment_and_valid_controls():
     assert report["n_aligned_controls"] == report["n_triples"] == 1
     assert score_codec_subtraction([sub(r, .1), sub(control, .2)], items)["delta_residual"] is None
     assert score_codec_subtraction(subs[:4] + [sub(control, None)], items)["delta_codec"] is None
-    control.sanitize_metrics = {"crop_start_s": 0}
+    # Missing crop_end_s without sample_aligned=True MUST be rejected
+    control.sanitize_metrics = {"crop_start_s": 2}
+    assert score_codec_subtraction(subs, items)["delta_codec"] is None
+    control.sanitize_metrics = {"crop_start_s": 0, "crop_end_s": 10}
     assert score_codec_subtraction(subs, items)["delta_codec"] is None
     control.sanitize_metrics = None
     control.sample_aligned = False
@@ -222,7 +226,7 @@ def test_codec_requires_alignment_and_valid_controls():
     dac = ReferenceItem(
         "ctrl_dac", "diagnostic", diagnostic_stratum="dac_48k_roundtrip",
         matched_pair_id=r.matched_pair_id, family_id=r.family_id, source_entry_id="source",
-        sanitize_metrics={"crop_start_s": 2},
+        sanitize_metrics={"crop_start_s": 2, "crop_end_s": 12},
     )
     both = score_codec_subtraction(subs + [sub(dac, 0.4)], items + [dac])
     assert set(both["by_codec"].keys()) == {"sa3_same_roundtrip", "dac_48k_roundtrip"}

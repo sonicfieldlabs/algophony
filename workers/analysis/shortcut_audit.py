@@ -791,7 +791,11 @@ def _evaluate_probe_cv(
 
         top_idx = np.argsort(imp)[::-1][:8]
         top_features = [
-            {"feature": feature_names[int(i)], "importance": round(float(imp[int(i)]), 5)}
+            {
+                "feature": feature_names[int(i)],
+                "importance": round(float(imp[int(i)]), 5),
+                "raw_importance": float(imp[int(i)]),
+            }
             for i in top_idx
         ]
         results[model_kind] = {
@@ -828,8 +832,8 @@ def _status_gate1a(
     if ba > 0.55 or auroc > 0.58:
         return "WARN"
     if n_permutations >= 19:
-        if (p_val_auroc is not None and p_val_auroc <= 0.05 and auroc > 0.52) or (
-            p_val_ba is not None and p_val_ba <= 0.05 and ba > 0.52
+        if (p_val_auroc is not None and p_val_auroc <= 0.05) or (
+            p_val_ba is not None and p_val_ba <= 0.05
         ):
             return "WARN"
     return "PASS"
@@ -838,8 +842,9 @@ def _status_gate1a(
 def _gate1b_top5_diagnostics(probe_result: dict[str, Any]) -> tuple[bool, bool, bool]:
     """Return (eng_in_top5_over_072, any_over_072, eng_in_top5_any_estimator).
 
-    Distinguishes unevaluated top-5 importance (when all estimators stay <= 0.72)
-    from verified absence of engineering features in the top-5 of a > 0.72 estimator.
+    Uses unrounded raw_importance (falling back to importance), treats non-finite
+    importance as a blocker, and distinguishes unevaluated top-5 importance
+    (all estimators <= 0.72) from verified absence above 0.72.
     """
     if probe_result.get("skipped"):
         return True, True, True
@@ -850,12 +855,15 @@ def _gate1b_top5_diagnostics(probe_result: dict[str, Any]) -> tuple[bool, bool, 
         est = probe_result.get(kind) or {}
         est_auroc = est.get("raw_auroc", est.get("auroc"))
         top = est.get("top_features") or []
-        has_eng = any(
-            str(entry.get("feature") or "")
-            and float(entry.get("importance", 1.0)) > 0.0
-            and not str(entry.get("feature") or "").startswith("mfcc_")
-            for entry in top[:5]
-        )
+        has_eng = False
+        for entry in top[:5]:
+            feat = str(entry.get("feature") or "")
+            raw_imp = float(entry.get("raw_importance", entry.get("importance", 1.0)))
+            if not math.isfinite(raw_imp):
+                return True, True, True
+            if feat and raw_imp > 0.0 and not feat.startswith("mfcc_"):
+                has_eng = True
+                break
         if has_eng:
             eng_any = True
         if est_auroc is None:
@@ -1014,8 +1022,8 @@ def run_gate1_audit(
         n_permutations >= 19
         and not pooled_1a.get("skipped")
         and (
-            (pooled_1a.get("min_p_value_auroc") is not None and pooled_1a["min_p_value_auroc"] <= 0.05 and pooled_1a["raw_max_auroc"] > 0.52)
-            or (pooled_1a.get("min_p_value_ba") is not None and pooled_1a["min_p_value_ba"] <= 0.05 and pooled_1a["raw_max_ba"] > 0.52)
+            (pooled_1a.get("min_p_value_auroc") is not None and pooled_1a["min_p_value_auroc"] <= 0.05)
+            or (pooled_1a.get("min_p_value_ba") is not None and pooled_1a["min_p_value_ba"] <= 0.05)
         )
     )
     significant_perm_slices: list[str] = ["pooled"] if pooled_perm_significant else []
@@ -1074,8 +1082,8 @@ def run_gate1_audit(
             n_permutations >= 19
             and not g_1a.get("skipped")
             and (
-                (g_1a.get("min_p_value_auroc") is not None and g_1a["min_p_value_auroc"] <= 0.05 and g_1a["raw_max_auroc"] > 0.52)
-                or (g_1a.get("min_p_value_ba") is not None and g_1a["min_p_value_ba"] <= 0.05 and g_1a["raw_max_ba"] > 0.52)
+                (g_1a.get("min_p_value_auroc") is not None and g_1a["min_p_value_auroc"] <= 0.05)
+                or (g_1a.get("min_p_value_ba") is not None and g_1a["min_p_value_ba"] <= 0.05)
             )
         ):
             significant_perm_slices.append(gen)
@@ -1263,10 +1271,79 @@ def run_gate2_audit(
     }
 
 
+def audit_public_diagnostic_eval_overlap(
+    public_diag_items: list[dict[str, Any]],
+    blind_eval_items: list[dict[str, Any]],
+    *,
+    near_duplicate_threshold: float = GATE2_CALIBRATED_THRESHOLD,
+    lag_overlap_threshold: float = GATE2_LAG_OVERLAP_THRESHOLD,
+) -> dict[str, Any]:
+    """Ensure ZERO public diagnostic WAVs share audio with blind eval_public or sealed test_hidden clips."""
+    if not public_diag_items or not blind_eval_items:
+        return {
+            "passed": True,
+            "n_public_diagnostics": len(public_diag_items),
+            "n_blind_eval_items": len(blind_eval_items),
+            "max_cosine_sim": None,
+            "max_lag_overlap_sim": None,
+            "flagged_pairs": [],
+        }
+    diag_desc, diag_env, diag_sha = [], [], []
+    for item in public_diag_items:
+        p = Path(item["audio_path"])
+        a, sr = decode_audio_float64(p)
+        diag_desc.append(_extract_gate2_descriptor(a, sr))
+        diag_env.append(_extract_gate2_lag_envelope(a, sr))
+        with p.open("rb") as fh:
+            diag_sha.append(hashlib.file_digest(fh, "sha256").hexdigest())
+    eval_desc, eval_env, eval_sha = [], [], []
+    for item in blind_eval_items:
+        p = Path(item["audio_path"])
+        a, sr = decode_audio_float64(p)
+        eval_desc.append(_extract_gate2_descriptor(a, sr))
+        eval_env.append(_extract_gate2_lag_envelope(a, sr))
+        with p.open("rb") as fh:
+            eval_sha.append(hashlib.file_digest(fh, "sha256").hexdigest())
+
+    d_mat = np.vstack(diag_desc)
+    e_mat = np.vstack(eval_desc)
+    cos_mat = np.clip(d_mat @ e_mat.T, -1.0, 1.0)
+    all_lag = _pairwise_max_lag_overlap_matrix(diag_env + eval_env)
+    n_d = len(diag_env)
+    lag_mat = all_lag[:n_d, n_d:]
+
+    flagged: list[dict[str, Any]] = []
+    max_cos = float(cos_mat.max())
+    max_lag = float(lag_mat.max())
+    for i, di in enumerate(public_diag_items):
+        for j, ej in enumerate(blind_eval_items):
+            exact = diag_sha[i] == eval_sha[j]
+            c_val = 1.0 if exact else float(cos_mat[i, j])
+            l_val = 1.0 if exact else float(lag_mat[i, j])
+            if exact or c_val >= near_duplicate_threshold or l_val >= lag_overlap_threshold:
+                flagged.append({
+                    "diagnostic_item_id": str(di.get("item_id")),
+                    "eval_item_id": str(ej.get("item_id")),
+                    "eval_split": str(ej.get("split")),
+                    "cosine_similarity": round(c_val, 6),
+                    "lag_overlap_similarity": round(l_val, 6),
+                    "exact_sha256": exact,
+                })
+    return {
+        "passed": len(flagged) == 0,
+        "n_public_diagnostics": len(public_diag_items),
+        "n_blind_eval_items": len(blind_eval_items),
+        "max_cosine_sim": round(max_cos, 6),
+        "max_lag_overlap_sim": round(max_lag, 6),
+        "flagged_pairs": flagged,
+    }
+
+
 def run_full_shortcut_audit(
     items: list[dict[str, Any]],
     *,
     gate0_items: list[dict[str, Any]] | None = None,
+    public_diagnostic_items: list[dict[str, Any]] | None = None,
     expected_sr: int | None = 32000,
     expected_channels: int | None = 1,
     expected_samples: int | None = 320000,
@@ -1280,7 +1357,7 @@ def run_full_shortcut_audit(
     embedding_extractor: EmbeddingExtractor | None = None,
     embedding_name: str | None = None,
 ) -> dict[str, Any]:
-    """Run complete Gate 0 (all container items) + Gate 1a/1b & Gate 2 (primary binary items)."""
+    """Run complete Gate 0 (all container items) + Gate 1a/1b & Gate 2 (primary binary + public diagnostic overlap)."""
     gate0 = audit_gate0(
         gate0_items if gate0_items is not None else items,
         expected_sr=expected_sr,
@@ -1307,6 +1384,14 @@ def run_full_shortcut_audit(
         require_session_ids=require_session_ids,
         require_full_folds=require_full_folds,
     )
+    if public_diagnostic_items:
+        blind_items = [it for it in items if it.get("split") in ("eval_public", "test_hidden")]
+        diag_overlap = audit_public_diagnostic_eval_overlap(public_diagnostic_items, blind_items)
+        gate2["public_diagnostic_eval_overlap"] = diag_overlap
+        if not diag_overlap["passed"]:
+            gate2["duplicate_checks_passed"] = False
+            gate2["passed"] = False
+            gate2["release_qualified"] = False
 
     overall_passed = bool(gate0["passed"] and gate1["passed"] and gate2["passed"])
     return {

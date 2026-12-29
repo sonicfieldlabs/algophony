@@ -1010,15 +1010,17 @@ def _wk_linear_env_lock(
     *,
     target_dr_db: float = 4.2,
     fc_hz: float = 2.0,
-    hp_hz: float = 0.28,
+    hp_hz: float = 0.14,
+    mod_strength: float = 0.90,
     passes: int = 2,
-    max_frame_gain_db: float = 10.0,
+    max_frame_gain_db: float = 14.0,
+    p05_ratio: float = 0.66,
 ) -> np.ndarray:
-    """Bounded Wiener-Khinchin linear-envelope modulation PSD & DR standardization.
+    """Bounded <20 Hz envelope modulation PSD, DR & independent p05-tail standardization.
 
-    Shapes |FFT(frame_rms - mean(frame_rms))|^2 toward a smooth target modulation
-    contour while skipping degenerate/stationary envelopes and bounding per-frame gain
-    to preserve transient call salience.
+    Shapes modulation spectrum toward a smooth target contour with independent
+    p05-tail ratio while skipping degenerate/stationary envelopes and bounding
+    per-frame gain to preserve transient call salience.
     """
     from scipy.ndimage import uniform_filter1d
 
@@ -1040,43 +1042,49 @@ def _wk_linear_env_lock(
 
     for _ in range(passes):
         mono = downmix_mono(out)[:, 0]
-        fr = np.array(
+        frame_rms = np.array(
             [math.sqrt(float(np.mean(mono[i * hop : i * hop + win] ** 2))) + 1e-12 for i in range(n_frames)],
             dtype=np.float64,
         )
-        m_fr = float(np.mean(fr))
-        if m_fr <= 1e-10 or (float(np.std(fr)) / m_fr) < 1e-3:
+        m_fr = float(np.mean(frame_rms))
+        if m_fr <= 1e-10 or (float(np.std(frame_rms)) / m_fr) < 1e-3:
             break
-        cur_ld = 20.0 * np.log10(fr)
-        if float(np.percentile(cur_ld, 95) - np.percentile(cur_ld, 10)) < 0.25:
+        log_env = 20.0 * np.log10(frame_rms)
+        if float(np.percentile(log_env, 95) - np.percentile(log_env, 10)) < 0.25:
             break
-        d_lin = (fr - m_fr) / m_fr
-        d_pad = np.pad(d_lin, pad_f, mode="reflect")
-        E = np.fft.rfft(d_pad)
-        meas_p = uniform_filter1d(np.abs(E) ** 2, size=3, mode="nearest") + 1e-12
-        tgt_p = target_psd * (float(np.sum(meas_p[ac])) / max(float(np.sum(target_psd[ac])), 1e-12))
+        med = float(np.median(log_env))
+        dev = log_env - med
+
+        p95 = float(np.percentile(dev, 95))
+        p10 = float(np.percentile(dev, 10))
+        sc_hi = float(np.clip((0.50 * target_dr_db) / max(p95, 0.2), 0.15, 3.0))
+        sc_lo = float(np.clip((-0.50 * target_dr_db) / min(p10, -0.2), 0.15, 3.0))
+        w_hi = 0.5 * (1.0 + np.tanh(dev / max(0.35 * target_dr_db, 0.5)))
+        dev_scaled = dev * (sc_lo * (1.0 - w_hi) + sc_hi * w_hi)
+
+        dev_pad = np.pad(dev_scaled, pad_f, mode="reflect")
+        E = np.fft.rfft(dev_pad)
+        meas_smooth = uniform_filter1d(np.abs(E) ** 2, size=5, mode="nearest") + 1e-9
+        target_scaled = target_psd * (float(np.sum(meas_smooth[ac])) / max(float(np.sum(target_psd[ac])), 1e-12))
         ratio = np.ones_like(fm)
-        ratio[ac] = np.clip(np.sqrt(tgt_p[ac] / meas_p[ac]), 0.15, 6.0)
-        d_eq = np.fft.irfft(E * ratio, n=n_pad)[pad_f : pad_f + n_frames]
-        fr_eq = np.maximum(m_fr * (1.0 + d_eq), 0.15 * m_fr)
-        ld = 20.0 * np.log10(fr_eq)
-        ld -= float(np.median(ld))
-        dr0 = max(float(np.percentile(ld, 95) - np.percentile(ld, 10)), 0.35)
-        ld *= float(np.clip(target_dr_db / dr0, 0.35, 2.5))
-        p05 = float(np.percentile(ld, 5))
-        tgt_p05 = -0.66 * target_dr_db
-        if p05 < -0.1:
-            lr = float(np.clip(tgt_p05 / p05, 0.70, 1.45))
-            wt = 0.5 * (1.0 - np.tanh((ld - float(np.percentile(ld, 9))) / max(0.20 * target_dr_db, 0.30)))
-            ld = ld * (1.0 + (lr - 1.0) * wt)
-        dr1 = max(float(np.percentile(ld, 95) - np.percentile(ld, 10)), 0.35)
-        ld *= float(np.clip(target_dr_db / dr1, 0.55, 1.8))
-        cur_ld -= float(np.median(cur_ld))
-        gain_f = np.clip(ld - cur_ld, -max_frame_gain_db, max_frame_gain_db)
-        gain_s = uniform_filter1d(
-            np.interp(sample_idx, centers, gain_f), size=max(16, round(sr * 0.020)), mode="reflect"
+        ratio[ac] = np.clip(np.sqrt(target_scaled[ac] / meas_smooth[ac]), 0.10, 7.0)
+        dev_eq = np.fft.irfft(E * ((1.0 - mod_strength) + mod_strength * ratio), n=n_pad)[pad_f : pad_f + n_frames]
+        dev_eq -= float(np.median(dev_eq))
+        eq_dr0 = max(float(np.percentile(dev_eq, 95) - np.percentile(dev_eq, 10)), 0.35)
+        dev_dr = dev_eq * float(np.clip(target_dr_db / eq_dr0, 0.20, 3.0))
+        eq_p05 = float(np.percentile(dev_dr, 5))
+        tgt_p05 = -float(p05_ratio) * target_dr_db
+        if eq_p05 < -0.1:
+            lo_ratio = float(np.clip(tgt_p05 / eq_p05, 0.60, 1.65))
+            w_tail = 0.5 * (1.0 - np.tanh((dev_dr - float(np.percentile(dev_dr, 9))) / max(0.20 * target_dr_db, 0.30)))
+            dev_dr = dev_dr * (1.0 + (lo_ratio - 1.0) * w_tail)
+        final_dr = max(float(np.percentile(dev_dr, 95) - np.percentile(dev_dr, 10)), 0.35)
+        dev_tgt = dev_dr * float(np.clip(target_dr_db / final_dr, 0.50, 2.0))
+        gain_frames_db = np.clip(dev_tgt - dev, -max_frame_gain_db, max_frame_gain_db)
+        gain_db = uniform_filter1d(
+            np.interp(sample_idx, centers, gain_frames_db), size=max(16, round(sr * 0.025)), mode="reflect"
         )
-        out = out * (10.0 ** (gain_s / 20.0))[:, None]
+        out = out * (10.0 ** (gain_db / 20.0))[:, None]
     return out
 
 
@@ -1193,19 +1201,25 @@ def _smooth_edge_rms_anchor_postfade(
 
 
 def _derive_v2_targets(
-    pair_seed: int,
+    item_seed: int,
     config: SanitizeTrackConfig,
     *,
     pink_floor_rel_db: float | None,
     lo_stopband_rel_db: float | None,
     hi_thermal_rel_db: float | None,
 ) -> dict[str, Any]:
-    """Derive class-blind shared mastering targets from pair_seed."""
-    rng_p = np.random.default_rng([pair_seed, 77])
+    """Derive class-blind independent per-item mastering targets from item_seed.
+
+    Draws LUFS offset strictly within ±0.09 LU so any two clips automatically
+    satisfy pair_match_tolerance_lu (<= 0.20 LU) WITHOUT sharing loudness or
+    spectral targets across matched twins (preventing pair-recovery side channels).
+    """
+    rng_p = np.random.default_rng([item_seed, 77])
     tc = float(rng_p.uniform(9.2, 11.4))
     tdr = float(rng_p.uniform(3.2, 5.8))
     fc_p = float(rng_p.uniform(1.0, 3.4))
-    pair_lufs_offset = float(rng_p.uniform(-0.14, 0.14))
+    item_lufs_offset = float(rng_p.uniform(-0.09, 0.09))
+    p05_ratio = float(rng_p.uniform(0.54, 0.80))
     edge_s_db = -1.8 + float(rng_p.uniform(-1.0, 1.0))
     edge_e_db = -1.8 + float(rng_p.uniform(-1.0, 1.0))
     pk_db = (pink_floor_rel_db + float(rng_p.uniform(-1.5, 1.5))) if pink_floor_rel_db is not None else None
@@ -1215,7 +1229,7 @@ def _derive_v2_targets(
     lo_safe = max(config.hpf_hz * 1.04, 40.0)
     hi_safe = min(config.lpf_hz * 0.992, 0.45 * config.sample_rate)
     anchors = np.geomspace(lo_safe, hi_safe, 36)
-    rng_b = np.random.default_rng([pair_seed, 501])
+    rng_b = np.random.default_rng([item_seed, 501])
     tilt = float(rng_b.uniform(-1.6, 1.6))
     u = np.linspace(0.0, 1.0, len(anchors))
     wiggle = (
@@ -1228,7 +1242,8 @@ def _derive_v2_targets(
         "tc": tc,
         "tdr": tdr,
         "fc_p": fc_p,
-        "pair_lufs_offset": pair_lufs_offset,
+        "item_lufs_offset": item_lufs_offset,
+        "p05_ratio": p05_ratio,
         "edge_s_db": edge_s_db,
         "edge_e_db": edge_e_db,
         "pk_db": pk_db,
@@ -1239,12 +1254,91 @@ def _derive_v2_targets(
     }
 
 
-def _content_seed(buf: np.ndarray, pair_seed: int, tag: bytes = b"v2-item") -> int:
-    """Class-neutral, filename-independent per-item seed derived strictly from audio bytes & pair_seed."""
+def _content_seed(buf: np.ndarray, salt: int = 0, tag: bytes = b"v2-item") -> int:
+    """Class-neutral, filename-independent per-item seed derived strictly from audio bytes & optional salt."""
     h = hashlib.sha256(tag)
-    h.update(str(pair_seed).encode("utf-8"))
+    h.update(str(salt).encode("utf-8"))
     h.update(np.ascontiguousarray(buf, dtype=np.float64).tobytes())
     return int.from_bytes(h.digest()[:8], "big")
+
+
+def sample_class_blind_v2_target_seeds(n_items: int, *, seed: int | None = None) -> list[int]:
+    """Generate n_items independent per-clip mastering seeds (zero pair-linkage)."""
+    rng = np.random.default_rng(seed)
+    return [int(x) for x in rng.integers(1, 2**62, size=n_items)]
+
+
+def sample_class_blind_v2_lhc_targets(
+    n_items: int,
+    config: SanitizeTrackConfig = CORE_MONO_V1_CONFIG,
+    *,
+    seed: int = 20261229,
+    pink_floor_rel_db: float | None = -27.0,
+    lo_stopband_rel_db: float | None = -30.0,
+    hi_thermal_rel_db: float | None = -29.0,
+) -> list[dict[str, Any]]:
+    """Draw n_items strictly class-blind, pair-blind jittered Latin-Hypercube mastering targets.
+
+    Every clip receives an independent target vector across all 13 mastering axes
+    (with LUFS offset bounded in [-0.09, +0.09] LU) assigned via a single global
+    class-blind shuffle — zero correlation between matched real/synthetic twins
+    and tight uniform marginal coverage across the entire release pool.
+    """
+    if n_items <= 0:
+        return []
+    rng = np.random.default_rng(seed)
+    dims = [
+        ("tc", 9.2, 11.4),
+        ("tdr", 3.2, 5.8),
+        ("fc_p", 1.0, 3.4),
+        ("item_lufs_offset", -0.09, 0.09),
+        ("edge_s_db", -2.8, -0.8),
+        ("edge_e_db", -2.8, -0.8),
+        ("pk_db", (pink_floor_rel_db - 1.5) if pink_floor_rel_db is not None else 0.0, (pink_floor_rel_db + 1.5) if pink_floor_rel_db is not None else 0.0),
+        ("lo_db", (lo_stopband_rel_db - 1.5) if lo_stopband_rel_db is not None else 0.0, (lo_stopband_rel_db + 1.5) if lo_stopband_rel_db is not None else 0.0),
+        ("hi_db", (hi_thermal_rel_db - 1.5) if hi_thermal_rel_db is not None else 0.0, (hi_thermal_rel_db + 1.5) if hi_thermal_rel_db is not None else 0.0),
+        ("tilt", -1.6, 1.6),
+        ("w1", -1.1, 1.1),
+        ("w2", -0.85, 0.85),
+        ("w3", -0.65, 0.65),
+    ]
+    cols: dict[str, np.ndarray] = {}
+    for name, lo, hi in dims:
+        u = (np.arange(n_items, dtype=np.float64) + rng.uniform(0.0, 1.0, size=n_items)) / float(n_items)
+        rng.shuffle(u)
+        cols[name] = lo + u * (hi - lo)
+    rng_p05 = np.random.default_rng(seed + 1)
+    u_p05 = (np.arange(n_items, dtype=np.float64) + rng_p05.uniform(0.0, 1.0, size=n_items)) / float(n_items)
+    rng_p05.shuffle(u_p05)
+    cols["p05_ratio"] = 0.54 + u_p05 * (0.80 - 0.54)
+
+    lo_safe = max(config.hpf_hz * 1.04, 40.0)
+    hi_safe = min(config.lpf_hz * 0.992, 0.45 * config.sample_rate)
+    anchors = np.geomspace(lo_safe, hi_safe, 36)
+    u_ax = np.linspace(0.0, 1.0, len(anchors))
+    out: list[dict[str, Any]] = []
+    for i in range(n_items):
+        wiggle = (
+            float(cols["w1"][i]) * np.cos(np.pi * u_ax)
+            + float(cols["w2"][i]) * np.cos(2.0 * np.pi * u_ax)
+            + float(cols["w3"][i]) * np.cos(3.0 * np.pi * u_ax)
+        )
+        tgt_db = 10.0 * np.log10(1.0 / anchors) + float(cols["tilt"][i]) * np.log2(anchors / 1000.0) + wiggle
+        out.append({
+            "tc": float(cols["tc"][i]),
+            "tdr": float(cols["tdr"][i]),
+            "fc_p": float(cols["fc_p"][i]),
+            "item_lufs_offset": float(cols["item_lufs_offset"][i]),
+            "p05_ratio": float(cols["p05_ratio"][i]),
+            "edge_s_db": float(cols["edge_s_db"][i]),
+            "edge_e_db": float(cols["edge_e_db"][i]),
+            "pk_db": float(cols["pk_db"][i]) if pink_floor_rel_db is not None else None,
+            "lo_db": float(cols["lo_db"][i]) if lo_stopband_rel_db is not None else None,
+            "hi_db": float(cols["hi_db"][i]) if hi_thermal_rel_db is not None else None,
+            "anchors": anchors,
+            "tgt_db": tgt_db,
+        })
+    return out
 
 
 def sanitize_single_v2(
@@ -1254,6 +1348,7 @@ def sanitize_single_v2(
     config: SanitizeTrackConfig = CORE_MONO_V1_CONFIG,
     pair_seed: int | None = None,
     noise_seed: int | None = None,
+    mastering_targets: dict[str, Any] | None = None,
     reference_tilt_strength: float = 0.96,
     match_pair_crest: bool = True,
     pink_floor_rel_db: float | None = -27.0,
@@ -1325,12 +1420,16 @@ def sanitize_single_v2(
         pair_seed = _content_seed(buf, 0, tag=b"v2-single-pair")
     item_seed = noise_seed if noise_seed is not None else _content_seed(buf, pair_seed, tag=b"v2-item-noise")
 
-    tgt = _derive_v2_targets(
-        pair_seed,
-        config,
-        pink_floor_rel_db=pink_floor_rel_db,
-        lo_stopband_rel_db=lo_stopband_rel_db,
-        hi_thermal_rel_db=hi_thermal_rel_db,
+    tgt = (
+        mastering_targets
+        if mastering_targets is not None
+        else _derive_v2_targets(
+            pair_seed,
+            config,
+            pink_floor_rel_db=pink_floor_rel_db,
+            lo_stopband_rel_db=lo_stopband_rel_db,
+            hi_thermal_rel_db=hi_thermal_rel_db,
+        )
     )
     tc, tdr, fc_p = tgt["tc"], tgt["tdr"], tgt["fc_p"]
     anchors, tgt_db = tgt["anchors"], tgt["tgt_db"]
@@ -1366,8 +1465,9 @@ def sanitize_single_v2(
             config.sample_rate,
             tc,
         )
+        p05_ratio = float(tgt.get("p05_ratio", 0.66))
         buf = lookahead_crest_limiter(
-            _wk_linear_env_lock(buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, passes=2),
+            _wk_linear_env_lock(buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, passes=2, p05_ratio=p05_ratio),
             config.sample_rate,
             tc,
         )
@@ -1377,7 +1477,7 @@ def sanitize_single_v2(
             )
         buf = signal.sosfiltfilt(sos_lpf_clean, signal.sosfiltfilt(sos_hpf_clean, buf, axis=0), axis=0)
         buf = lookahead_crest_limiter(buf, config.sample_rate, tc)
-        buf = _wk_linear_env_lock(buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, passes=1)
+        buf = _wk_linear_env_lock(buf, config.sample_rate, target_dr_db=tdr, fc_hz=fc_p, passes=2, p05_ratio=p05_ratio)
         buf = lookahead_crest_limiter(buf, config.sample_rate, tc)
         # Remove subtle lookahead intermodulation sidebands above lpf_hz without disturbing passband crest
         buf = signal.sosfiltfilt(sos_lpf_clean, buf, axis=0)
@@ -1399,7 +1499,7 @@ def sanitize_single_v2(
         if lufs_jitter_lu > 0
         else 0.0
     )
-    tgt_lufs = config.target_lufs + tgt["pair_lufs_offset"] + jit
+    tgt_lufs = config.target_lufs + tgt["item_lufs_offset"] + jit
     norm1, _, _, _, g1, lim1 = normalize_ebu_r128_two_pass(
         buf,
         config.sample_rate,
@@ -1539,11 +1639,13 @@ def sanitize_pair_v2(
     r_in, s_in = Path(real_input), Path(synth_input)
 
     if pair_seed is None:
-        # Order-invariant, filename-independent default seed derived strictly from input audio bytes
-        da = hashlib.sha256(r_in.read_bytes()).hexdigest()
-        db = hashlib.sha256(s_in.read_bytes()).hexdigest()
-        ordered = ":".join(sorted((da, db)))
-        pair_seed = int.from_bytes(hashlib.sha256(f"{ordered}:{config.track}:v2".encode("utf-8")).digest()[:8], "big")
+        # Independent, filename-independent per-item seeds (zero shared loudness/target signature across twins!)
+        r_seed = int.from_bytes(hashlib.sha256(b"v2-indep:" + r_in.read_bytes()).digest()[:8], "big")
+        s_seed = int.from_bytes(hashlib.sha256(b"v2-indep:" + s_in.read_bytes()).digest()[:8], "big")
+    else:
+        # Even when an explicit seed is supplied, derive independent per-clip seeds from audio bytes
+        r_seed = int.from_bytes(hashlib.sha256(f"v2-indep:{pair_seed}:".encode("utf-8") + r_in.read_bytes()).digest()[:8], "big")
+        s_seed = int.from_bytes(hashlib.sha256(f"v2-indep:{pair_seed}:".encode("utf-8") + s_in.read_bytes()).digest()[:8], "big")
 
     if max_spectral_tilt_db > 0:
         raise ValueError("max_spectral_tilt_db > 0 cross-twin coupling is disabled in pure single-clip Sanitizer v2.")
@@ -1556,7 +1658,7 @@ def sanitize_pair_v2(
             r_in,
             Path(r_dir) / "real.wav",
             config=config,
-            pair_seed=pair_seed,
+            pair_seed=r_seed,
             reference_tilt_strength=reference_tilt_strength,
             match_pair_crest=match_pair_crest,
             pink_floor_rel_db=pink_floor_rel_db,
@@ -1570,7 +1672,7 @@ def sanitize_pair_v2(
             s_in,
             Path(s_dir) / "synth.wav",
             config=config,
-            pair_seed=pair_seed,
+            pair_seed=s_seed,
             reference_tilt_strength=reference_tilt_strength,
             match_pair_crest=match_pair_crest,
             pink_floor_rel_db=pink_floor_rel_db,

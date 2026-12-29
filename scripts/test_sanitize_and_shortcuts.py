@@ -582,10 +582,39 @@ class ForensicsAndShortcutAuditTests(unittest.TestCase):
             dark180 = 0.1 * np.sin(2 * np.pi * 180.0 * t10) + rng.standard_normal(len(t10)) * 0.001
             self.assertFalse(check_gate0_5_pair_admission(real18, dark180, sr)["passed"])
 
-            # 8. Unrounded Gate 1 threshold comparisons & permutation p-value enforcement
+            # 8. Unrounded Gate 1 threshold comparisons, permutation p-value enforcement (no <=0.52 loophole),
+            #    and unrounded / non-finite Gate 1b feature importance checks
             self.assertEqual(shortcut_audit._status_gate1a(0.55, 0.600025), "BLOCKER")
             self.assertEqual(shortcut_audit._status_gate1a(0.600025, 0.55), "BLOCKER")
             self.assertEqual(shortcut_audit._status_gate1a(0.54, 0.54, p_val_auroc=0.04, p_val_ba=0.50, n_permutations=25), "WARN")
+            self.assertEqual(shortcut_audit._status_gate1a(0.51, 0.51, p_val_auroc=0.04, p_val_ba=0.50, n_permutations=25), "WARN")
+            tiny_eng_probe = {
+                "skipped": False,
+                "rf": {
+                    "auroc": 0.76,
+                    "raw_auroc": 0.76,
+                    "top_features": [{"feature": "rolloff_95_hz", "importance": 0.0, "raw_importance": 1e-7}],
+                },
+                "logreg": {"auroc": 0.50, "raw_auroc": 0.50, "top_features": []},
+            }
+            inf_eng_probe = {
+                "skipped": False,
+                "rf": {
+                    "auroc": 0.76,
+                    "raw_auroc": 0.76,
+                    "top_features": [{"feature": "mfcc_01_mean", "importance": float("inf"), "raw_importance": float("inf")}],
+                },
+                "logreg": {"auroc": 0.50, "raw_auroc": 0.50, "top_features": []},
+            }
+            self.assertTrue(shortcut_audit._gate1b_engineering_in_top5(tiny_eng_probe))
+            self.assertTrue(shortcut_audit._gate1b_engineering_in_top5(inf_eng_probe))
+
+            # 9. Global class-blind LHC targets have strictly bounded independent per-item LUFS offsets
+            lhc = sanitize.sample_class_blind_v2_lhc_targets(40, config=CORE_MONO_V1_CONFIG, seed=20261229)
+            self.assertEqual(len(lhc), 40)
+            lufs_offsets = [float(t["item_lufs_offset"]) for t in lhc]
+            self.assertLessEqual(max(abs(x) for x in lufs_offsets), 0.090001)
+            self.assertEqual(len(set(round(x, 6) for x in lufs_offsets)), 40)
 
 
 if __name__ == "__main__":

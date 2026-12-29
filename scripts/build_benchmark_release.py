@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from workers.curation.blind_packager import ShortcutAuditBlockerError, package_blind_release  # noqa: E402
-from workers.curation.generate_pairs import run_pair_generation  # noqa: E402
+from workers.curation.generate_pairs import run_diagnostic_generation, run_pair_generation  # noqa: E402
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -40,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate pairs and/or package a blinded Algophony Test release.")
     parser.add_argument("--pair-specs", default=None, help="pair_specs.jsonl from curate_foundry.py (for generation stage).")
     parser.add_argument("--staged-pairs", default=None, help="JSONL of matched pairs with real_audio_path + synth_audio_path.")
-    parser.add_argument("--diagnostic-items", default=None, help="Optional JSONL of diagnostic controls with audio_path.")
+    parser.add_argument("--diagnostic-items", default=None, help="Optional JSONL of materialized diagnostic controls with audio_path.")
+    parser.add_argument("--diagnostic-specs", default=None, help="Optional diagnostic_specs.jsonl from curate_foundry.py (materializes diagnostic audio before packaging).")
     parser.add_argument("--out-dir", required=True, help="Output release directory.")
     parser.add_argument("--benchmark-version", default="0.1.0")
     parser.add_argument("--track", choices=["core_mono", "stereo_companion"], default="core_mono")
@@ -112,6 +113,14 @@ def _build(args: argparse.Namespace) -> int:
         staged_pairs = _read_jsonl(Path(args.staged_pairs))[:args.max_clips]
 
     diag_items = _read_jsonl(Path(args.diagnostic_items)) if args.diagnostic_items else None
+    if args.diagnostic_specs:
+        diag_specs = _read_jsonl(Path(args.diagnostic_specs))
+        generated_diags = run_diagnostic_generation(
+            diag_specs,
+            output_dir=out_dir / "generation_stage",
+            provider_override=args.provider_override,
+        )
+        diag_items = (diag_items or []) + generated_diags
 
     result = package_blind_release(
         staged_pairs,

@@ -146,7 +146,14 @@ def run_pair_generation(
     audio_dir.mkdir(parents=True, exist_ok=True)
     ckpt = Path(checkpoint_path) if checkpoint_path else (out_dir / "pair_generations.jsonl")
     ckpt.parent.mkdir(parents=True, exist_ok=True)
-    available_rirs = list_apache2_rirs(rir_dir) if rir_dir is not None else []
+    available_rirs: list[Path] = []
+    if rir_dir is not None:
+        rir_root = Path(rir_dir).expanduser()
+        if not rir_root.is_dir():
+            raise FileNotFoundError(f"Configured RIR directory does not exist: {rir_root.name}")
+        available_rirs = list_apache2_rirs(rir_root)
+        if not available_rirs:
+            raise FileNotFoundError(f"Configured RIR directory contains no *_rir_* impulse responses: {rir_root.name}")
 
     completed = _load_completed(ckpt)
     manifest = []
@@ -272,7 +279,11 @@ def run_pair_generation(
                 cand_path = (audio_dir / f"{audio_id}.{ext}").resolve()
 
                 if gen_mode == "rir_hybrid" and spec.get("real_audio_path") and Path(spec["real_audio_path"]).is_file():
-                    rir_choice = available_rirs[(int(base_seed or 0) + attempt) % len(available_rirs)] if available_rirs else None
+                    if not available_rirs:
+                        raise FileNotFoundError(
+                            f"Tier-3 rir_hybrid pair {pair_id} requires an Apache-2.0 OpenSLR 28 RIR directory (--rir-dir)."
+                        )
+                    rir_choice = available_rirs[(int(base_seed or 0) + attempt) % len(available_rirs)]
                     hyb_path = (audio_dir / f"{audio_id}_rir_hybrid.wav").resolve()
                     hyb_info = build_rir_acoustic_hybrid(
                         spec["real_audio_path"],
@@ -378,3 +389,93 @@ def run_pair_generation(
         "completed": manifest,
         "failures": failures,
     }
+
+
+def run_diagnostic_generation(
+    diagnostic_specs: list[dict[str, Any]],
+    *,
+    output_dir: str | Path,
+    provider_override: str | None = None,
+) -> list[dict[str, Any]]:
+    """Materialize audio files for all 5 quarantined diagnostic strata from diagnostic_specs.jsonl."""
+    out_dir = Path(output_dir)
+    audio_dir = out_dir / "raw_diagnostic"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    adapters: dict[str, Any] = {}
+    materialized: list[dict[str, Any]] = []
+
+    for spec in diagnostic_specs:
+        mode = str(spec.get("generation_mode") or "text_to_audio").strip().lower()
+        existing = spec.get("audio_path")
+        if mode in ("passthrough_real", "passthrough_procedural") or (existing and Path(existing).is_file()):
+            if not existing or not Path(existing).is_file():
+                raise FileNotFoundError(f"Diagnostic passthrough control {spec.get('diagnostic_id')} missing audio_path.")
+            materialized.append(dict(spec))
+            continue
+
+        raw_gen_id = provider_override or str(spec.get("generator_id") or "synth_baseline")
+        sa3_variant = SA3_VARIANT_CONFIG.get(raw_gen_id)
+        adapter_provider_id = canonical_provider_id(raw_gen_id)
+        gen_id = raw_gen_id if sa3_variant is not None else adapter_provider_id
+        if gen_id not in adapters:
+            extra_kwargs: dict[str, Any] = {}
+            if sa3_variant is not None:
+                extra_kwargs["model_variant"], extra_kwargs["decoder_variant"] = sa3_variant
+            adapters[gen_id] = get_adapter(adapter_provider_id, storage_dir=str(audio_dir), **extra_kwargs)
+        adapter = adapters[gen_id]
+
+        dur = float(spec.get("target_generation_duration_s", 10.0 if mode in ("same_roundtrip", "dac_48k_roundtrip") else 14.0))
+        init_path = spec.get("init_audio_path")
+        parent_crop_start = spec.get("parent_crop_start_s")
+        parent_crop_end = spec.get("parent_crop_end_s")
+        if mode in ("same_roundtrip", "dac_48k_roundtrip"):
+            if not init_path or not Path(init_path).is_file():
+                raise FileNotFoundError(f"Codec diagnostic {spec.get('diagnostic_id')} missing init_audio_path.")
+            if parent_crop_start is None or parent_crop_end is None:
+                raw_arr, raw_sr = decode_audio_float64(init_path)
+                if raw_sr != 32000:
+                    raw_arr = resample_audio(raw_arr, raw_sr, 32000)
+                _, c_start = select_interior_crop(raw_arr, 32000, 320000, source_role="real")
+                parent_crop_start = round(c_start / 32000.0, 6)
+                parent_crop_end = round((c_start + 320000) / 32000.0, 6)
+
+        prompt_record = {
+            "prompt_id": str(spec.get("diagnostic_id") or "diag"),
+            "prompt_text": str(spec.get("compiled_prompt") or ""),
+            "category": "forest",
+            "duration_target": dur,
+            "loop_required": False,
+            "init_audio_path": init_path,
+        }
+        gen_params: dict[str, Any] = {
+            "duration_seconds": dur,
+            "variant": "A",
+            "seed": spec.get("seed"),
+            "loop": False,
+        }
+        if sa3_variant is not None:
+            gen_params["model_variant"], gen_params["decoder_variant"] = sa3_variant
+        if mode == "same_roundtrip" and adapter_provider_id in ("stable_audio_3_local", "stable_audio_3_mlx"):
+            gen_params["mode"] = "same_roundtrip"
+            gen_params["init_audio_path"] = init_path
+        elif mode == "dac_48k_roundtrip" and adapter_provider_id == "moss_sfx_v2_local":
+            gen_params["mode"] = "dac_48k_roundtrip"
+            gen_params["init_audio_path"] = init_path
+            gen_params["crop_start_s"] = parent_crop_start
+            gen_params["crop_end_s"] = parent_crop_end
+
+        meta = adapter.generate(prompt_record, gen_params)
+        ext = meta.get("file_format", "wav")
+        raw_path = (audio_dir / f"{meta['audio_id']}.{ext}").resolve()
+        updated = {
+            **spec,
+            "audio_path": str(raw_path),
+            "generator_id": gen_id,
+            "provider_openness": provider_openness(PROVIDER_REGISTRY[adapter_provider_id]) if adapter_provider_id in PROVIDER_REGISTRY else "open_weights_local",
+        }
+        if parent_crop_start is not None and parent_crop_end is not None:
+            updated["parent_crop_start_s"] = parent_crop_start
+            updated["parent_crop_end_s"] = parent_crop_end
+        materialized.append(updated)
+
+    return materialized

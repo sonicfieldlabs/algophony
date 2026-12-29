@@ -488,11 +488,13 @@ def load_microsound_anchors(
     min_duration_s: float = 10.0,
     min_sample_rate_hz: int = 32000,
     verify_files_exist: bool = True,
+    allowed_licenses: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Sample CC0-1.0 non-neural procedural microsound anchors strictly from reserved_test."""
     ledger_path = foundry_root / "ledgers" / "stage1_s0_public_tier_a.ledger.json"
     if not ledger_path.exists() or n_clips <= 0:
         return []
+    permitted = {lic.upper() for lic in (allowed_licenses if allowed_licenses is not None else {"CC0-1.0"})}
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
     manifest_map = _load_manifest_map(foundry_root, "acoulogy_microsound_synth_v1")
     pool: list[dict[str, Any]] = []
@@ -516,7 +518,7 @@ def load_microsound_anchors(
         ):
             continue
         license_spdx = str(entry.get("license_spdx") or meta.get("license_spdx") or "").strip()
-        if not license_spdx or license_spdx.upper() == "UNKNOWN" or "private" in license_spdx.lower():
+        if not license_spdx or license_spdx.upper() not in permitted:
             continue
         dur = float(entry.get("duration_sec") or 0.0)
         sr = int(round(float(entry.get("sample_rate_hz") or 0.0)))

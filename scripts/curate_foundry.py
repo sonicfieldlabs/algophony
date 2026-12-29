@@ -16,7 +16,12 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from workers.curation.foundry_curate import curate_from_foundry, get_default_foundry_root  # noqa: E402
+from workers.curation.foundry_curate import (  # noqa: E402
+    curate_from_foundry,
+    get_default_foundry_root,
+    load_microsound_anchors,
+    load_public_candidates,
+)
 from workers.curation.prompt_compiler import V1_CORE_GENERATORS, build_diagnostic_specs, compile_pair_specs  # noqa: E402
 
 
@@ -41,9 +46,10 @@ def main(argv: list[str] | None = None) -> int:
     include_private = False if args.no_private_owned else args.include_private_owned
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    foundry_root = Path(args.foundry_root).expanduser()
 
     curated = curate_from_foundry(
-        foundry_root=args.foundry_root,
+        foundry_root=foundry_root,
         preset=args.preset,
         include_private_owned=include_private,
         allow_public_hidden_fallback=args.allow_public_hidden_fallback,
@@ -73,9 +79,19 @@ def main(argv: list[str] | None = None) -> int:
             n_attention_real=0,
         )
     else:
+        microsound = load_microsound_anchors(foundry_root, n_clips=10, seed=args.seed)
+        public_pool, _ = load_public_candidates(foundry_root, require_stereo=args.require_stereo)
+        used_fams = {str(it["family_id"]) for it in curated["items"] if it.get("family_id")}
+        used_entries = {str(it["entry_id"]) for it in curated["items"] if it.get("entry_id")}
+        attn_pool = [
+            cand for cand in public_pool
+            if str(cand.get("entry_id")) not in used_entries and str(cand.get("family_id")) not in used_fams
+        ]
         diag_specs = build_diagnostic_specs(
             curated["items"],
             pair_specs=pair_specs,
+            microsound_anchors=microsound,
+            attention_real_pool=attn_pool,
             n_same_roundtrip=10,
             n_dac_roundtrip=10,
             n_impossible_ecology=10,

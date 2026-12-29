@@ -626,13 +626,14 @@ def _aligned_control(real: ReferenceItem, control: ReferenceItem) -> bool:
     cm = control.sanitize_metrics or {}
     r_start, c_start = rm.get("crop_start_s"), cm.get("crop_start_s")
     r_end, c_end = rm.get("crop_end_s"), cm.get("crop_end_s")
-    has_crop_bounds = False
+    has_start = False
+    has_end = False
     if r_start is not None and c_start is not None:
         if not (math.isfinite(float(r_start)) and math.isfinite(float(c_start))):
             return False
         if abs(float(r_start) - float(c_start)) > 1e-4:
             return False
-        has_crop_bounds = True
+        has_start = True
     elif control.sample_aligned is not True and (r_start is not None or c_start is not None):
         return False
     if r_end is not None and c_end is not None:
@@ -640,9 +641,10 @@ def _aligned_control(real: ReferenceItem, control: ReferenceItem) -> bool:
             return False
         if abs(float(r_end) - float(c_end)) > 1e-4:
             return False
+        has_end = True
     elif control.sample_aligned is not True and (r_end is not None or c_end is not None):
         return False
-    if not has_crop_bounds and control.sample_aligned is not True:
+    if control.sample_aligned is not True and not (has_start and has_end):
         return False
     return True
 
